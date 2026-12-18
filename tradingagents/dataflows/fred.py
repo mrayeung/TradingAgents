@@ -8,15 +8,20 @@ A free API key (https://fred.stlouisfed.org/docs/api/api_key.html) is read from
 ``FRED_API_KEY``; if it is unset the vendor raises ``FredNotConfiguredError`` so
 the routing layer treats it as "unavailable" rather than a hard crash.
 """
+import json
 import logging
 import os
+import threading
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytz
 import requests
 
+from tradingagents.dataflows.feed_telemetry import note_cache_hit, note_live_call
 from tradingagents.runtime.retry_policy import call_with_retry, raise_if_retryable
 
+from .config import get_config
 from .errors import VendorNotConfiguredError
 
 logger = logging.getLogger(__name__)
@@ -158,6 +163,105 @@ def _request(path: str, params: dict) -> dict:
     return response.json()
 
 
+# One file per as-of date. Every ticker on that date reads this bundle.
+_BUNDLE_LOCK = threading.Lock()
+_BUNDLES: dict[str, dict] = {}
+
+
+def configured_series_ids() -> tuple[str, ...]:
+    """Unique FRED series the macro aliases point at, fetched once per day."""
+    return tuple(sorted(set(MACRO_SERIES.values())))
+
+
+def reset_fred_cache() -> None:
+    """Drop the in-process bundle. Disk files stay until the date rolls."""
+    with _BUNDLE_LOCK:
+        _BUNDLES.clear()
+
+
+def _bundle_path(day: str) -> Path:
+    root = Path(get_config()["data_cache_dir"]) / "fred"
+    return root / f"{day}.json"
+
+
+def _read_bundle(day: str) -> dict | None:
+    path = _bundle_path(day)
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get("series"), dict):
+        return None
+    return payload
+
+
+def _write_bundle(day: str, bundle: dict) -> None:
+    path = _bundle_path(day)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(bundle), encoding="utf-8")
+
+
+def _fetch_series(series_id: str, start: str, end: str, realtime: dict) -> dict:
+    """Two HTTP calls: series metadata and the observation window."""
+    note_live_call("fred")
+    meta = _request("series", {"series_id": series_id, **realtime})
+    note_live_call("fred")
+    observations = _request(
+        "series/observations",
+        {
+            "series_id": series_id,
+            "observation_start": start,
+            "observation_end": end,
+            "sort_order": "asc",
+            **realtime,
+        },
+    )
+    return {"meta": meta, "observations": observations.get("observations", [])}
+
+
+def load_fred_bundle(curr_date: str, look_back_days: int) -> dict:
+    """Shared daily bundle of the configured series.
+
+    The first caller of a date fetches every configured series. Later callers
+    on that date, including other tickers, read memory or ``fred/<date>.json``
+    and make no HTTP request. A longer window than the stored one refetches.
+    """
+    end_dt = datetime.strptime(curr_date, "%Y-%m-%d")
+    start = (end_dt - timedelta(days=look_back_days)).strftime("%Y-%m-%d")
+    pit = min(curr_date, _fred_today())
+    with _BUNDLE_LOCK:
+        bundle = _BUNDLES.get(curr_date)
+        if bundle is None:
+            bundle = _read_bundle(curr_date)
+            if bundle is not None:
+                _BUNDLES[curr_date] = bundle
+        covers = (
+            bundle is not None
+            and bundle.get("pit") == pit
+            and str(bundle.get("observation_start") or "9999-99-99") <= start
+            and str(bundle.get("observation_end") or "") >= curr_date
+        )
+        if covers:
+            note_cache_hit("fred")
+            return bundle
+        realtime = {"realtime_start": pit, "realtime_end": pit}
+        series: dict[str, dict] = {}
+        for series_id in configured_series_ids():
+            series[series_id] = _fetch_series(series_id, start, curr_date, realtime)
+        bundle = {
+            "day": curr_date,
+            "pit": pit,
+            "observation_start": start,
+            "observation_end": curr_date,
+            "series": series,
+        }
+        _BUNDLES[curr_date] = bundle
+        _write_bundle(curr_date, bundle)
+        return bundle
+
+
 def get_macro_data(
     indicator: str,
     curr_date: str,
@@ -205,7 +309,14 @@ def get_macro_data(
     except ValueError as e:
         return f"FRED: {e}"
 
-    meta = _request("series", {"series_id": series_id, **realtime}).get("seriess") or []
+    bundle = load_fred_bundle(curr_date, look_back_days)
+    entry = bundle["series"].get(series_id)
+    if entry is None:
+        with _BUNDLE_LOCK:
+            entry = _fetch_series(series_id, start_date, curr_date, realtime)
+            bundle["series"][series_id] = entry
+            _write_bundle(curr_date, bundle)
+    meta = (entry.get("meta") or {}).get("seriess") or []
     if not meta:
         return (
             f"FRED series '{series_id}' not found. Pass a known alias "
@@ -217,16 +328,11 @@ def get_macro_data(
     frequency = info.get("frequency", "")
     seasonal = info.get("seasonal_adjustment_short", "")
 
-    observations = _request(
-        "series/observations",
-        {
-            "series_id": series_id,
-            "observation_start": start_date,
-            "observation_end": curr_date,
-            "sort_order": "asc",
-            **realtime,
-        },
-    ).get("observations", [])
+    observations = [
+        row
+        for row in entry.get("observations") or []
+        if start_date <= str(row.get("date") or "") <= curr_date
+    ]
 
     # FRED encodes a missing observation as ".".
     points = [

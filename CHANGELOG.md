@@ -10,6 +10,14 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Screen debt lines, EBIT fallback, and SEC contact.** A current low
+  coupon is `low_implied_rate`, not a data gap. `InterestIncomeExpense*Net`
+  is not interest expense. A debt tag that stopped more than 18 months ago
+  is `debt_line_discontinued` and routes to review. Stale operating income
+  falls back to pretax plus interest. Capex, operating cash flow, and FCF
+  alignment use the newest period across candidate tags. `DE` and `FWONK`
+  are manual coverage. SEC requests read `SEC_USER_AGENT`.
+
 - **Valuation units, forced analyst reports, and immaterial SBC.**
   Dividend yield and debt/equity keep yfinance's percent units. A tool
   cap writes the analyst report with tools unbound. `get_macro_indicators`

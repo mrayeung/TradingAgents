@@ -13,6 +13,8 @@ from tradingagents.agents.utils.fundamental_data_tools import (
     get_fundamentals,
     get_income_statement,
 )
+from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
+from tradingagents.dataflows.sec_edgar import sec_user_agent
 from tradingagents.research.fact_check import fact_check_memo
 from tradingagents.research.numeric_screen import apply_immaterial_sbc, run_numeric_screen
 
@@ -149,3 +151,171 @@ def test_nontech_stale_immaterial_sbc_is_zero_and_vz_uses_current_fcf():
     assert row.extra["sbc_not_separately_reported"] is True
     assert row.extra["stock_based_compensation"] == 0.0
     assert "stale sbc_adjusted_fcf" not in " ".join(row.reasons)
+
+
+@pytest.mark.unit
+def test_low_implied_rate_is_not_a_data_gap():
+    facts = _healthy_facts(
+        LongTermDebtNoncurrent=_xbrl_series([(2025, 1000.0)], instant=True),
+        InterestExpense=_xbrl_series([(2025, 19.0)]),
+    )
+    parsed = parse_companyfacts(facts, as_of="2026-06-01")
+    assert parsed["low_implied_rate"] is True
+    assert parsed["debt_tag_partial"] is False
+    screened = run_numeric_screen(["GOOGL"], lambda ticker: parsed, config=_cfg(), as_of="2026-06-01")
+    assert screened.data_gap == []
+    assert "debt_tag_partial" not in screened.all_rows()[0].reasons
+
+
+@pytest.mark.unit
+def test_stale_notes_with_only_a_finance_lease_are_not_a_data_gap():
+    facts = _healthy_facts(
+        LongTermDebt=_xbrl_series([(2012, 400.0)], instant=True),
+        FinanceLeaseLiability=_xbrl_series([(2025, 2.7)], instant=True),
+        InterestExpense=_xbrl_series([(2025, 1.9)]),
+    )
+    parsed = parse_companyfacts(facts, as_of="2026-12-18")
+    assert parsed["debt_line_discontinued"] is True
+    assert parsed["debt_tag_partial"] is False
+    screened = run_numeric_screen(["CPRT"], lambda ticker: parsed, config=_cfg(), as_of="2026-12-18")
+    row = screened.all_rows()[0]
+    assert row.outcome != "data_gap"
+    assert "debt_tag_partial" not in row.reasons
+    assert row.extra["debt_line_discontinued"] is True
+
+
+@pytest.mark.unit
+def test_discontinued_debt_line_is_review_not_data_gap():
+    facts = _healthy_facts(
+        LongTermDebtNoncurrent=_xbrl_series([(2014, 500.0)], instant=True),
+        InterestExpense=_xbrl_series([(2025, 40.0)]),
+    )
+    parsed = parse_companyfacts(facts, as_of="2026-12-18")
+    assert parsed["debt_line_discontinued"] is True
+    assert parsed["debt_unresolved"] is False
+    screened = run_numeric_screen(["ZZZNOT"], lambda ticker: parsed, config=_cfg(), as_of="2026-12-18")
+    row = screened.all_rows()[0]
+    assert row.outcome == "review"
+    assert "review debt_line_discontinued" in row.reasons
+    assert row not in screened.data_gap
+
+
+@pytest.mark.unit
+def test_stale_operating_income_uses_pretax_plus_interest():
+    facts = _healthy_facts(
+        OperatingIncomeLoss=_xbrl_series([(2021, 10.0)]),
+        IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest=_xbrl_series([(2025, 80.0)]),
+        InterestExpense=_xbrl_series([(2025, 20.0)]),
+        DepreciationDepletionAndAmortization=_xbrl_series([(2025, 5.0)]),
+    )
+    parsed = parse_companyfacts(facts, as_of="2026-12-18")
+    assert parsed["ebit_fallback"] is True
+    assert parsed["ebit_fallback_method"] == "pretax_plus_interest"
+    assert parsed["operating_income"] == pytest.approx(100.0)
+    assert parsed["period_ends"]["operating_income"] == "2025-12-31"
+    assert parsed["period_ends"]["ebitda"] == "2025-12-31"
+
+
+@pytest.mark.unit
+def test_fcf_alignment_uses_the_latest_common_years():
+    facts = _healthy_facts(
+        NetCashProvidedByUsedInOperatingActivities=_xbrl_series(
+            [(2010, 10.0), (2023, 40.0), (2024, 50.0), (2025, 90.0)]
+        ),
+        NetCashProvidedByUsedInOperatingActivitiesContinuingOperations=_xbrl_series(
+            [(2011, 20.0), (2012, 20.0), (2013, 20.0), (2014, 20.0), (2015, 20.0)]
+        ),
+        PaymentsToAcquirePropertyPlantAndEquipment=_xbrl_series(
+            [(2010, 1.0), (2023, 10.0), (2024, 10.0), (2025, 20.0)]
+        ),
+        ShareBasedCompensation=_xbrl_series([(2010, 1.0)]),
+        AllocatedShareBasedCompensationExpense=_xbrl_series([(2023, 10.0), (2024, 10.0), (2025, 10.0)]),
+        ProfitLoss=_xbrl_series([(2010, 40.0)]),
+        NetIncomeLossAvailableToCommonStockholdersBasic=_xbrl_series([(2023, 40.0), (2024, 40.0), (2025, 50.0)]),
+        NetIncomeLoss=_xbrl_series([(2010, 40.0)]),
+    )
+    parsed = parse_companyfacts(facts, as_of="2026-12-18")
+    assert parsed["fcf_conversion_years"] == 3
+    assert parsed["period_ends"]["fcf_conversion"] == "2025-12-31"
+    # 2023–2025, not the 2010 overlap: FCF 20+30+60 = 110, NI 40+40+50 = 130.
+    assert parsed["fcf_conversion"] == pytest.approx(110.0 / 130.0)
+
+
+@pytest.mark.unit
+def test_newer_capex_and_continuing_ocf_tags_win():
+    facts = _healthy_facts(
+        PaymentsToAcquirePropertyPlantAndEquipment=_xbrl_series([(2018, 50.0)]),
+        PaymentsForCapitalImprovements=_xbrl_series([(2025, 7.0)]),
+        NetCashProvidedByUsedInOperatingActivities=_xbrl_series([(2018, 30.0)]),
+        NetCashProvidedByUsedInOperatingActivitiesContinuingOperations=_xbrl_series([(2025, 80.0)]),
+    )
+    parsed = parse_companyfacts(facts, as_of="2026-12-18")
+    assert parsed["period_ends"]["latest_capex"] == "2025-12-31"
+    assert parsed["latest_capex"] == pytest.approx(7.0)
+    assert parsed["period_ends"]["latest_operating_cash_flow"] == "2025-12-31"
+    assert parsed["latest_operating_cash_flow"] == pytest.approx(80.0)
+
+
+@pytest.mark.unit
+def test_de_and_fwonk_are_manual_coverage():
+    parsed = parse_companyfacts(_healthy_facts(), as_of="2026-12-18")
+    screened = run_numeric_screen(
+        ["DE", "FWONK", "CAT"],
+        lambda ticker: parsed,
+        config=_cfg(),
+        as_of="2026-12-18",
+    )
+    by_ticker = {row.ticker: row for row in screened.all_rows()}
+    assert by_ticker["DE"].outcome == "manual_coverage"
+    assert by_ticker["FWONK"].outcome == "manual_coverage"
+    assert by_ticker["DE"] not in screened.data_gap
+    assert by_ticker["DE"] not in screened.passed
+    assert by_ticker["CAT"].outcome != "manual_coverage"
+
+
+@pytest.mark.unit
+def test_current_debt_totals_replace_a_stale_split():
+    apd = parse_companyfacts(
+        _healthy_facts(
+            LongTermDebtNoncurrent=_xbrl_series([(2016, 100.0)], instant=True),
+            ShortTermBorrowings=_xbrl_series([(2025, 7.0)], instant=True),
+            DebtAndCapitalLeaseObligations=_xbrl_series([(2025, 1778.0)], instant=True),
+            InterestExpense=_xbrl_series([(2025, 21.0)]),
+        ),
+        as_of="2026-12-18",
+    )
+    assert apd["total_debt"] == pytest.approx(1778.0)
+    assert apd["low_implied_rate"] is True
+    assert apd["debt_tag_partial"] is False
+
+    eqix = parse_companyfacts(
+        _healthy_facts(
+            LongTermDebt=_xbrl_series([(2024, 1533.0)], instant=True),
+            LongTermDebtCurrent=_xbrl_series([(2025, 130.0)], instant=True),
+            DebtInstrumentCarryingAmount=_xbrl_series([(2025, 1906.0)], instant=True),
+            FinanceLeaseLiability=_xbrl_series([(2025, 235.0)], instant=True),
+            InterestExpense=_xbrl_series([(2025, 52.0)]),
+        ),
+        as_of="2026-12-18",
+    )
+    assert eqix["total_debt"] == pytest.approx(2141.0)
+    assert eqix["debt_tag_partial"] is False
+
+    alny = parse_companyfacts(
+        _healthy_facts(
+            ConvertibleDebtNoncurrent=_xbrl_series([(2025, 1008.0)], instant=True),
+            InterestPaidNet=_xbrl_series([(2025, 219.0)]),
+        ),
+        as_of="2026-12-18",
+    )
+    assert alny["total_debt"] == pytest.approx(1008.0)
+    assert alny["debt_components"]["convertible_noncurrent"]["tag"] == "ConvertibleDebtNoncurrent"
+
+
+@pytest.mark.unit
+def test_sec_user_agent_comes_from_the_environment(monkeypatch):
+    monkeypatch.delenv("SEC_USER_AGENT", raising=False)
+    assert sec_user_agent() == "OasisTerminal/1.0 (set SEC_USER_AGENT)"
+    assert "gmail.com" not in sec_user_agent()
+    monkeypatch.setenv("SEC_USER_AGENT", "OasisTerminal/1.0 (research@example.com)")
+    assert sec_user_agent() == "OasisTerminal/1.0 (research@example.com)"

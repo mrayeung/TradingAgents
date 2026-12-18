@@ -4,6 +4,7 @@ missing-value handling, lookahead-safe windowing, and router integration.
 All API access is mocked, so these run without a network connection or a key.
 """
 import copy
+import tempfile
 import unittest
 from unittest import mock
 
@@ -89,6 +90,17 @@ class FredConfigTests(unittest.TestCase):
 
 @pytest.mark.unit
 class FredFormattingTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        config_module._config = copy.deepcopy(default_config.DEFAULT_CONFIG)
+        set_config({"data_cache_dir": self._tmp.name})
+        fred.reset_fred_cache()
+
+    def tearDown(self):
+        fred.reset_fred_cache()
+        config_module._config = copy.deepcopy(default_config.DEFAULT_CONFIG)
+        self._tmp.cleanup()
+
     def test_report_has_header_latest_change_and_table(self):
         with mock.patch.object(fred, "_request", side_effect=_request_stub()):
             out = fred.get_macro_data("unemployment", "2025-09-30", 365)
@@ -190,6 +202,25 @@ class FredFormattingTests(unittest.TestCase):
             self.assertEqual(captured[path]["realtime_end"], "2026-08-31", path)
         # the observation window still tracks curr_date, not the clamped vintage
         self.assertEqual(captured["series/observations"]["observation_end"], "2026-09-01")
+
+    def test_configured_series_are_fetched_once_per_day(self):
+        calls = {"n": 0}
+
+        def _count(path, params):
+            calls["n"] += 1
+            return _META if path == "series" else _OBS
+
+        with mock.patch.object(fred, "_request", side_effect=_count):
+            fred.get_macro_data("unemployment", "2025-09-30", 90)
+            first = calls["n"]
+            fred.get_macro_data("cpi", "2025-09-30", 90)
+            fred.get_macro_data("fed_funds", "2025-09-30", 30)
+        self.assertGreater(first, 0)
+        self.assertEqual(calls["n"], first)
+        fred.reset_fred_cache()
+        with mock.patch.object(fred, "_request", side_effect=_count):
+            fred.get_macro_data("cpi", "2025-09-30", 90)
+        self.assertEqual(calls["n"], first)
 
 
 @pytest.mark.unit

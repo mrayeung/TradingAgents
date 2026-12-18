@@ -633,6 +633,9 @@ def _is_pre_revenue(metrics: dict[str, Any], catalyst: bool, as_of: date) -> boo
     return revenue is None or revenue <= 0
 
 
+MANUAL_COVERAGE_TICKERS = frozenset({"DE", "FWONK"})
+
+
 def _outcome(reasons: list[str]) -> str:
     if not reasons:
         return "pass"
@@ -760,6 +763,19 @@ def run_numeric_screen(
             reasons = list(reasons) + _stale_reasons(raw, required, day)
             raw["ticker"] = symbol
             reasons, debt_flags = enforce_sector_debt(reasons, raw, policy, day)
+            if raw.get("debt_line_discontinued"):
+                reasons = [
+                    reason
+                    for reason in reasons
+                    if reason not in {"debt_unresolved", "debt_tag_partial", "missing total_debt"}
+                    and not reason.startswith("missing net_debt_to_ebitda")
+                    and not reason.startswith("missing roic")
+                    and not reason.startswith("stale net_debt_to_ebitda")
+                    and not reason.startswith("stale roic")
+                    and not reason.startswith("stale debt")
+                ]
+                if "review debt_line_discontinued" not in reasons:
+                    reasons.append("review debt_line_discontinued")
             raw = dict(raw)
             memo_fields = [str(item) for item in (raw.get("memo_required_fields") or [])]
             for key, value in debt_flags.items():
@@ -787,10 +803,15 @@ def run_numeric_screen(
             extra["universe_status"] = meta.status
         elif reasons == [NO_FUNDAMENTALS_REASON]:
             outcome = "excluded"
-        if raw.get("annual_form") in {"20-F", "40-F"} and raw.get("unavailable") != NO_FUNDAMENTALS_REASON:
+        manual_name = symbol in MANUAL_COVERAGE_TICKERS
+        foreign_filer = raw.get("annual_form") in {"20-F", "40-F"}
+        if (manual_name or foreign_filer) and raw.get("unavailable") != NO_FUNDAMENTALS_REASON:
             outcome = "manual_coverage"
             extra["needs_second_source"] = True
-            extra["annual_form"] = raw.get("annual_form")
+            if raw.get("annual_form"):
+                extra["annual_form"] = raw.get("annual_form")
+            if manual_name:
+                extra["manual_coverage_ticker"] = True
         # Pre-revenue Basket 2 / FDA names are not data gaps and cannot pass
         # on an assumed-zero debt stock.
         if _is_pre_revenue(raw, catalyst, day) and outcome in {"pass", "data_gap", "review"}:

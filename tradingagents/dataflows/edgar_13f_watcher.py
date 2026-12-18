@@ -26,6 +26,7 @@ from pathlib import Path
 
 import requests
 
+from tradingagents.dataflows.sec_edgar import sec_user_agent
 from tradingagents.runtime.retry_policy import (
     CircuitOpenError,
     call_with_retry,
@@ -40,7 +41,7 @@ def _edgar_get(url: str, timeout: int):
     """GET an EDGAR URL. Transient statuses retry; a 4xx returns as-is."""
 
     def attempt():
-        resp = requests.get(url, headers=HEADERS, timeout=timeout)
+        resp = requests.get(url, headers={"User-Agent": sec_user_agent()}, timeout=timeout)
         raise_if_retryable(resp)
         return resp
 
@@ -78,7 +79,7 @@ EDGAR_EFTS_URL = "https://efts.sec.gov/LATEST/search-index"
 EDGAR_SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
 EDGAR_FILING_URL = "https://www.sec.gov/Archives/edgar/data/{cik}/{accession_clean}/{doc}"
 
-HEADERS = {"User-Agent": "Oasis Terminal allan.yeung@gmail.com"}  # SEC requires a real User-Agent
+# SEC requires a User-Agent. Set SEC_USER_AGENT; see sec_user_agent().
 
 # ─────────────────────────────────────────────────────────────
 # SEEN FILINGS LOG
