@@ -38,6 +38,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from tradingagents.llm_clients.agent_models import AgentLLMFactory
+
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -69,7 +71,6 @@ from tradingagents.agents.portfolio import (
 )
 from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.llm_clients import create_llm_client
-from tradingagents.llm_clients.agent_models import AgentLLMFactory
 
 logger = logging.getLogger(__name__)
 
