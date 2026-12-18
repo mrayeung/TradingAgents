@@ -10,6 +10,11 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Three-tier research lane.** Tier 0 is the code screen. Tier 1 is one
+  Flash memo per passer. Tier 2 promotes the top 3 per sector plus
+  materiality and catalyst hits. The research clock is 00:30 PT with
+  concurrency 8. The desk stays at 05:30 and 12:30 PT.
+
 - **Valuation report, clause-bounded fact check, and 28 names.** Bull,
   Bear, and the Research Manager see `valuation_report`. Fact check binds
   a number to the nearest label in the same clause. The universe adds 28

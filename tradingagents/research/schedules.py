@@ -13,6 +13,8 @@ are:
   09:30 cash open.
 * ``quarterly_post_earnings_13f`` — first Monday on or after the 20th of
   February, May, August, and November.
+* ``research_nightly`` — 00:30 America/Los_Angeles, concurrency 8. Tier 0
+  code screen, Tier 1 Flash triage, then Tier 2 promotion.
 * ``trading_desk_twice_daily`` — 05:30 and 12:30 America/Los_Angeles, only
   when trading-desk mode is explicitly opted in.
 
@@ -109,6 +111,21 @@ def default_schedules() -> dict[str, dict]:
                 "memos_for_new_candidates",
             ],
         },
+        "research_nightly": {
+            "enabled": True,
+            "cadence": "nightly",
+            "use_llm": True,
+            "timezone": "America/Los_Angeles",
+            "times": ["00:30"],
+            "cron": "30 0 * * *",
+            "concurrency": 8,
+            "description": "00:30 America/Los_Angeles. Tier 0 code screen, Tier 1 Flash triage, Tier 2 promotion.",
+            "steps": [
+                "tier0_code_screen",
+                "tier1_flash_triage",
+                "tier2_promote",
+            ],
+        },
         "trading_desk_twice_daily": {
             "enabled": False,
             "requires_trading_desk": True,
@@ -171,14 +188,18 @@ def is_due(schedule_id: str, when: date | datetime, config: dict | None = None) 
         return day.weekday() == 0
     if cadence == "quarterly":
         return day in quarterly_run_dates(day.year, config)
-    if cadence == "twice_daily":
+    if cadence in {"twice_daily", "nightly"}:
         if not isinstance(when, datetime):
             return False
         zone = ZoneInfo(spec.get("timezone") or "America/Los_Angeles")
         local = when.astimezone(zone) if when.tzinfo else when.replace(tzinfo=zone)
         slot = f"{local.hour:02d}:{local.minute:02d}"
         times = set(spec.get("times") or [])
-        return local.weekday() < 5 and slot in times
+        if slot not in times:
+            return False
+        if cadence == "twice_daily":
+            return local.weekday() < 5
+        return True
     return False
 
 
