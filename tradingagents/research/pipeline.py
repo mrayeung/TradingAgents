@@ -17,11 +17,17 @@ from tradingagents.research.fact_check import fact_check_memo, memo_to_text
 from tradingagents.research.flags import batch_pm_enabled
 from tradingagents.research.numeric_screen import ScreenRow, run_numeric_screen
 from tradingagents.research.thesis import ThesisBook
+from tradingagents.research.universe import UniverseRow, resolve_universe_inputs
 
 MemoFn = Callable[[ScreenRow], dict]
 
 
-def _memo_record(row: ScreenRow, memo: dict, config: dict | None) -> dict[str, Any]:
+def _memo_record(
+    row: ScreenRow,
+    memo: dict,
+    config: dict | None,
+    meta: UniverseRow | None = None,
+) -> dict[str, Any]:
     text = memo_to_text(memo)
     source = row.source_metrics()
     for key in ("fair_value_low", "fair_value_high", "cash_runway", "implied_odds"):
@@ -35,10 +41,12 @@ def _memo_record(row: ScreenRow, memo: dict, config: dict | None) -> dict[str, A
         "ticker": row.ticker,
         "rating": memo.get("rating"),
         "score": memo.get("score"),
-        "cluster": memo.get("cluster") or row.extra.get("cluster") or "unclustered",
-        "speculative": bool(memo.get("speculative")),
+        "cluster": memo.get("cluster") or (meta.cluster if meta else None) or row.extra.get("cluster") or "unclustered",
+        "speculative": bool(memo["speculative"]) if "speculative" in memo else bool(meta and meta.is_speculative()),
+        "tab": memo.get("tab") or (meta.tab if meta else None),
+        "status": memo.get("status") or (meta.status if meta else None),
+        "basket": memo.get("basket") or (meta.basket if meta else None) or row.basket,
         "catalyst": row.catalyst,
-        "basket": row.basket,
         "fcf_yield": memo.get("fcf_yield", row.fcf_yield),
         "text": text,
         "fact_check": check.as_dict(),
@@ -47,11 +55,12 @@ def _memo_record(row: ScreenRow, memo: dict, config: dict | None) -> dict[str, A
 
 
 def run_research_batch(
-    tickers: list[str],
+    tickers: list[str] | None,
     provider,
     *,
     baskets: dict[str, str] | None = None,
     sectors: dict[str, str] | None = None,
+    universe_rows: list[UniverseRow] | None = None,
     config: dict | None = None,
     as_of: str | None = None,
     memo_fn: MemoFn | None = None,
@@ -67,8 +76,12 @@ def run_research_batch(
 
     ``memos`` is an optional precomputed map of ticker → memo for callers
     that already ran the analyst pod. ``memo_fn`` is used otherwise. Names
-    without a memo are screened but not ranked.
+    without a memo are screened but not ranked. An empty ticker list is the
+    master universe file.
     """
+    tickers, baskets, meta_by_ticker = resolve_universe_inputs(
+        tickers, baskets, config, universe_rows
+    )
     screen = run_numeric_screen(
         tickers,
         provider,
@@ -105,7 +118,7 @@ def run_research_batch(
             memo = memo_fn(row)
         if not memo:
             continue
-        record = _memo_record(row, memo, config)
+        record = _memo_record(row, memo, config, meta_by_ticker.get(row.ticker))
         if record["fact_check"]["ok"] or not block_on_mismatch:
             prepared.append(record)
         else:

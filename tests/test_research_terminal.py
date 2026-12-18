@@ -31,6 +31,7 @@ from tradingagents.graph.conditional_logic import ConditionalLogic
 from tradingagents.graph.setup import GraphSetup
 from tradingagents.graph.trading_graph import TradingAgentsGraph
 from tradingagents.research.batch_pm import rank_buy_list
+from tradingagents.research.cadence import daily_code_reprice, event_driven_memo_tickers
 from tradingagents.research.cash_overlay import cash_overlay_from_prices
 from tradingagents.research.execution import run_handoff
 from tradingagents.research.fact_check import fact_check_memo
@@ -53,6 +54,7 @@ from tradingagents.research.schedules import (
     schedule_definitions,
 )
 from tradingagents.research.thesis import ThesisBook, criterion_triggered
+from tradingagents.research.universe import UniverseRow, load_universe, universe_path
 
 
 def _cfg() -> dict:
@@ -898,3 +900,188 @@ def test_news_prompt_folds_sentiment_and_market_context():
     assert "Sentiment Analyst" in text
     assert "Market Analyst" in text
     assert "get_news" in text
+
+
+def _write_universe(path, rows: list[tuple[str, str, str, str, str]]) -> None:
+    lines = ["ticker,tab,cluster,status,basket"]
+    lines.extend(",".join(row) for row in rows)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+@pytest.mark.unit
+class TestUniverseFile:
+    def test_seed_file_has_the_master_columns_and_rows(self):
+        path = universe_path(_cfg())
+        rows = load_universe(path)
+        assert [row.as_dict() for row in rows] == [
+            {
+                "ticker": "ASML",
+                "tab": "Technology",
+                "cluster": "Semi equipment",
+                "status": "Candidate",
+                "basket": "1",
+            },
+            {
+                "ticker": "LEU",
+                "tab": "Nuclear & Rare Earth",
+                "cluster": "Nuclear fuel",
+                "status": "Basket 2",
+                "basket": "2",
+            },
+        ]
+        assert rows[0].is_speculative() is False
+        assert rows[1].is_speculative() is True
+        assert rows[1].screen_basket() == "basket_2"
+
+    def test_csv_cluster_and_basket_2_cap_the_buy_list(self, tmp_path):
+        path = tmp_path / "universe.csv"
+        _write_universe(path, [
+            ("AAA", "Technology", "Semis", "Candidate", "1"),
+            ("BBB", "Technology", "Semis", "Candidate", "1"),
+            ("CCC", "Technology", "Semis", "Candidate", "1"),
+            ("B2A", "Nuclear & Rare Earth", "Fuel", "Basket 2", "2"),
+            ("B2B", "Nuclear & Rare Earth", "Materials", "Basket 2", "2"),
+        ])
+        cfg = _cfg()
+        cfg["universe_file"] = str(path)
+        cfg["batch_pm"]["speculative_sleeve_cap"] = 0.34
+        memos = {
+            ticker: {"ticker": ticker, "rating": "Buy", "text": "ROIC is 18%."}
+            for ticker in ("AAA", "BBB", "CCC", "B2A", "B2B")
+        }
+        result = run_research_batch(
+            None,
+            lambda ticker: _good(),
+            config=cfg,
+            as_of="2026-03-02",
+            memos=memos,
+        )
+        buy = {row["ticker"]: row for row in result["buy_list"]}
+        semis = [row for row in result["buy_list"] if row["cluster"] == "Semis"]
+        assert len(semis) == 2
+        dropped = {row["ticker"]: row["drop_reason"] for row in result["dropped"]}
+        assert "cluster" in dropped["CCC"]
+        assert buy["B2A"]["speculative"] is True
+        assert buy["B2A"]["basket"] == "2"
+        assert buy["B2A"]["status"] == "Basket 2"
+        assert "B2B" not in buy
+        assert "speculative sleeve" in dropped["B2B"]
+
+    def test_one_off_endpoint_screens_and_can_append(self, tmp_path):
+        from desk_server.research_routes import _OneOffBody, research_one_off
+
+        path = tmp_path / "universe.csv"
+        _write_universe(path, [("ASML", "Technology", "Semi equipment", "Candidate", "1")])
+        previous = get_config()
+        cfg = _cfg()
+        cfg["universe_file"] = str(path)
+        set_config(cfg)
+        try:
+            body = _OneOffBody(
+                ticker="nvda",
+                tab="Technology",
+                cluster="Semis",
+                status="Candidate",
+                basket="1",
+                metrics=_good(),
+                memo={"rating": "Buy", "text": "ROIC is 18%. FCF yield is 8%."},
+                append=True,
+                as_of="2026-04-01",
+            )
+            payload = research_one_off(body)
+        finally:
+            set_config(previous)
+        assert payload["universe_row"]["ticker"] == "NVDA"
+        assert payload["appended"] is True
+        assert payload["screen"]["passed"] == ["NVDA"]
+        assert payload["buy_list"][0]["cluster"] == "Semis"
+        assert payload["buy_list"][0]["tab"] == "Technology"
+        stored = load_universe(path)
+        assert [row.ticker for row in stored] == ["ASML", "NVDA"]
+
+    def test_cli_prints_the_master_universe(self):
+        from typer.testing import CliRunner
+
+        import cli.main as cli_main
+
+        result = CliRunner().invoke(cli_main.app, ["research"])
+        assert result.exit_code == 0
+        assert "ASML" in result.output
+        assert "LEU" in result.output
+        assert "Semi equipment" in result.output
+        assert "Basket 2" in result.output
+
+
+@pytest.mark.unit
+class TestResearchCadence:
+    def test_daily_reprice_flags_threshold_and_kill_without_an_llm(self):
+        book = ThesisBook()
+        book.open_thesis(
+            "AAA",
+            [{"metric": "roic", "op": "<", "value": 0.10}],
+            opened_on="2026-01-01",
+        )
+        calls = {"llm": 0}
+
+        def provider(ticker):
+            return _good(fcf=0.06, roic=0.04)
+
+        result = daily_code_reprice(
+            [{"ticker": "AAA", "fcf_yield": 0.03}, {"ticker": "BBB", "fcf_yield": 0.08}],
+            provider,
+            config=_cfg(),
+            book=book,
+            metrics_by_ticker={"AAA": {"roic": 0.04}, "BBB": {"roic": 0.20}},
+        )
+        assert result["use_llm"] is False
+        assert calls["llm"] == 0
+        assert result["buy_threshold_flags"][0]["ticker"] == "AAA"
+        assert result["buy_threshold_flags"][0]["fcf_yield"] == pytest.approx(0.06)
+        assert [row["ticker"] for row in result["kill_criteria"]] == ["AAA"]
+        assert all(row["ticker"] != "BBB" for row in result["buy_threshold_flags"])
+
+    def test_event_driven_memo_is_only_holdings_and_candidates(self):
+        rows = [
+            UniverseRow("AAA", "Technology", "Semis", "Candidate", "1"),
+            UniverseRow("BBB", "Technology", "Semis", "Holding", "1"),
+            UniverseRow("LEU", "Nuclear & Rare Earth", "Nuclear fuel", "Basket 2", "2"),
+            UniverseRow("CCC", "Technology", "Software", "Candidate", "1"),
+        ]
+        due = event_driven_memo_tickers(
+            rows,
+            as_of="2026-05-01",
+            earnings={"AAA": "2026-05-01", "CCC": "2026-06-01"},
+            catalysts=[{"ticker": "BBB", "event_date": "2026-05-01"}, {"ticker": "LEU", "event_date": "2026-05-01"}],
+        )
+        assert due == ["AAA", "BBB"]
+
+    def test_research_schedules_stay_off_the_twice_daily_clock(self):
+        rows = {row["id"]: row for row in schedule_definitions(_cfg())}
+        daily = rows["daily_code_only_reprice"]
+        assert daily["use_llm"] is False
+        assert daily["cadence"] == "daily"
+        assert rows["event_driven_memo"]["use_llm"] is True
+        assert rows["event_driven_memo"]["cadence"] == "event"
+        assert rows["on_demand"]["description"] == "When a name is added"
+        assert rows["weekly_monday_preopen"]["cron"] == "30 8 * * 1"
+        assert rows["quarterly_post_earnings_13f"]["day"] == 20
+        desk = rows["trading_desk_twice_daily"]
+        assert desk["requires_trading_desk"] is True
+        assert desk["timezone"] == "America/Los_Angeles"
+        assert desk["times"] == ["05:30", "12:30"]
+        assert desk["use_llm"] is True
+
+        morning = datetime(2026, 12, 14, 5, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+        afternoon = datetime(2026, 12, 14, 12, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+        off_slot = datetime(2026, 12, 14, 5, 31, tzinfo=ZoneInfo("America/Los_Angeles"))
+        assert is_due("trading_desk_twice_daily", morning, _cfg()) is False
+        assert is_due("daily_code_only_reprice", date(2026, 12, 15), _cfg()) is True
+        assert is_due("event_driven_memo", morning, _cfg()) is False
+
+        desk_cfg = _cfg()
+        desk_cfg["terminal_mode"] = "trading_desk"
+        assert is_due("trading_desk_twice_daily", morning, desk_cfg) is True
+        assert is_due("trading_desk_twice_daily", afternoon, desk_cfg) is True
+        assert is_due("trading_desk_twice_daily", off_slot, desk_cfg) is False
+        weekend = datetime(2026, 12, 12, 5, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+        assert is_due("trading_desk_twice_daily", weekend, desk_cfg) is False

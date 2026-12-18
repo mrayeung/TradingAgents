@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from tradingagents.dataflows.config import get_config
+from tradingagents.research.cadence import daily_code_reprice
 from tradingagents.research.execution import run_handoff
 from tradingagents.research.pipeline import run_research_batch
 from tradingagents.research.schedules import (
@@ -22,6 +23,7 @@ from tradingagents.research.schedules import (
     schedule_definitions,
 )
 from tradingagents.research.thesis import ThesisBook
+from tradingagents.research.universe import UniverseRow, append_universe_row, universe_path
 
 router = APIRouter(tags=["research"])
 
@@ -51,6 +53,24 @@ class _WeeklyBody(BaseModel):
     metrics: dict[str, dict[str, Any]] = Field(default_factory=dict)
     catalysts: list[dict[str, Any]] = Field(default_factory=list)
     theses: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class _DailyBody(BaseModel):
+    positions: list[dict[str, Any]] = Field(default_factory=list)
+    metrics: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    theses: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class _OneOffBody(BaseModel):
+    ticker: str
+    tab: str = ""
+    cluster: str = ""
+    status: str = "Candidate"
+    basket: str = "1"
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    memo: dict[str, Any] | None = None
+    append: bool = False
+    as_of: str | None = None
 
 
 class _QuarterlyBody(BaseModel):
@@ -151,6 +171,72 @@ def research_handoff(body: _HandoffBody) -> dict:
         send=body.send,
         config=get_config(),
     )
+
+
+@router.post("/research/schedules/daily")
+def research_daily(body: _DailyBody) -> dict:
+    """Code-only FCF reprice. No LLM."""
+    book = ThesisBook()
+    for thesis in body.theses:
+        book.open_thesis(
+            thesis["ticker"],
+            thesis.get("kill_criteria") or [],
+            thesis.get("opened_on") or "1970-01-01",
+        )
+    if not body.metrics:
+        raise HTTPException(status_code=400, detail="metrics are required")
+    return daily_code_reprice(
+        body.positions,
+        _provider_from(body.metrics),
+        config=get_config(),
+        book=book,
+        metrics_by_ticker=body.metrics,
+    )
+
+
+@router.post("/research/one-off")
+def research_one_off(body: _OneOffBody) -> dict:
+    """Screen one ad-hoc name. ``append`` writes it onto the master universe."""
+    if not body.metrics:
+        raise HTTPException(status_code=400, detail="metrics are required")
+    config = get_config()
+    row = UniverseRow(
+        ticker=body.ticker.strip().upper(),
+        tab=body.tab.strip(),
+        cluster=body.cluster.strip() or "unclustered",
+        status=body.status.strip() or "Candidate",
+        basket=str(body.basket).strip() or "1",
+    )
+    appended = False
+    if body.append:
+        append_universe_row(universe_path(config), **row.as_dict())
+        appended = True
+    memo = dict(body.memo) if body.memo else {
+        "ticker": row.ticker,
+        "rating": "Hold",
+        "text": "",
+        "cluster": row.cluster,
+        "tab": row.tab,
+        "status": row.status,
+        "basket": row.basket,
+    }
+    result = run_research_batch(
+        [row.ticker],
+        _provider_from({row.ticker: body.metrics}),
+        universe_rows=[row],
+        config=config,
+        as_of=body.as_of,
+        memos={row.ticker: memo},
+    )
+    pool = result["memos"] or result["fact_flagged"]
+    return {
+        "universe_row": row.as_dict(),
+        "appended": appended,
+        "as_of": result["as_of"],
+        "screen": result["screen"],
+        "buy_list": result["buy_list"],
+        "fact_check": pool[0].get("fact_check") if pool else None,
+    }
 
 
 @router.post("/research/schedules/weekly")

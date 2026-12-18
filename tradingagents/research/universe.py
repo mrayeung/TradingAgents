@@ -1,0 +1,163 @@
+"""Master research universe.
+
+``config/universe.csv`` is the default list the numeric screen and the batch
+portfolio manager read. Columns are exactly ``ticker,tab,cluster,status,basket``.
+Basket ``2`` (or status ``Basket 2``) is the speculative sleeve: the screen
+treats it as the catalyst basket, and the batch ranker applies the
+speculative-sleeve cap. ``cluster`` is the batch manager's cluster key
+(at most ``max_names_per_cluster`` names, default 2).
+"""
+
+from __future__ import annotations
+
+import csv
+from dataclasses import dataclass
+from pathlib import Path
+
+COLUMNS = ("ticker", "tab", "cluster", "status", "basket")
+
+_BASKET_2 = {"2", "basket 2", "basket_2"}
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def universe_path(config: dict | None = None) -> Path:
+    configured = (config or {}).get("universe_file")
+    if configured:
+        return Path(configured)
+    return _repo_root() / "config" / "universe.csv"
+
+
+@dataclass(frozen=True)
+class UniverseRow:
+    ticker: str
+    tab: str
+    cluster: str
+    status: str
+    basket: str
+
+    def is_speculative(self) -> bool:
+        basket = self.basket.strip().lower().replace("_", " ")
+        status = self.status.strip().lower().replace("_", " ")
+        return basket in {"2", "basket 2"} or status == "basket 2"
+
+    def screen_basket(self) -> str | None:
+        """Catalyst-lane id for the numeric screen, or None for basket 1."""
+        if self.is_speculative():
+            return "basket_2"
+        return None
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "ticker": self.ticker,
+            "tab": self.tab,
+            "cluster": self.cluster,
+            "status": self.status,
+            "basket": self.basket,
+        }
+
+
+def _row_from_mapping(raw: dict[str, str]) -> UniverseRow:
+    missing = [name for name in COLUMNS if name not in raw]
+    if missing:
+        raise ValueError(
+            "universe.csv must have columns "
+            + ",".join(COLUMNS)
+            + f"; missing {', '.join(missing)}"
+        )
+    ticker = raw["ticker"].strip().upper()
+    if not ticker:
+        raise ValueError("universe.csv row is missing a ticker")
+    return UniverseRow(
+        ticker=ticker,
+        tab=raw["tab"].strip(),
+        cluster=raw["cluster"].strip() or "unclustered",
+        status=raw["status"].strip(),
+        basket=str(raw["basket"]).strip(),
+    )
+
+
+def load_universe(path: str | Path | None = None, config: dict | None = None) -> list[UniverseRow]:
+    """Read the master list. A missing file is an empty universe."""
+    csv_path = Path(path) if path else universe_path(config)
+    if not csv_path.exists():
+        return []
+    with csv_path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        header = tuple(reader.fieldnames or ())
+        if header != COLUMNS:
+            raise ValueError(
+                "universe.csv columns must be "
+                + ",".join(COLUMNS)
+                + f"; got {','.join(header)}"
+            )
+        return [_row_from_mapping(row) for row in reader if (row.get("ticker") or "").strip()]
+
+
+def append_universe_row(
+    path: str | Path,
+    *,
+    ticker: str,
+    tab: str,
+    cluster: str,
+    status: str,
+    basket: str,
+) -> UniverseRow:
+    """Append one row. Creates the file with the header when it is new.
+
+    An existing ticker is left in place and the returned row is the one
+    already on disk, so a one-off retry does not duplicate the name.
+    """
+    csv_path = Path(path)
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    row = UniverseRow(
+        ticker=ticker.strip().upper(),
+        tab=tab.strip(),
+        cluster=cluster.strip() or "unclustered",
+        status=status.strip() or "Candidate",
+        basket=str(basket).strip() or "1",
+    )
+    existing = load_universe(csv_path) if csv_path.exists() else []
+    for prior in existing:
+        if prior.ticker == row.ticker:
+            return prior
+    new_file = not csv_path.exists() or csv_path.stat().st_size == 0
+    with csv_path.open("a", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=COLUMNS)
+        if new_file:
+            writer.writeheader()
+        writer.writerow(row.as_dict())
+    return row
+
+
+def resolve_universe_inputs(
+    tickers: list[str] | None,
+    baskets: dict[str, str] | None,
+    config: dict | None,
+    extra_rows: list[UniverseRow] | None = None,
+) -> tuple[list[str], dict[str, str], dict[str, UniverseRow]]:
+    """Fill tickers and catalyst baskets from the master list.
+
+    Explicit ``baskets`` win. Extra rows (a one-off name) win over the file
+    for the same ticker. When ``tickers`` is empty the file is the universe.
+    """
+    file_rows = load_universe(config=config)
+    by_ticker = {row.ticker: row for row in file_rows}
+    for row in extra_rows or []:
+        by_ticker[row.ticker] = row
+    chosen = [ticker.strip().upper() for ticker in tickers] if tickers else [row.ticker for row in file_rows]
+    # One-off names that are not in the file yet still belong in the run.
+    for row in extra_rows or []:
+        if row.ticker not in chosen:
+            chosen.append(row.ticker)
+    resolved_baskets = {key.upper(): value for key, value in (baskets or {}).items()}
+    for ticker in chosen:
+        meta = by_ticker.get(ticker)
+        if meta is None or ticker in resolved_baskets:
+            continue
+        screen_basket = meta.screen_basket()
+        if screen_basket:
+            resolved_baskets[ticker] = screen_basket
+    return chosen, resolved_baskets, by_ticker

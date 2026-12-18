@@ -27,6 +27,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from tradingagents.dataflows.eodhd import parse_fundamentals
+from tradingagents.research.universe import resolve_universe_inputs
 
 MetricProvider = Callable[[str], dict | None]
 
@@ -306,7 +307,7 @@ def _evaluate(
 
 
 def run_numeric_screen(
-    tickers: Iterable[str],
+    tickers: Iterable[str] | None,
     provider: MetricProvider,
     *,
     baskets: dict[str, str] | None = None,
@@ -320,8 +321,10 @@ def run_numeric_screen(
     ``baskets`` maps ticker → basket id (``basket_2``, ``fda``, …).
     ``sectors`` maps ticker → sector (``financials``, ``utilities``, ``reits``,
     ``midstream``, ``commodities``). A ``sector`` field on the metrics dict
-    is used when the map has no entry.
+    is used when the map has no entry. An empty ticker list reads
+    ``config/universe.csv``.
     """
+    tickers, baskets, _meta = resolve_universe_inputs(list(tickers) if tickers else None, baskets, config)
     cuts = _screen_config(config)
     day = _as_of(as_of)
     revisit = (day + timedelta(days=int(cuts["revisit_days"]))).isoformat()

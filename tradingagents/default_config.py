@@ -1,6 +1,7 @@
 import os
 
 _TRADINGAGENTS_HOME = os.path.join(os.path.expanduser("~"), "tradingagents")
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Single source of truth for env-var → config-key overrides. To expose
 # a new config key for environment-based override, add a row here — no
@@ -291,6 +292,8 @@ DEFAULT_CONFIG = _apply_env_overrides({
     # Desk agents (trader, risk debators, and the rest of DESK_AGENTS) raise
     # unless this is true or terminal_mode is "trading_desk".
     "allow_trading_agents": False,
+    # Master list for the numeric screen and the batch portfolio manager.
+    "universe_file": os.path.join(_REPO_ROOT, "config", "universe.csv"),
     # Analyst pod for a research run when the caller passes the historical
     # (market, social, news, fundamentals) default. Sentiment and Market
     # stay in the repo; their responsibilities are folded into News.
@@ -446,14 +449,42 @@ DEFAULT_CONFIG = _apply_env_overrides({
         "on_demand": {
             "enabled": True,
             "cadence": "on_demand",
+            "use_llm": True,
             "cron": None,
             "timezone": "America/New_York",
+            "description": "When a name is added",
             "steps": [
                 "numeric_screen",
                 "analyst_memos",
                 "fact_check",
                 "batch_pm_ranked_buy_list",
             ],
+        },
+        "daily_code_only_reprice": {
+            "enabled": True,
+            "cadence": "daily",
+            "use_llm": False,
+            "cron": "0 6 * * *",
+            "timezone": "America/New_York",
+            "buy_fcf_yield_threshold": 0.05,
+            "description": "Code-only FCF reprice and threshold or kill-criterion flags",
+            "steps": [
+                "reprice_fcf_yields",
+                "flag_buy_threshold",
+                "flag_triggered_kill_criteria",
+            ],
+        },
+        "event_driven_memo": {
+            "enabled": True,
+            "cadence": "event",
+            "use_llm": True,
+            "cron": None,
+            "timezone": "America/New_York",
+            "description": (
+                "New LLM memo only when a Holding or Candidate reports earnings "
+                "or has a dated catalyst"
+            ),
+            "steps": ["llm_memo_for_event"],
         },
         "weekly_monday_preopen": {
             "enabled": True,
@@ -483,6 +514,17 @@ DEFAULT_CONFIG = _apply_env_overrides({
                 "full_rescreen",
                 "memos_for_new_candidates",
             ],
+        },
+        "trading_desk_twice_daily": {
+            "enabled": False,
+            "requires_trading_desk": True,
+            "cadence": "twice_daily",
+            "use_llm": True,
+            "timezone": "America/Los_Angeles",
+            "times": ["05:30", "12:30"],
+            "cron": ["30 5 * * 1-5", "30 12 * * 1-5"],
+            "description": "5:30 AM PT pre-open and 12:30 PM PT early afternoon",
+            "steps": ["trading_desk_llm_pass"],
         },
     },
 })

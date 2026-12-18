@@ -175,6 +175,9 @@ def rank_buy_list(
             "cluster": row.get("cluster") or "unclustered",
             "speculative": bool(row.get("speculative")),
             "fcf_yield": None if fcf_yield_rank(row) == float("-inf") else fcf_yield_rank(row),
+            "tab": row.get("tab"),
+            "status": row.get("status"),
+            "basket": row.get("basket"),
         })
     return {
         "buy_list": buy_list,

@@ -10,6 +10,15 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Master universe and research cadence.** `config/universe.csv`
+  (`ticker,tab,cluster,status,basket`) is the default list for the numeric
+  screen and the batch portfolio manager. `POST /research/one-off` screens
+  one ad-hoc name and can append it. Research mode reprices FCF yields daily
+  in code (`daily_code_only_reprice`, no LLM) and writes a new memo only on
+  an earnings date or a dated catalyst (`event_driven_memo`). The 5:30 AM PT
+  and 12:30 PM PT LLM clock is `trading_desk_twice_daily` and stays off
+  unless trading-desk mode is opted in.
+
 - **Research-screen gates.** SBC-adjusted FCF must be positive and FCF
   conversion must clear a configurable floor; ROIC must be above 10%.
   FCF yield ranks names and is not a hard cut. Financials, utilities,

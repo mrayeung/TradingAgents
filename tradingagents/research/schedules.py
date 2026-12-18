@@ -1,19 +1,22 @@
 """Research schedules.
 
-Three jobs, read from config (``schedules``):
+Research mode does not re-run LLM memos on a twice-daily clock. The jobs
+are:
 
-* ``on_demand`` — user adds names, then numeric screen, memos, fact check,
+* ``on_demand`` — a name is added, then numeric screen, memos, fact check,
   and the batch ranked buy list. No clock.
+* ``daily_code_only_reprice`` — every day, ``use_llm: false``. Reprice FCF
+  yields and flag a buy-threshold cross or a kill criterion.
+* ``event_driven_memo`` — a new LLM memo only when a Holding or Candidate
+  reports earnings or has a dated catalyst. Not clock-due.
 * ``weekly_monday_preopen`` — Monday 08:30 America/New_York, before the
-  09:30 cash open. Reprice FCF yields, flag kill criteria, refresh catalysts
-  inside the next 30 days.
-* ``quarterly_post_earnings_13f`` — first Monday on or after the 15th of
-  February, May, August, and November (after earnings season and the 13F
-  deadline). Full re-screen, then memos only for names that are new
-  candidates.
+  09:30 cash open.
+* ``quarterly_post_earnings_13f`` — first Monday on or after the 20th of
+  February, May, August, and November.
+* ``trading_desk_twice_daily`` — 05:30 and 12:30 America/Los_Angeles, only
+  when trading-desk mode is explicitly opted in.
 
-Nothing here starts a thread on import. ``POST /research/schedules/{id}/run``
-and ``ResearchScheduler.due`` are the entry points a cron process can call.
+Nothing here starts a thread on import.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from tradingagents.research.flags import trading_agents_opted_in
 from tradingagents.research.numeric_screen import ScreenResult, coerce_metrics, run_numeric_screen
 from tradingagents.research.thesis import ThesisBook
 
@@ -39,14 +43,42 @@ def default_schedules() -> dict[str, dict]:
         "on_demand": {
             "enabled": True,
             "cadence": "on_demand",
+            "use_llm": True,
             "cron": None,
             "timezone": "America/New_York",
+            "description": "When a name is added",
             "steps": [
                 "numeric_screen",
                 "analyst_memos",
                 "fact_check",
                 "batch_pm_ranked_buy_list",
             ],
+        },
+        "daily_code_only_reprice": {
+            "enabled": True,
+            "cadence": "daily",
+            "use_llm": False,
+            "cron": "0 6 * * *",
+            "timezone": "America/New_York",
+            "buy_fcf_yield_threshold": 0.05,
+            "description": "Code-only FCF reprice and threshold or kill-criterion flags",
+            "steps": [
+                "reprice_fcf_yields",
+                "flag_buy_threshold",
+                "flag_triggered_kill_criteria",
+            ],
+        },
+        "event_driven_memo": {
+            "enabled": True,
+            "cadence": "event",
+            "use_llm": True,
+            "cron": None,
+            "timezone": "America/New_York",
+            "description": (
+                "New LLM memo only when a Holding or Candidate reports earnings "
+                "or has a dated catalyst"
+            ),
+            "steps": ["llm_memo_for_event"],
         },
         "weekly_monday_preopen": {
             "enabled": True,
@@ -77,6 +109,17 @@ def default_schedules() -> dict[str, dict]:
                 "memos_for_new_candidates",
             ],
         },
+        "trading_desk_twice_daily": {
+            "enabled": False,
+            "requires_trading_desk": True,
+            "cadence": "twice_daily",
+            "use_llm": True,
+            "timezone": "America/Los_Angeles",
+            "times": ["05:30", "12:30"],
+            "cron": ["30 5 * * 1-5", "30 12 * * 1-5"],
+            "description": "5:30 AM PT pre-open and 12:30 PM PT early afternoon",
+            "steps": ["trading_desk_llm_pass"],
+        },
     }
 
 
@@ -102,22 +145,40 @@ def quarterly_run_dates(year: int, config: dict | None = None) -> list[date]:
     return dates
 
 
+def _schedule_enabled(spec: dict, config: dict | None) -> bool:
+    """Trading-desk clocks stay off until the desk is explicitly opted in."""
+    if spec.get("requires_trading_desk"):
+        return trading_agents_opted_in(config)
+    return bool(spec.get("enabled", True))
+
+
 def is_due(schedule_id: str, when: date | datetime, config: dict | None = None) -> bool:
     """Whether ``when`` is a run date for ``schedule_id``.
 
-    Weekly: Monday. The clock (08:30) is the cron field; a date-only check
-    is the weekday. Quarterly: the Monday-on-or-after-the-15th dates.
-    On demand is never "due" from the clock.
+    Weekly: Monday. Quarterly: the Monday on or after the 20th.
+    Daily code reprice: every calendar day. Twice-daily desk: 05:30 and
+    12:30 America/Los_Angeles on weekdays, and only after a desk opt-in.
+    On-demand and event-driven memos are never due from the clock.
     """
     spec = _schedule_config(config).get(schedule_id) or {}
-    if not spec.get("enabled", True):
+    if not _schedule_enabled(spec, config):
         return False
     day = when.date() if isinstance(when, datetime) else when
     cadence = spec.get("cadence")
+    if cadence == "daily":
+        return True
     if cadence == "weekly":
         return day.weekday() == 0
     if cadence == "quarterly":
         return day in quarterly_run_dates(day.year, config)
+    if cadence == "twice_daily":
+        if not isinstance(when, datetime):
+            return False
+        zone = ZoneInfo(spec.get("timezone") or "America/Los_Angeles")
+        local = when.astimezone(zone) if when.tzinfo else when.replace(tzinfo=zone)
+        slot = f"{local.hour:02d}:{local.minute:02d}"
+        times = set(spec.get("times") or [])
+        return local.weekday() < 5 and slot in times
     return False
 
 
@@ -125,7 +186,7 @@ def due_schedules(when: date | datetime, config: dict | None = None) -> list[str
     return [
         row["id"]
         for row in schedule_definitions(config)
-        if row["id"] != "on_demand" and is_due(row["id"], when, config)
+        if row.get("cadence") not in {"on_demand", "event"} and is_due(row["id"], when, config)
     ]
 
 
