@@ -913,25 +913,30 @@ class TestUniverseFile:
     def test_seed_file_has_the_master_columns_and_rows(self):
         path = universe_path(_cfg())
         rows = load_universe(path)
-        assert [row.as_dict() for row in rows] == [
-            {
-                "ticker": "ASML",
-                "tab": "Technology",
-                "cluster": "Semi equipment",
-                "status": "Candidate",
-                "basket": "1",
-            },
-            {
-                "ticker": "LEU",
-                "tab": "Nuclear & Rare Earth",
-                "cluster": "Nuclear fuel",
-                "status": "Basket 2",
-                "basket": "2",
-            },
-        ]
-        assert rows[0].is_speculative() is False
-        assert rows[1].is_speculative() is True
-        assert rows[1].screen_basket() == "basket_2"
+        assert len(rows) == 421
+        tickers = [row.ticker for row in rows]
+        assert len(tickers) == len(set(tickers))
+        by_ticker = {row.ticker: row for row in rows}
+        assert by_ticker["ASML"].as_dict() == {
+            "ticker": "ASML",
+            "tab": "Technology",
+            "cluster": "Semi equipment",
+            "status": "Candidate",
+            "basket": "1",
+        }
+        assert by_ticker["LEU"].as_dict() == {
+            "ticker": "LEU",
+            "tab": "Nuclear & Rare Earth",
+            "cluster": "Nuclear fuel",
+            "status": "Basket 2",
+            "basket": "2",
+        }
+        assert by_ticker["ASML"].is_speculative() is False
+        assert by_ticker["LEU"].is_speculative() is True
+        assert by_ticker["LEU"].screen_basket() == "basket_2"
+        fda = [row for row in rows if row.tab == "Catalysts" and row.basket == "2"]
+        assert len(fda) == 45
+        assert all(row.is_speculative() and row.screen_basket() == "basket_2" for row in fda)
 
     def test_csv_cluster_and_basket_2_cap_the_buy_list(self, tmp_path):
         path = tmp_path / "universe.csv"
