@@ -9,6 +9,8 @@ import yfinance as yf
 from stockstats import wrap
 from yfinance.exceptions import YFRateLimitError
 
+from tradingagents.dataflows.feed_telemetry import note_cache_hit, note_live_call
+
 from .config import get_config
 from .symbol_utils import NoMarketDataError, normalize_symbol
 from .utils import safe_ticker_component
@@ -264,8 +266,10 @@ def load_ohlcv(symbol: str, curr_date: str) -> pd.DataFrame:
             and not _needs_same_day_refresh(data_file, curr_date_dt, today_date)
         ):
             data = cached
+            note_cache_hit("yfinance")
 
     if data is None:
+        note_live_call("yfinance")
         downloaded = yf_retry(lambda: yf.download(
             canonical,
             start=start_str,

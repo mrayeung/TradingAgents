@@ -18,6 +18,7 @@ from tradingagents.research.numeric_screen import (
     sector_rank_score,
 )
 from tradingagents.research.sector_kpis import format_kpi_detail
+from tradingagents.research.tiers import select_tier2, tier2_top_n
 from tradingagents.research.universe import append_universe_row, load_universe, universe_path
 
 
@@ -80,6 +81,17 @@ def format_dry_run(result: ScreenResult, *, source: str, timing: dict | None = N
             score_text = "-" if score is None else f"{score:.4f}"
             parts.append(f"{index} {row.ticker} {score_text}")
         lines.append(f"  {sector}: " + ", ".join(parts))
+    promoted = select_tier2(result.passed, config=DEFAULT_CONFIG, as_of=result.as_of)
+    lines.append(
+        f"tier1_passers {len(result.passed)}  "
+        f"tier2_promoted {len(promoted)}  "
+        f"tier2_top_n_per_sector {tier2_top_n(DEFAULT_CONFIG)}"
+    )
+    if promoted:
+        lines.append(
+            "tier2: "
+            + ", ".join(f"{item['ticker']}[{'+'.join(item['reasons'])}]" for item in promoted)
+        )
     from tradingagents.dataflows.eodhd import eodhd_stats
 
     stats = eodhd_stats()

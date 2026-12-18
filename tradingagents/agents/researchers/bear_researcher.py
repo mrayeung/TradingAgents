@@ -20,6 +20,7 @@ def create_bear_researcher(llm):
         sentiment_report = state["sentiment_report"]
         news_report = state["news_report"]
         fundamentals_report = state["fundamentals_report"]
+        valuation_report = state.get("valuation_report", "")
         instrument_context = get_instrument_context_from_state(state)
         from tradingagents.research.sector_kpis import format_sector_kpi_prompt
 
@@ -51,6 +52,7 @@ Quantitative analyst (Markov 2.0 regime/edge) report: {quantitative_report}
 Social media sentiment report: {sentiment_report}
 Latest world affairs news: {news_report}
 {fundamentals_label}: {fundamentals_report}
+Valuation report: {valuation_report}
 Conversation history of the debate: {history}
 Last bull argument: {current_response}
 Use this information to deliver a compelling bear argument, refute the bull's claims, and engage in a dynamic debate that demonstrates the risks and weaknesses of investing in the {target_label}.

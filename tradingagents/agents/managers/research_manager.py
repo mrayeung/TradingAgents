@@ -25,6 +25,9 @@ def create_research_manager(llm):
 
         investment_debate_state = state["investment_debate_state"]
         memo_addon = research_memo_addon(state, get_config())
+        valuation_report = state.get("valuation_report", "")
+        fundamentals_report = state.get("fundamentals_report", "")
+        news_report = state.get("news_report", "")
 
         prompt = f"""As the Research Manager and debate facilitator, your role is to critically evaluate this round of debate and deliver a clear, actionable investment plan for the trader.
 
@@ -42,6 +45,11 @@ def create_research_manager(llm):
 Commit to a directional stance only when the debate's strongest arguments clearly warrant one. Choose Hold when the evidence is balanced, materially conflicting, ambiguous, or insufficient to justify changing exposure; do not manufacture a direction merely to appear decisive. Weigh the bull and bear cases on their merits, independent of which side spoke first or last.
 
 ---
+
+**Analyst reports:**
+Valuation report: {valuation_report}
+Company fundamentals report: {fundamentals_report}
+Latest world affairs news: {news_report}
 
 **Debate History:**
 {history}

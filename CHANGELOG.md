@@ -10,6 +10,41 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Three-tier research lane.** Tier 0 is the code screen. Tier 1 is one
+  Flash memo per passer. Tier 2 promotes the top 3 per sector plus
+  materiality and catalyst hits. The research clock is 00:30 PT with
+  concurrency 8. The desk stays at 05:30 and 12:30 PT.
+
+- **Valuation report, clause-bounded fact check, and 28 names.** Bull,
+  Bear, and the Research Manager see `valuation_report`. Fact check binds
+  a number to the nearest label in the same clause. The universe adds 28
+  names (449). `PCAR` uses the captive-finance exclusion. `RCI` and
+  `LNVGY` are manual coverage. `MNST` is debt-free as of 2026-12-18.
+  `NVR` uses a $910m FY2025 10-K debt override. Ranking caps ROIC at 100%.
+
+- **High-reasoning reports and feed telemetry.** High-reasoning nodes
+  get a 16384-token completion cap, and an empty `length` stop retries
+  once at a lower effort. Finnhub, SEC, Yahoo, Google News, and EODHD
+  share the per-run feed counters. EODHD error text redacts `api_token`.
+
+- **Debt-free allowlist.** Dated entries (`CPRT`, `EME`, `SFM`) zero
+  funded debt. `EME` keeps finance leases. `SFM` keeps the lease-adjusted
+  retail leverage. `MNST` stays pending and in review.
+
+- **Operating-capital ROIC and financials debt skip.** Negative equity or
+  invested capital uses NOPAT over net PP&E plus net working capital, flagged
+  `roic_operating_capital`. Financials skip every corporate debt check.
+  Current `SeniorNotes` and `LiabilityRelatedToSaleOfFutureRoyalties` count
+  as debt.
+
+- **Screen debt lines, EBIT fallback, and SEC contact.** A current low
+  coupon is `low_implied_rate`, not a data gap. `InterestIncomeExpense*Net`
+  is not interest expense. A debt tag that stopped more than 18 months ago
+  is `debt_line_discontinued` and routes to review. Stale operating income
+  falls back to pretax plus interest. Capex, operating cash flow, and FCF
+  alignment use the newest period across candidate tags. `DE` and `FWONK`
+  are manual coverage. SEC requests read `SEC_USER_AGENT`.
+
 - **Valuation units, forced analyst reports, and immaterial SBC.**
   Dividend yield and debt/equity keep yfinance's percent units. A tool
   cap writes the analyst report with tools unbound. `get_macro_indicators`

@@ -934,7 +934,7 @@ class TestUniverseFile:
     def test_seed_file_has_the_master_columns_and_rows(self):
         path = universe_path(_cfg())
         rows = load_universe(path)
-        assert len(rows) == 421
+        assert len(rows) == 449
         tickers = [row.ticker for row in rows]
         assert len(tickers) == len(set(tickers))
         by_ticker = {row.ticker: row for row in rows}
@@ -1141,12 +1141,12 @@ class TestUniverseSectorMap:
                 "commodities",
             }
         assert counts == {
-            "industrial": 325,
-            "financials": 48,
+            "industrial": 342,
+            "financials": 56,
             "utilities": 8,
             "reits": 10,
             "midstream": 5,
-            "commodities": 25,
+            "commodities": 28,
         }
         assert screen_sector_for("Energy", "Integrated majors") is None
         assert screen_sector_for("Energy", "Midstream") == "midstream"
@@ -1852,8 +1852,10 @@ class TestDebtCet1AndProxyReview:
 
         assert parsed(20.0)["debt_tag_partial"] is False
         assert parsed(120.0)["debt_tag_partial"] is False
-        assert parsed(19.0)["debt_tag_partial"] is True
+        assert parsed(19.0)["debt_tag_partial"] is False
+        assert parsed(19.0)["low_implied_rate"] is True
         assert parsed(121.0)["debt_tag_partial"] is True
+        assert parsed(121.0)["low_implied_rate"] is False
         assert parsed(19.0)["implied_interest_rate"] == pytest.approx(0.019)
 
         stale_long_term = parse_companyfacts(
@@ -2158,16 +2160,17 @@ class TestDebtTagsLeasesAndUtilityFFO:
             as_of="2026-06-01",
         )
         assert without_tag["debt_assumed_zero"] is False
-        assert without_tag["debt_unresolved"] is True
+        assert without_tag["debt_unresolved"] is False
+        assert without_tag["debt_line_discontinued"] is True
         unresolved = run_numeric_screen(
             ["WMB"],
-            lambda ticker: without_tag,
+            lambda ticker: {**without_tag, "self_funding_2y": 10.0},
             config=_cfg(),
             as_of="2026-06-01",
         )
         assert unresolved.passed == []
-        assert unresolved.data_gap[0].extra["debt_unresolved"] is True
-        assert "debt_unresolved" in unresolved.data_gap[0].reasons
+        assert unresolved.data_gap == []
+        assert unresolved.review[0].extra["debt_line_discontinued"] is True
 
     def test_alternate_debt_tags_are_not_stacked(self):
         from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
@@ -2221,10 +2224,12 @@ class TestDebtTagsLeasesAndUtilityFFO:
         assert small["total_debt"] == pytest.approx(0.0)
         borderline = parsed(50.0, 2019)
         assert borderline["debt_assumed_zero"] is False
-        assert borderline["debt_unresolved"] is True
+        assert borderline["debt_line_discontinued"] is True
+        assert borderline["debt_unresolved"] is False
         current_interest = parsed(10.0, 2025)
         assert current_interest["debt_assumed_zero"] is False
-        assert current_interest["debt_unresolved"] is True
+        assert current_interest["debt_line_discontinued"] is True
+        assert current_interest["debt_unresolved"] is False
         screened = run_numeric_screen(
             ["FNV"],
             lambda ticker: {**current_interest, "royalty": True},
@@ -2233,7 +2238,8 @@ class TestDebtTagsLeasesAndUtilityFFO:
             as_of="2026-06-01",
         )
         assert screened.passed == []
-        assert screened.data_gap[0].outcome == "data_gap"
+        assert screened.data_gap == []
+        assert screened.review[0].extra["debt_line_discontinued"] is True
 
     def test_operating_leases_join_debt_for_casinos_retail_and_restaurants(self):
         from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
@@ -2492,10 +2498,10 @@ class TestSectorDebtRules:
         assert negative_tax["after_tax_cost_of_debt"] == pytest.approx(0.10)
 
         screened = run_numeric_screen(
-            ["CAT", "DE", "FAST"],
+            ["CAT", "PH", "FAST"],
             lambda ticker: {
                 "CAT": _debt_base(roic=0.20, interest_expense=1.0, fcf_yield=0.02),
-                "DE": _debt_base(roic=0.12, interest_expense=8.0, operating_income=80.0, fcf_yield=0.25),
+                "PH": _debt_base(roic=0.12, interest_expense=8.0, operating_income=80.0, fcf_yield=0.25),
                 "FAST": _debt_base(
                     roic=0.11,
                     interest_expense=10.0,
@@ -2517,17 +2523,17 @@ class TestSectorDebtRules:
         by_ticker = {row.ticker: row for row in screened.all_rows()}
         assert by_ticker["CAT"].extra["debt_quality_label"] == "good"
         assert by_ticker["CAT"].outcome == "pass"
-        assert by_ticker["DE"].extra["debt_quality_label"] == "neutral"
-        assert by_ticker["DE"].outcome == "pass"
+        assert by_ticker["PH"].extra["debt_quality_label"] == "neutral"
+        assert by_ticker["PH"].outcome == "pass"
         assert by_ticker["FAST"].extra["debt_quality_label"] == "bad"
         assert by_ticker["FAST"].extra["weak_debt_spread"] is True
         assert by_ticker["FAST"].extra["debt_spread_bad"] is True
         assert by_ticker["FAST"].extra["debt_quality_spread"] < 0.02
         assert by_ticker["FAST"].outcome == "pass"
         ranked = dict(rank_passes_by_sector(screened.passed))
-        assert [row.ticker for row in ranked["industrial"]] == ["CAT", "DE", "FAST"]
+        assert [row.ticker for row in ranked["industrial"]] == ["CAT", "PH", "FAST"]
         assert sector_rank_score(by_ticker["CAT"]) == pytest.approx(by_ticker["CAT"].extra["debt_quality_spread"])
-        assert sector_rank_score(by_ticker["DE"]) != pytest.approx(0.25)
+        assert sector_rank_score(by_ticker["PH"]) != pytest.approx(0.25)
 
     def test_debt_quality_flags(self):
         from tradingagents.research.sector_debt import debt_quality
@@ -2684,7 +2690,7 @@ class TestSectorDebtRules:
             assert by_ticker[ticker].extra["zero_debt_allowlisted"] is True
             assert "missing total_debt" not in by_ticker[ticker].reasons
         assert by_ticker["CAT"].outcome == "pass"
-        assert by_ticker["DE"].outcome == "pass"
+        assert by_ticker["DE"].outcome == "manual_coverage"
         assert not any("net_debt_to_ebitda" in reason for reason in by_ticker["CAT"].reasons)
 
     def test_interest_coverage_bands(self):
@@ -3073,17 +3079,33 @@ class TestInputPeriodsAndCoverageRules:
         assert parsed["period_ends"]["stock_based_compensation"] == "2016-12-31"
         assert parsed["period_ends"]["sbc_adjusted_fcf"] == "2016-12-31"
 
-    def test_stale_interest_expense_does_not_hide_a_later_net_tag(self):
+    def test_stale_interest_expense_does_not_hide_later_cash_interest(self):
         from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
 
         facts = _healthy_facts(
             InterestExpense=_xbrl_series([(2014, 1.8)]),
-            InterestIncomeExpenseNet=_xbrl_series([(2023, -1.5)]),
-            InterestIncomeExpenseNonoperatingNet=_xbrl_series([(2025, -1.801)]),
+            InterestIncomeExpenseNet=_xbrl_series([(2025, -9.9)]),
+            InterestIncomeExpenseNonoperatingNet=_xbrl_series([(2025, -9.9)]),
+            InterestPaidNet=_xbrl_series([(2025, 1.801)]),
         )
         parsed = parse_companyfacts(facts, as_of="2026-12-18")
         assert parsed["interest_expense"] == pytest.approx(1.801)
         assert parsed["period_ends"]["interest_expense"] == "2025-12-31"
+
+    def test_interest_income_expense_net_is_not_interest_expense(self):
+        from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
+
+        facts = _healthy_facts(
+            InterestExpense=_xbrl_series([(2014, 1.8)]),
+            InterestIncomeExpenseNonoperatingNet=_xbrl_series([(2025, -9.9)]),
+        )
+        parsed = parse_companyfacts(facts, as_of="2026-12-18")
+        # The net tag is current and is not used. The 2014 expense tag is
+        # outside the debt window, so interest is not filled from it either.
+        assert parsed["interest_expense"] is None
+        assert parsed["debt_components"]["interest_expense"]["tag"] == "InterestExpense"
+        assert parsed["debt_components"]["interest_expense"]["period"] == "2014-12-31"
+        assert parsed["debt_components"]["interest_expense"]["value"] == pytest.approx(1.8)
 
     def test_current_20f_is_manual_coverage_and_current_10k_stays_in_screen(self):
         from tradingagents.dataflows.sec_companyfacts import annual_filer_form, parse_companyfacts

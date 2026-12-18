@@ -398,6 +398,19 @@ DEFAULT_CONFIG = _apply_env_overrides({
         "default_cash_target": 0.15,
     },
 
+    # Three-tier research lane. Tier 0 is the code screen. Tier 2 takes
+    # the top N passers in each sector plus materiality and catalyst hits.
+    "research_pipeline": {
+        "tier2_top_n_per_sector": 3,
+        "concurrency": 8,
+        "catalyst_window_days": 30,
+        "materiality_score_delta": 0.05,
+        "materiality_roic_delta": 0.02,
+        "materiality_fcf_delta": 0.01,
+        "materiality_leverage_delta": 0.25,
+        "materiality_price_pct": 0.08,
+    },
+
     # Quality gates. FCF yield is computed (net of SBC) for ranking only
     # and is not a hard cut. No LLM.
     "numeric_screen": {
@@ -550,6 +563,21 @@ DEFAULT_CONFIG = _apply_env_overrides({
             "steps": [
                 "full_rescreen",
                 "memos_for_new_candidates",
+            ],
+        },
+        "research_nightly": {
+            "enabled": True,
+            "cadence": "nightly",
+            "use_llm": True,
+            "timezone": "America/Los_Angeles",
+            "times": ["00:30"],
+            "cron": "30 0 * * *",
+            "concurrency": 8,
+            "description": "00:30 America/Los_Angeles. Tier 0 code screen, Tier 1 Flash triage, Tier 2 promotion.",
+            "steps": [
+                "tier0_code_screen",
+                "tier1_flash_triage",
+                "tier2_promote",
             ],
         },
         "trading_desk_twice_daily": {

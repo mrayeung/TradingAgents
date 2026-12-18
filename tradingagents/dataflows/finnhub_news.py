@@ -16,9 +16,9 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 from datetime import datetime, timedelta
-from typing import Optional
+
+from tradingagents.dataflows.feed_telemetry import note_live_call
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +38,7 @@ def _get_client():
     except ImportError:
         raise FinnhubUnavailableError(
             "finnhub-python not installed — run: pip install finnhub-python"
-        )
+        ) from None
     api_key = os.getenv("FINNHUB_API_KEY", "").strip()
     if not api_key:
         raise FinnhubUnavailableError(
@@ -67,6 +67,7 @@ def get_news_finnhub(ticker: str, start_date: str, end_date: str) -> str:
     """
     try:
         client = _get_client()
+        note_live_call("finnhub")
         articles = client.company_news(ticker, _from=start_date, to=end_date)
 
         if not articles:
@@ -124,6 +125,7 @@ def get_global_news_finnhub(
     """
     try:
         client = _get_client()
+        note_live_call("finnhub")
         # Finnhub general news categories: general, forex, crypto, merger
         articles = client.general_news("general", min_id=0)
 
@@ -199,6 +201,7 @@ def get_social_sentiment_finnhub(
     """
     try:
         client = _get_client()
+        note_live_call("finnhub")
         data = client.stock_social_sentiment(ticker, _from=start_date, to=end_date)
 
         reddit  = data.get("reddit", [])

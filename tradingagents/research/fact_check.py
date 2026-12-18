@@ -50,7 +50,7 @@ _REQUIRED_TOKENS = {
     "cet1": ("cet1", "cet-1", "common equity tier 1", "common equity tier one"),
 }
 
-_NUMBER = re.compile(r"(-?\d+(?:\.\d+)?)\s*(%|x)?", re.IGNORECASE)
+_NUMBER = re.compile(r"(?<![\w.])(-?\d+(?:\.\d+)?)\s*(%|x)?(?![\w.])", re.IGNORECASE)
 
 
 @dataclass
@@ -208,28 +208,54 @@ def fact_check_memo(
     result = FactCheck(missing_required=missing)
     lowered = text.lower()
     label_hits = _label_hits(lowered)
-    occupied: list[tuple[int, int]] = []
+    seen_flags: set[tuple] = set()
 
-    for index, (idx, end, metric) in enumerate(label_hits):
-        if any(not (end <= lo or idx >= hi) for lo, hi in occupied):
-            continue
-        next_label = label_hits[index + 1][0] if index + 1 < len(label_hits) else end + 64
-        window_end = min(next_label, end + 64)
-        window = text[end:window_end]
-        numbers = list(_NUMBER.finditer(window))
-        if not numbers:
-            continue
-        expected = _source_for(metric, source)
-        if not expected:
-            continue
-        # The number has to belong to this label. The next metric's number
-        # is outside the window, so ROTCE is not read as ROIC.
-        for match in numbers[: 2 if metric == "fair_value" else 1]:
+    for clause_start, clause_end in _clause_spans(text):
+        labels = [
+            (idx, end, metric)
+            for idx, end, metric in label_hits
+            if clause_start <= idx and end <= clause_end
+        ]
+        numbers = [
+            (clause_start + match.start(), clause_start + match.end(), match)
+            for match in _NUMBER.finditer(text[clause_start:clause_end])
+        ]
+        # Each number binds to the nearest label inside this clause, so
+        # "84.5% ROIC, 163.8% ROTCE" does not cross the comma.
+        assigned: dict[int, tuple[int, tuple]] = {}
+        for num_start, num_end, match in numbers:
+            best_i = None
+            best_dist = None
+            for index, (idx, end, _metric) in enumerate(labels):
+                if num_end <= idx:
+                    dist = idx - num_end
+                elif end <= num_start:
+                    dist = num_start - end
+                else:
+                    dist = 0
+                if best_dist is None or dist < best_dist:
+                    best_dist = dist
+                    best_i = index
+            if best_i is None or best_dist is None:
+                continue
+            previous = assigned.get(best_i)
+            if previous is None or best_dist < previous[0]:
+                assigned[best_i] = (best_dist, (num_start, num_end, match))
+        for index, (idx, end, metric) in enumerate(labels):
+            pick = assigned.get(index)
+            if pick is None:
+                continue
+            _dist, (num_start, num_end, match) = pick
+            expected = _source_for(metric, source)
+            if not expected:
+                continue
             raw = float(match.group(1))
             unit = (match.group(2) or "").lower() or None
             cited = _scale(raw, unit, expected[0])
             matched = any(_close(cited, target, relative, absolute) for target in expected)
-            context = text[idx : end + match.end()].replace("\n", " ")
+            left = min(idx, num_start)
+            right = max(end, num_end)
+            context = text[left:right].replace("\n", " ")
             record = {
                 "metric": metric,
                 "memo_value": cited,
@@ -238,18 +264,18 @@ def fact_check_memo(
             }
             result.checked.append(record)
             if not matched:
+                flag = (metric, round(cited, 6), round(float(expected[0]), 6))
+                if flag in seen_flags:
+                    continue
+                seen_flags.add(flag)
                 result.mismatches.append(
                     FactMismatch(
                         metric=metric,
                         memo_value=cited,
-                        source_value=float(expected[0]) if len(expected) == 1 else cited,
+                        source_value=float(expected[0]),
                         context=context,
                     )
                 )
-                if len(expected) > 1:
-                    result.mismatches[-1].source_value = expected[0]
-                    record["source_value"] = expected
-        occupied.append((idx, end + numbers[0].end()))
     from tradingagents.research.sector_kpis import memo_citation_failures
 
     for item in memo_citation_failures(memo, source.get("memo_kpis") or []):
@@ -271,6 +297,23 @@ def fact_check_memo(
             )
         )
     return result
+
+
+def _clause_spans(text: str) -> list[tuple[int, int]]:
+    """Spans split on comma, semicolon, period, newline, and parentheses."""
+    spans: list[tuple[int, int]] = []
+    start = 0
+    for index, char in enumerate(text):
+        if char in ",;\n()" or (
+            char == "."
+            and (index + 1 >= len(text) or not text[index + 1].isdigit())
+        ):
+            if index > start:
+                spans.append((start, index))
+            start = index + 1
+    if start < len(text):
+        spans.append((start, len(text)))
+    return spans
 
 
 def _label_hits(lowered: str) -> list[tuple[int, int, str]]:

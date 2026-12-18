@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import yfinance as yf
 
+from tradingagents.dataflows.feed_telemetry import note_live_call
+
 SECTOR_VALUATION_FRAMEWORKS: dict[str, dict] = {
     "Technology": {
         "primary_metrics": ["forward_pe", "ev_to_revenue", "ev_to_ebitda", "price_to_sales"],
@@ -262,6 +264,7 @@ def get_current_multiples(ticker: str) -> str:
       2. Valuation multiples table
       3. Sector framework: which metrics to focus on and why
     """
+    note_live_call("yfinance")
     stock = yf.Ticker(ticker)
     info = stock.info or {}
     return format_current_multiples(ticker, info)
@@ -279,6 +282,7 @@ def get_historical_multiples(ticker: str, years: int = 3) -> str:
 
     Returns a Markdown table. Missing data rows are shown as N/A.
     """
+    note_live_call("yfinance")
     stock = yf.Ticker(ticker)
     info = stock.info or {}
 
@@ -408,6 +412,7 @@ def get_peer_multiples(peer_tickers: list[str]) -> str:
     rows = []
     for ticker in peer_tickers:
         try:
+            note_live_call("yfinance")
             info = yf.Ticker(ticker).info or {}
             if not info.get("shortName") and not info.get("longName"):
                 continue  # empty — ticker not found

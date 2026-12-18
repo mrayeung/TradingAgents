@@ -10,7 +10,12 @@ from langchain_openai import ChatOpenAI
 from tradingagents.runtime.retry_policy import call_with_retry
 
 from .api_key_env import get_api_key_env
-from .base_client import BaseLLMClient, normalize_content
+from .base_client import (
+    BaseLLMClient,
+    lower_reasoning_effort,
+    normalize_content,
+    truncated_empty,
+)
 from .capabilities import get_capabilities
 from .validators import validate_model
 
@@ -38,8 +43,25 @@ class NormalizedChatOpenAI(ChatOpenAI):
         # Bind super() here. A zero-arg super() inside the lambda raises
         # RuntimeError because the lambda has no __class__ cell.
         parent_invoke = super().invoke
-        return normalize_content(
+        result = normalize_content(
             call_with_retry(lambda: parent_invoke(input, config, **kwargs))
+        )
+        if not truncated_empty(result):
+            return result
+        extra = dict(getattr(self, "extra_body", None) or {})
+        reasoning = dict(extra.get("reasoning") or {})
+        current = reasoning.get("effort") or getattr(self, "reasoning_effort", None)
+        lowered = lower_reasoning_effort(None if current is None else str(current))
+        retry_kwargs = dict(kwargs)
+        if reasoning or getattr(self, "extra_body", None):
+            reasoning["effort"] = lowered
+            reasoning["enabled"] = True
+            extra["reasoning"] = reasoning
+            retry_kwargs["extra_body"] = extra
+        else:
+            retry_kwargs["reasoning_effort"] = lowered
+        return normalize_content(
+            call_with_retry(lambda: parent_invoke(input, config, **retry_kwargs))
         )
 
     def _get_request_payload(self, input_, *, stop=None, **kwargs):

@@ -39,6 +39,8 @@ from tradingagents.dataflows.sec_companyfacts import (
     apply_debt_policy,
 )
 from tradingagents.research.sector_debt import (
+    apply_debt_free_allowlist,
+    apply_manual_debt_override,
     classify_debt_policy,
     enforce_sector_debt,
     load_sector_debt_rules,
@@ -634,6 +636,41 @@ def _is_pre_revenue(metrics: dict[str, Any], catalyst: bool, as_of: date) -> boo
     return revenue is None or revenue <= 0
 
 
+MANUAL_COVERAGE_TICKERS = frozenset({"DE", "FWONK", "RCI", "LNVGY"})
+_CORPORATE_DEBT_FLAGS = (
+    "debt_line_discontinued",
+    "debt_tag_partial",
+    "debt_unresolved",
+    "debt_assumed_zero",
+    "low_implied_rate",
+    "explicit_zero_debt",
+)
+
+
+def _without_corporate_debt(raw: dict, reasons: list[str]) -> tuple[dict, list[str]]:
+    """Financials use ROTCE and CET1. Corporate debt flags do not apply."""
+    cleaned = dict(raw)
+    for key in _CORPORATE_DEBT_FLAGS:
+        cleaned[key] = False
+    cleaned.pop("last_debt_tag", None)
+    cleaned.pop("last_debt_period", None)
+    kept: list[str] = []
+    for reason in reasons:
+        text = reason.strip().lower()
+        if text in {"debt_tag_partial", "debt_unresolved", "missing total_debt"}:
+            continue
+        if text.startswith("review debt_line"):
+            continue
+        if "net_debt_to_ebitda" in text or text.startswith("missing net_debt") or text.startswith("stale net_debt"):
+            continue
+        if "interest_coverage" in text or "ebitda_interest" in text:
+            continue
+        if "debt_to_capital" in text:
+            continue
+        kept.append(reason)
+    return cleaned, kept
+
+
 def _outcome(reasons: list[str]) -> str:
     if not reasons:
         return "pass"
@@ -759,6 +796,8 @@ def run_numeric_screen(
                 ends.pop("cet1", None)
             raw = flag_missing_bank_cet1(raw, sector=sector)
         raw = apply_immaterial_sbc(raw, is_tech=_is_technology_for_sbc(meta), as_of=day)
+        raw = apply_debt_free_allowlist(raw, symbol, day)
+        raw = apply_manual_debt_override(raw, symbol, day)
         if raw.get("unavailable") == NO_FUNDAMENTALS_REASON:
             reasons = [NO_FUNDAMENTALS_REASON]
         elif fetch_error:
@@ -772,6 +811,19 @@ def run_numeric_screen(
             reasons = list(reasons) + _stale_reasons(raw, required, day)
             raw["ticker"] = symbol
             reasons, debt_flags = enforce_sector_debt(reasons, raw, policy, day)
+            if sector != "financials" and raw.get("debt_line_discontinued"):
+                reasons = [
+                    reason
+                    for reason in reasons
+                    if reason not in {"debt_unresolved", "debt_tag_partial", "missing total_debt"}
+                    and not reason.startswith("missing net_debt_to_ebitda")
+                    and not reason.startswith("missing roic")
+                    and not reason.startswith("stale net_debt_to_ebitda")
+                    and not reason.startswith("stale roic")
+                    and not reason.startswith("stale debt")
+                ]
+                if "review debt_line_discontinued" not in reasons:
+                    reasons.append("review debt_line_discontinued")
             raw = dict(raw)
             memo_fields = [str(item) for item in (raw.get("memo_required_fields") or [])]
             for key, value in debt_flags.items():
@@ -785,6 +837,8 @@ def run_numeric_screen(
                     raw[key] = value
             if memo_fields:
                 raw["memo_required_fields"] = memo_fields
+            if sector == "financials":
+                raw, reasons = _without_corporate_debt(raw, reasons)
             reasons.extend(sector_stale_reasons(raw))
         if not raw.get("price_source"):
             raw["price_source"] = "unset"
@@ -800,10 +854,15 @@ def run_numeric_screen(
             extra["universe_status"] = meta.status
         elif reasons == [NO_FUNDAMENTALS_REASON]:
             outcome = "excluded"
-        if raw.get("annual_form") in {"20-F", "40-F"} and raw.get("unavailable") != NO_FUNDAMENTALS_REASON:
+        manual_name = symbol in MANUAL_COVERAGE_TICKERS
+        foreign_filer = raw.get("annual_form") in {"20-F", "40-F"}
+        if (manual_name or foreign_filer) and raw.get("unavailable") != NO_FUNDAMENTALS_REASON:
             outcome = "manual_coverage"
             extra["needs_second_source"] = True
-            extra["annual_form"] = raw.get("annual_form")
+            if raw.get("annual_form"):
+                extra["annual_form"] = raw.get("annual_form")
+            if manual_name:
+                extra["manual_coverage_ticker"] = True
         # Pre-revenue Basket 2 / FDA names are not data gaps and cannot pass
         # on an assumed-zero debt stock.
         if _is_pre_revenue(raw, catalyst, day) and outcome in {"pass", "data_gap", "review"}:
@@ -926,6 +985,13 @@ def _annotate_banks(rows: list[ScreenRow], cuts: dict) -> None:
         row.extra["fast_loan_growth"] = bool(row.extra.pop("_loan_spread_fast", False) or top_quintile)
 
 
+def ranking_roic(value: float | None) -> float | None:
+    """ROIC used for ranking. Raw ROIC above 100% is capped; the record is not."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return min(float(value), 1.0)
+
+
 def sector_rank_score(row: ScreenRow) -> float | None:
     """Sector score. Banks use valuation_ratio (lower is cheaper).
 
@@ -942,6 +1008,9 @@ def sector_rank_score(row: ScreenRow) -> float | None:
     if extra.get("rank_on_debt_quality"):
         spread = extra.get("debt_quality_spread")
         if isinstance(spread, (int, float)) and not isinstance(spread, bool):
+            roic = row.roic
+            if isinstance(roic, (int, float)) and not isinstance(roic, bool) and roic > 1.0:
+                spread = float(spread) - (float(roic) - 1.0)
             bonus = extra.get("leverage_preference_bonus") or 0.0
             if isinstance(bonus, (int, float)) and not isinstance(bonus, bool):
                 return float(spread) + float(bonus)

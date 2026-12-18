@@ -8,6 +8,7 @@ the name is on a dated allowlist.
 
 from __future__ import annotations
 
+import calendar
 from datetime import date, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -32,6 +33,195 @@ def _num(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value)
+
+
+def _subtract_months(day: date, months: int) -> date:
+    year, month = day.year, day.month - months
+    while month <= 0:
+        month += 12
+        year -= 1
+    last = calendar.monthrange(year, month)[1]
+    return date(year, month, min(day.day, last))
+
+
+def debt_free_entry(
+    ticker: str,
+    rules: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Active debt-free allowlist row. ``verified: pending`` is not active."""
+    rules = rules if rules is not None else load_sector_debt_rules()
+    block = rules.get("debt_free_allowlist") or {}
+    entry = block.get((ticker or "").strip().upper())
+    if not isinstance(entry, dict):
+        return None
+    verified = entry.get("verified")
+    if verified is None or str(verified).strip().lower() == "pending":
+        return None
+    try:
+        datetime.strptime(str(verified)[:10], "%Y-%m-%d")
+    except ValueError:
+        return None
+    return entry
+
+
+def _windowed_amount(component: dict | None, cutoff: date) -> float | None:
+    if not isinstance(component, dict):
+        return None
+    value = component.get("value")
+    period = component.get("period")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not period:
+        return None
+    try:
+        current = date.fromisoformat(str(period)[:10]) >= cutoff
+    except ValueError:
+        return None
+    if not current:
+        return None
+    return abs(float(value))
+
+
+def _lease_stock(components: dict, cutoff: date, prefix: str) -> float:
+    total = _windowed_amount(components.get(prefix), cutoff)
+    if total is not None:
+        return total
+    noncurrent = _windowed_amount(components.get(f"{prefix}_noncurrent"), cutoff)
+    current = _windowed_amount(components.get(f"{prefix}_current"), cutoff)
+    if noncurrent is None and current is None:
+        return 0.0
+    return (noncurrent or 0.0) + (current or 0.0)
+
+
+def apply_manual_debt_override(
+    raw: dict, ticker: str, as_of: date, rules: dict[str, Any] | None = None
+) -> dict:
+    """Replace a missing XBRL debt stock with a filing-sourced amount.
+
+    The override is recorded on the row (amount, source, verified date) and
+    clears a stale-tag review so the name is screened on that debt.
+    """
+    rules = rules if rules is not None else load_sector_debt_rules()
+    entry = (rules.get("manual_debt_override") or {}).get((ticker or "").strip().upper())
+    if not isinstance(entry, dict) or not isinstance(raw, dict) or raw.get("unavailable"):
+        return raw
+    amount = entry.get("total_debt")
+    if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+        return raw
+    updated = dict(raw)
+    total = float(amount)
+    updated["manual_debt_override"] = True
+    updated["manual_debt_amount"] = total
+    updated["manual_debt_source"] = entry.get("source")
+    updated["manual_debt_verified"] = entry.get("verified")
+    updated["funded_debt"] = total
+    updated["financial_debt"] = total
+    updated["total_debt"] = total
+    updated["debt"] = total
+    updated["debt_line_discontinued"] = False
+    updated["debt_tag_partial"] = False
+    updated["debt_unresolved"] = False
+    cash = updated.get("cash")
+    cash_value = float(cash) if isinstance(cash, (int, float)) and not isinstance(cash, bool) else 0.0
+    updated["net_debt"] = total - cash_value
+    ebitda = updated.get("ebitda")
+    if isinstance(ebitda, (int, float)) and not isinstance(ebitda, bool) and ebitda:
+        updated["net_debt_to_ebitda"] = updated["net_debt"] / float(ebitda)
+    else:
+        updated["net_debt_to_ebitda"] = None
+    equity = updated.get("equity")
+    operating_income = updated.get("operating_income")
+    tax_rate = updated.get("tax_rate")
+    if not isinstance(tax_rate, (int, float)) or isinstance(tax_rate, bool):
+        tax_rate = 0.21
+    if (
+        isinstance(operating_income, (int, float))
+        and not isinstance(operating_income, bool)
+        and isinstance(equity, (int, float))
+        and not isinstance(equity, bool)
+    ):
+        invested = float(equity) + total - cash_value
+        updated["invested_capital"] = invested or None
+        updated["roic"] = (
+            (float(operating_income) * (1.0 - float(tax_rate))) / invested if invested else None
+        )
+    ends = dict(updated.get("period_ends") or {})
+    stamp = str(entry.get("verified") or as_of.isoformat())[:10]
+    for key in ("debt", "total_debt", "net_debt", "net_debt_to_ebitda", "roic"):
+        ends[key] = stamp
+    updated["period_ends"] = ends
+    from tradingagents.dataflows.sec_companyfacts import _apply_operating_capital_roic
+
+    return _apply_operating_capital_roic(updated)
+
+
+def apply_debt_free_allowlist(raw: dict, ticker: str, as_of: date, rules: dict[str, Any] | None = None) -> dict:
+    """Zero funded debt for a verified debt-free name.
+
+    ``finance_leases_only`` keeps the finance-lease liability.
+    ``lease_adjusted_still_applies`` also keeps operating leases in leverage.
+    A pending entry is left unchanged, so the name stays in review.
+    """
+    entry = debt_free_entry(ticker, rules)
+    if entry is None or not isinstance(raw, dict) or raw.get("unavailable"):
+        return raw
+    note = str(entry.get("note") or "")
+    components = raw.get("debt_components") if isinstance(raw.get("debt_components"), dict) else {}
+    cutoff = _subtract_months(as_of, 18)
+    finance = _lease_stock(components, cutoff, "finance_lease")
+    operating = _lease_stock(components, cutoff, "operating_lease") if note == "lease_adjusted_still_applies" else 0.0
+    if note == "finance_leases_only":
+        total = finance
+    elif note == "lease_adjusted_still_applies":
+        total = finance + operating
+    else:
+        total = 0.0
+    updated = dict(raw)
+    updated["debt_free_allowlisted"] = True
+    updated["debt_free_basis"] = entry.get("basis")
+    updated["debt_free_note"] = note or None
+    updated["funded_debt"] = 0.0
+    updated["financial_debt"] = 0.0
+    updated["total_debt"] = total
+    updated["debt"] = total
+    updated["debt_line_discontinued"] = False
+    updated["debt_tag_partial"] = False
+    updated["debt_unresolved"] = False
+    updated["low_implied_rate"] = False
+    updated["debt_assumed_zero"] = False
+    if note == "lease_adjusted_still_applies":
+        updated["include_operating_leases"] = True
+        updated["operating_leases_included_in_debt"] = operating > 0
+        updated["operating_lease_liability"] = operating or None
+    if note == "finance_leases_only":
+        updated["finance_leases_in_debt"] = finance
+    cash = updated.get("cash")
+    cash_value = float(cash) if isinstance(cash, (int, float)) and not isinstance(cash, bool) else 0.0
+    updated["net_debt"] = float(total) - cash_value
+    ebitda = updated.get("ebitda")
+    if isinstance(ebitda, (int, float)) and not isinstance(ebitda, bool) and ebitda:
+        updated["net_debt_to_ebitda"] = updated["net_debt"] / float(ebitda)
+    equity = updated.get("equity")
+    operating_income = updated.get("operating_income")
+    tax_rate = updated.get("tax_rate")
+    if not isinstance(tax_rate, (int, float)) or isinstance(tax_rate, bool):
+        tax_rate = 0.21
+    if (
+        isinstance(operating_income, (int, float))
+        and not isinstance(operating_income, bool)
+        and isinstance(equity, (int, float))
+        and not isinstance(equity, bool)
+    ):
+        invested = float(equity) + float(total) - cash_value
+        updated["invested_capital"] = invested or None
+        if invested:
+            updated["roic"] = (float(operating_income) * (1.0 - float(tax_rate))) / invested
+    ends = dict(updated.get("period_ends") or {})
+    stamp = ends.get("ebitda") or ends.get("cash") or ends.get("equity") or as_of.isoformat()
+    for key in ("debt", "total_debt", "net_debt", "net_debt_to_ebitda"):
+        ends[key] = stamp
+    updated["period_ends"] = ends
+    from tradingagents.dataflows.sec_companyfacts import _apply_operating_capital_roic
+
+    return _apply_operating_capital_roic(updated)
 
 
 def _allowlisted(entry: dict[str, Any] | None, as_of: date) -> bool:
