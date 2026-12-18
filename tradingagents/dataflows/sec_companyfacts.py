@@ -33,9 +33,13 @@ _SBC = (
     "ShareBasedCompensation",
     "AllocatedShareBasedCompensationExpense",
     "AdjustmentsForSharebasedPayments",
-    # Current share-based expense when the aggregate ShareBasedCompensation tag stopped.
-    "EmployeeStockOwnershipPlanESOPCompensationExpense",
 )
+# EmployeeStockOwnershipPlanESOPCompensationExpense is an ESOP line, not
+# aggregate ASC 718 SBC. Verizon's companyfacts still report it ($666m in
+# FY2025) after ShareBasedCompensation stopped in FY2016 ($400m). The only
+# other current line, EmployeeBenefitsAndShareBasedCompensationNoncash
+# ($1.025b in FY2025), mixes benefits with share-based pay. Neither tag is
+# used as generic SBC.
 _OP_INCOME = ("OperatingIncomeLoss",)
 _DA = (
     "DepreciationDepletionAndAmortization",
@@ -103,10 +107,12 @@ _INTEREST_EXPENSE = (
     "InterestExpenseDebt",
     "InterestExpenseNonoperating",
     "InterestExpenseBorrowings",
+    "InterestExpenseNet",
 )
 _INTEREST_FALLBACK = (
     "InterestPaidNet",
     "InterestIncomeExpenseNonoperatingNet",
+    "InterestIncomeExpenseNet",
 )
 _INTEREST = _INTEREST_EXPENSE + _INTEREST_FALLBACK
 _REVENUE = (
@@ -118,9 +124,9 @@ _REVENUE = (
 )
 
 # SBC-adjusted FCF margin replaces FCF / net income when earnings are not a
-# usable base. The screen pass line is margin > min_sbc_adjusted_fcf_margin.
+# usable base. The screen pass line is margin >= min_sbc_adjusted_fcf_margin.
 LOW_EARNINGS_REVENUE_RATIO = 0.02
-MIN_SBC_ADJUSTED_FCF_MARGIN = 0.0
+MIN_SBC_ADJUSTED_FCF_MARGIN = 0.10
 _DILUTED_SHARES = ("WeightedAverageNumberOfDilutedSharesOutstanding",)
 _EPS = ("EarningsPerShareDiluted",)
 _PPE = ("PropertyPlantAndEquipmentNet",)
@@ -209,6 +215,53 @@ _IFRS_TO_GAAP = {
     "DividendsPaidClassifiedAsFinancingActivities": "PaymentsOfDividends",
     "DividendsPaid": "PaymentsOfDividends",
 }
+
+
+_MANUAL_COVERAGE_FORMS = {"20-F", "40-F"}
+
+
+def annual_filer_form(payload: dict | None) -> str | None:
+    """Current annual form: ``10-K``, ``20-F``, or ``40-F``.
+
+    The newest annual period end decides. A 10-K on that date wins over an
+    older 20-F or 40-F, so a filer that moved onto a 10-K stays in the screen.
+    """
+    facts = (payload or {}).get("facts") if isinstance(payload, dict) else None
+    if not isinstance(facts, dict):
+        return None
+    best = ""
+    forms: set[str] = set()
+    for concepts in facts.values():
+        if not isinstance(concepts, dict):
+            continue
+        for node in concepts.values():
+            units = node.get("units") if isinstance(node, dict) else None
+            if not isinstance(units, dict):
+                continue
+            for rows in units.values():
+                if not isinstance(rows, list):
+                    continue
+                for item in rows:
+                    if not isinstance(item, dict):
+                        continue
+                    form = str(item.get("form") or "")
+                    if form not in _ANNUAL_FORMS:
+                        continue
+                    end = str(item.get("end") or "")[:10]
+                    if not end:
+                        continue
+                    if end > best:
+                        best = end
+                        forms = {form}
+                    elif end == best:
+                        forms.add(form)
+    if forms & {"10-K", "10-K/A"}:
+        return "10-K"
+    if forms & {"20-F", "20-F/A"}:
+        return "20-F"
+    if forms & {"40-F", "40-F/A"}:
+        return "40-F"
+    return None
 
 
 def _latest_annual_end(node: Any) -> str:
@@ -369,6 +422,15 @@ def _preferred_points(
     return []
 
 
+def _interest_points(gaap: dict, *, unit: str) -> list[tuple[str, float]]:
+    """Newest interest series. A stale expense tag does not hide a later net tag."""
+    expense = _winning_points(gaap, _INTEREST_EXPENSE, unit=unit, flow=True)
+    fallback = _winning_points(gaap, _INTEREST_FALLBACK, unit=unit, flow=True)
+    if expense and fallback and expense[-1][0] < fallback[-1][0]:
+        return fallback
+    return expense or fallback
+
+
 def _latest_value(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool) -> tuple[float | None, str | None]:
     points = _winning_points(gaap, tags, unit=unit, flow=flow)
     if not points:
@@ -500,13 +562,8 @@ def _subtract_months(day: date, months: int) -> date:
 
 
 def _interest_component(gaap: dict, money: str) -> dict[str, Any]:
-    """Expense tags first. Net and cash-paid interest are fallbacks only."""
-    points = _preferred_points(
-        gaap,
-        (_INTEREST_EXPENSE, _INTEREST_FALLBACK),
-        unit=money,
-        flow=True,
-    )
+    """Expense tags first, unless a net or cash-paid tag is from a later year."""
+    points = _interest_points(gaap, unit=money)
     if not points:
         return {"value": None, "period": None}
     end, value = points[-1]
@@ -950,6 +1007,7 @@ def parse_companyfacts(
     ocf_end = capex_end = sbc_end = None
     net_income, ni_end = take(_NET_INCOME, unit=money, flow=True)
     fcf_conversion = None
+    fcf_conversion_years = 0
     if shared_fcf_years:
         year = shared_fcf_years[-1]
         ocf_end, ocf = ocf_years[year]
@@ -958,28 +1016,40 @@ def parse_companyfacts(
         sbc_end, sbc = sbc_years[year]
         sbc = abs(sbc)
         sbc_adjusted_fcf = ocf - capex - sbc
-        if year in ni_years and ni_years[year][1] not in (None, 0):
-            fcf_conversion = sbc_adjusted_fcf / ni_years[year][1]
-            ni_end = ni_years[year][0]
-            net_income = ni_years[year][1]
+    # Conversion is the sum of aligned FCF over the sum of net income for up
+    # to the last three fiscal years that have all four inputs. Fewer than
+    # three aligned years still produce a ratio from the years that exist.
+    # A year with zero net income is skipped. The displayed FCF stays the
+    # latest year that has OCF, capex, and SBC.
+    aligned_income_years = [
+        year
+        for year in shared_fcf_years
+        if year in ni_years and ni_years[year][1] not in (None, 0)
+    ]
+    conversion_window = aligned_income_years[-3:]
+    if conversion_window:
+        fcf_sum = 0.0
+        ni_sum = 0.0
+        for year in conversion_window:
+            fcf_sum += ocf_years[year][1] - abs(capex_years[year][1]) - abs(sbc_years[year][1])
+            ni_sum += ni_years[year][1]
+        if ni_sum != 0:
+            fcf_conversion = fcf_sum / ni_sum
+            fcf_conversion_years = len(conversion_window)
+            period_ends["fcf_conversion"] = ni_years[conversion_window[-1]][0]
     ocf = keep("operating_cash_flow", ocf, ocf_end)
     capex = keep("capex", capex, capex_end)
     sbc = keep("stock_based_compensation", sbc, sbc_end)
     net_income = keep("net_income", net_income, ni_end)
     if sbc_adjusted_fcf is not None and ocf_end and capex_end and sbc_end:
         period_ends["sbc_adjusted_fcf"] = min(ocf_end, capex_end, sbc_end)
-    if fcf_conversion is not None and period_ends.get("sbc_adjusted_fcf") and ni_end:
-        period_ends["fcf_conversion"] = min(period_ends["sbc_adjusted_fcf"], ni_end)
+    if fcf_conversion is not None and "fcf_conversion" not in period_ends and ni_end:
+        period_ends["fcf_conversion"] = ni_end
 
     operating_income, oi_end = take(_OP_INCOME, unit=money, flow=True)
     depreciation, da_end = take(_DA, unit=money, flow=True)
     pretax_for_ebit, pretax_for_ebit_end = take(_PRETAX, unit=money, flow=True)
-    interest_points = _preferred_points(
-        gaap,
-        (_INTEREST_EXPENSE, _INTEREST_FALLBACK),
-        unit=money,
-        flow=True,
-    )
+    interest_points = _interest_points(gaap, unit=money)
     interest_for_ebit = abs(interest_points[-1][1]) if interest_points else None
     interest_for_ebit_end = interest_points[-1][0] if interest_points else None
     ebit_fallback = False
@@ -1244,6 +1314,8 @@ def parse_companyfacts(
         "stock_based_compensation": sbc,
         "sbc_adjusted_fcf": sbc_adjusted_fcf,
         "fcf_conversion": fcf_conversion,
+        "fcf_conversion_years": fcf_conversion_years,
+        "annual_form": annual_filer_form(payload),
         "sbc_adjusted_fcf_margin": sbc_adjusted_fcf_margin,
         "fcf_quality_basis": fcf_quality_basis,
         "fcf_yield": fcf_yield,

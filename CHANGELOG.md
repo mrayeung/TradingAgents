@@ -10,6 +10,13 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **10-K screen versus manual coverage.** A filer whose latest annual
+  form is a 20-F or 40-F is `manual coverage` and needs a second source.
+  It is outside pass, fail, and the data-gap rate. A current 10-K stays in
+  the screen. FCF conversion is a three-year sum of aligned years, and the
+  low-earnings FCF margin floor is 10%. ESOP expense is not generic SBC.
+  A stale interest-expense tag does not hide a later net interest tag.
+
 - **Offline graph test.** A scripted chat model and stubbed tools run the
   research lane and the trading-desk lane with no network. The test checks
   the nodes, tool payloads on the next turn, the identical-call stop, and

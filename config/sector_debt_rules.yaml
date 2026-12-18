@@ -24,14 +24,16 @@ interest_coverage:
   ebitda_min: 3.0
 
 fcf_quality:
-  # FCF conversion (SBC-adjusted FCF / net income) must be >= 70% when net
-  # income is positive and at least 2% of revenue, and only when FCF and net
-  # income share a fiscal year.
+  # FCF conversion is the sum of SBC-adjusted FCF over the sum of net income
+  # for up to the last three fiscal years that contain OCF, capex, SBC, and
+  # net income together. One or two aligned years are used when three do not
+  # exist. A year with zero net income is left out. The ratio must be >= 70%
+  # when the latest net income is positive and at least 2% of revenue.
   min_fcf_conversion: 0.70
   low_earnings_revenue_ratio: 0.02
-  # Otherwise the gate is SBC-adjusted FCF margin (OCF - capex - SBC) / revenue.
-  # Pass when that margin is greater than 0.
-  min_sbc_adjusted_fcf_margin: 0.0
+  # Otherwise the gate is the latest year's SBC-adjusted FCF margin
+  # (OCF - capex - SBC) / revenue. Pass at or above 10% of revenue.
+  min_sbc_adjusted_fcf_margin: 0.10
 
 cash_runway_quarters: 8
 maturity_wall_cash_fcf_multiple: 2

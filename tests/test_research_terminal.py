@@ -2319,9 +2319,11 @@ class TestDebtTagCoverageAndPreRevenue:
             config=_cfg(),
             as_of="2026-06-01",
         )
-        assert screened.passed[0].outcome == "pass"
-        assert screened.passed[0].extra["debt_assumed_zero"] is False
-        assert "debt_unresolved" not in screened.passed[0].reasons
+        assert screened.manual_coverage[0].outcome == "manual_coverage"
+        assert screened.manual_coverage[0].extra["needs_second_source"] is True
+        assert screened.manual_coverage[0].extra["debt_assumed_zero"] is False
+        assert screened.passed == []
+        assert screened.data_gap == []
 
     def test_convertible_notes_and_builder_debt_enter_total_debt(self):
         from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
@@ -2925,7 +2927,7 @@ class TestInputPeriodsAndCoverageRules:
             PaymentsToAcquireProductiveAssets=_xbrl_series([(2018, 16.0)]),
             PaymentsToAcquireOtherProductiveAssets=_xbrl_series([(2025, 17.0)]),
             ShareBasedCompensation=_xbrl_series([(2016, 0.4)]),
-            EmployeeStockOwnershipPlanESOPCompensationExpense=_xbrl_series([(2025, 0.7)]),
+            AdjustmentsForSharebasedPayments=_xbrl_series([(2025, 0.7)]),
         )
         # Drop the default current PPE and SBC tags so the retired ones are the old path.
         facts["facts"]["us-gaap"].pop("PaymentsToAcquirePropertyPlantAndEquipment", None)
@@ -2964,8 +2966,11 @@ class TestInputPeriodsAndCoverageRules:
         # 2025 has FCF inputs but no net income, so conversion is not 2025 FCF / 2024 NI.
         assert parsed["period_ends"]["sbc_adjusted_fcf"] == "2025-12-31"
         assert parsed["sbc_adjusted_fcf"] == pytest.approx(70.0)
-        assert parsed["fcf_conversion"] is None
-        assert "fcf_conversion" not in parsed["period_ends"]
+        # 2024 is the only year with FCF inputs and net income. 2025 FCF is not
+        # divided into 2024 net income. One aligned year is the average.
+        assert parsed["fcf_conversion"] == pytest.approx(65.0 / 200.0)
+        assert parsed["fcf_conversion_years"] == 1
+        assert parsed["period_ends"]["fcf_conversion"] == "2024-12-31"
 
     def test_negative_earnings_use_fcf_margin_above_zero(self):
         from tradingagents.dataflows.sec_companyfacts import (
@@ -2973,7 +2978,7 @@ class TestInputPeriodsAndCoverageRules:
             parse_companyfacts,
         )
 
-        assert MIN_SBC_ADJUSTED_FCF_MARGIN == 0.0
+        assert MIN_SBC_ADJUSTED_FCF_MARGIN == 0.10
         facts = _healthy_facts(
             NetIncomeLoss=_xbrl_series([(2025, -5.0)]),
             Revenues=_xbrl_series([(2025, 100.0)]),
@@ -2993,6 +2998,99 @@ class TestInputPeriodsAndCoverageRules:
         )
         reasons = " ".join(screened.all_rows()[0].reasons)
         assert "fcf_conversion" not in reasons
+        assert screened.all_rows()[0].outcome == "pass"
+
+    def test_fcf_margin_below_ten_percent_fails(self):
+        from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
+
+        facts = _healthy_facts(
+            NetIncomeLoss=_xbrl_series([(2025, -5.0)]),
+            Revenues=_xbrl_series([(2025, 100.0)]),
+            NetCashProvidedByUsedInOperatingActivities=_xbrl_series([(2025, 20.0)]),
+            PaymentsToAcquirePropertyPlantAndEquipment=_xbrl_series([(2025, 10.6)]),
+            ShareBasedCompensation=_xbrl_series([(2025, 5.0)]),
+        )
+        parsed = parse_companyfacts(facts, as_of="2026-12-18")
+        # (20 - 10.6 - 5) / 100 = 4.4%, the CRWD case.
+        assert parsed["sbc_adjusted_fcf_margin"] == pytest.approx(0.044)
+        screened = run_numeric_screen(
+            ["CRWD"],
+            lambda ticker: parsed,
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        assert screened.all_rows()[0].outcome == "fail"
+        assert "sbc_adjusted_fcf_margin" in " ".join(screened.all_rows()[0].reasons)
+
+    def test_fcf_conversion_averages_up_to_three_aligned_years(self):
+        from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
+
+        facts = _healthy_facts(
+            NetCashProvidedByUsedInOperatingActivities=_xbrl_series([(2022, 10.0), (2023, 40.0), (2024, 50.0), (2025, 90.0)]),
+            PaymentsToAcquirePropertyPlantAndEquipment=_xbrl_series([(2022, 1.0), (2023, 10.0), (2024, 10.0), (2025, 20.0)]),
+            ShareBasedCompensation=_xbrl_series([(2022, 1.0), (2023, 10.0), (2024, 10.0), (2025, 10.0)]),
+            NetIncomeLoss=_xbrl_series([(2022, 100.0), (2023, 40.0), (2024, 40.0), (2025, 50.0)]),
+        )
+        parsed = parse_companyfacts(facts, as_of="2026-12-18")
+        # Latest year alone would be (90-20-10)/50 = 1.20. The last three
+        # aligned years are 2023-2025: FCF 20+30+60 = 110, NI 40+40+50 = 130.
+        assert parsed["fcf_conversion_years"] == 3
+        assert parsed["fcf_conversion"] == pytest.approx(110.0 / 130.0)
+        assert parsed["sbc_adjusted_fcf"] == pytest.approx(60.0)
+
+    def test_esop_tag_is_not_used_as_generic_sbc(self):
+        from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
+
+        facts = _healthy_facts(
+            NetCashProvidedByUsedInOperatingActivities=_xbrl_series([(2016, 30.0), (2025, 100.0)]),
+            PaymentsToAcquirePropertyPlantAndEquipment=_xbrl_series([(2016, 5.0), (2025, 20.0)]),
+            ShareBasedCompensation=_xbrl_series([(2016, 0.4)]),
+            EmployeeStockOwnershipPlanESOPCompensationExpense=_xbrl_series([(2025, 0.666)]),
+        )
+        parsed = parse_companyfacts(facts, as_of="2026-12-18")
+        assert parsed["stock_based_compensation"] == pytest.approx(0.4)
+        assert parsed["period_ends"]["stock_based_compensation"] == "2016-12-31"
+        assert parsed["period_ends"]["sbc_adjusted_fcf"] == "2016-12-31"
+
+    def test_stale_interest_expense_does_not_hide_a_later_net_tag(self):
+        from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
+
+        facts = _healthy_facts(
+            InterestExpense=_xbrl_series([(2014, 1.8)]),
+            InterestIncomeExpenseNet=_xbrl_series([(2023, -1.5)]),
+            InterestIncomeExpenseNonoperatingNet=_xbrl_series([(2025, -1.801)]),
+        )
+        parsed = parse_companyfacts(facts, as_of="2026-12-18")
+        assert parsed["interest_expense"] == pytest.approx(1.801)
+        assert parsed["period_ends"]["interest_expense"] == "2025-12-31"
+
+    def test_current_20f_is_manual_coverage_and_current_10k_stays_in_screen(self):
+        from tradingagents.dataflows.sec_companyfacts import annual_filer_form, parse_companyfacts
+
+        foreign = _healthy_facts()
+        for node in foreign["facts"]["us-gaap"].values():
+            for row in node["units"]["USD"]:
+                row["form"] = "20-F"
+        domestic = _healthy_facts()
+        domestic["facts"]["us-gaap"]["InterestExpense"] = _xbrl_series([(2016, 1.0)], form="40-F")
+        assert annual_filer_form(foreign) == "20-F"
+        assert annual_filer_form(domestic) == "10-K"
+        assert parse_companyfacts(domestic, as_of="2026-12-18")["annual_form"] == "10-K"
+        screened = run_numeric_screen(
+            ["ASML", "ENB"],
+            lambda ticker: parse_companyfacts(foreign if ticker == "ASML" else domestic, as_of="2026-12-18"),
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        by_ticker = {row.ticker: row for row in screened.all_rows()}
+        assert by_ticker["ASML"].outcome == "manual_coverage"
+        assert by_ticker["ASML"].extra["needs_second_source"] is True
+        assert screened.manual_coverage[0].ticker == "ASML"
+        assert by_ticker["ASML"] not in screened.passed
+        assert by_ticker["ASML"] not in screened.rejected
+        assert by_ticker["ASML"] not in screened.data_gap
+        assert by_ticker["ENB"].outcome != "manual_coverage"
+        assert by_ticker["ENB"].extra["annual_form"] == "10-K"
 
     def test_ebitda_interest_and_self_funding_deficit_split(self):
         covered = run_numeric_screen(

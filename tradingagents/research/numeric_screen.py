@@ -174,6 +174,7 @@ class ScreenResult:
     review: list[ScreenRow] = field(default_factory=list)
     excluded: list[ScreenRow] = field(default_factory=list)
     not_investable: list[ScreenRow] = field(default_factory=list)
+    manual_coverage: list[ScreenRow] = field(default_factory=list)
 
     @property
     def survivors(self) -> list[str]:
@@ -195,6 +196,7 @@ class ScreenResult:
             *self.review,
             *self.excluded,
             *self.not_investable,
+            *self.manual_coverage,
         ]
 
 
@@ -337,9 +339,9 @@ def _evaluate(
             reason = _missing("sbc_adjusted_fcf_margin", catalyst, catalyst_skip | always_skip)
             if reason:
                 reasons.append(reason)
-        elif margin <= floor:
+        elif margin < floor:
             reasons.append(
-                f"sbc_adjusted_fcf_margin {margin:.4f} is not greater than {floor:.4f}"
+                f"sbc_adjusted_fcf_margin {margin:.4f} is below min {floor:.4f}"
             )
     elif not skipped("fcf_conversion"):
         conversion = _metric(metrics, "fcf_conversion")
@@ -609,6 +611,7 @@ def run_numeric_screen(
     review: list[ScreenRow] = []
     excluded: list[ScreenRow] = []
     not_investable: list[ScreenRow] = []
+    manual_coverage: list[ScreenRow] = []
 
     for ticker in tickers:
         symbol = ticker.strip().upper()
@@ -694,6 +697,10 @@ def run_numeric_screen(
             extra["universe_status"] = meta.status
         elif reasons == [NO_FUNDAMENTALS_REASON]:
             outcome = "excluded"
+        if raw.get("annual_form") in {"20-F", "40-F"} and raw.get("unavailable") != NO_FUNDAMENTALS_REASON:
+            outcome = "manual_coverage"
+            extra["needs_second_source"] = True
+            extra["annual_form"] = raw.get("annual_form")
         # Pre-revenue Basket 2 / FDA names are not data gaps and cannot pass
         # on an assumed-zero debt stock.
         if _is_pre_revenue(raw, catalyst, day) and outcome in {"pass", "data_gap", "review"}:
@@ -724,6 +731,8 @@ def run_numeric_screen(
             excluded.append(row)
         elif outcome == "not_investable":
             not_investable.append(row)
+        elif outcome == "manual_coverage":
+            manual_coverage.append(row)
         else:
             rejected.append(row)
 
@@ -734,6 +743,7 @@ def run_numeric_screen(
         review=review,
         excluded=excluded,
         not_investable=not_investable,
+        manual_coverage=manual_coverage,
         as_of=day.isoformat(),
     )
     _annotate_banks(screened.all_rows(), cuts)
@@ -909,7 +919,7 @@ def sector_outcome_counts(rows: Iterable[ScreenRow]) -> list[tuple[str, dict[str
     """Pass, fail, data_gap, and review counts inside each sector."""
     grouped: dict[str, dict[str, int]] = {}
     for row in rows:
-        if row.outcome in {"excluded", "not_investable"}:
+        if row.outcome in {"excluded", "not_investable", "manual_coverage"}:
             continue
         sector = row.sector or "industrial"
         bucket = grouped.setdefault(
