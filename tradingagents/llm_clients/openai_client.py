@@ -257,6 +257,25 @@ def _is_native_openai_base_url(base_url: str | None) -> bool:
     return host == "api.openai.com" or host.endswith(".openai.com")
 
 
+def _openrouter_extra_body(model: str, extra_body: dict | None = None) -> dict:
+    """Attach the day's host routing (always ZDR) to every OpenRouter request.
+
+    The routing file is refreshed when stale unless
+    TRADINGAGENTS_OPENROUTER_AUTO_ROUTING=0; a failed refresh keeps the last
+    file, and with no file the request still goes out with zdr=true.
+    """
+    from . import openrouter_routing as routing
+
+    if os.environ.get("TRADINGAGENTS_OPENROUTER_AUTO_ROUTING", "1") != "0":
+        routing.ensure_routing([model])
+    body = dict(extra_body or {})
+    prefs = routing.provider_prefs_for(model)
+    prefs.update(body.get("provider") or {})
+    prefs["zdr"] = True
+    body["provider"] = prefs
+    return body
+
+
 class OpenAIClient(BaseLLMClient):
     """Client for OpenAI, Ollama, OpenRouter, and xAI providers.
 
@@ -331,6 +350,9 @@ class OpenAIClient(BaseLLMClient):
             if key == "reasoning_effort" and not _supports_reasoning_effort(self.model):
                 continue
             llm_kwargs[key] = self.kwargs[key]
+
+        if self.provider == "openrouter":
+            llm_kwargs["extra_body"] = _openrouter_extra_body(self.model, self.kwargs.get("extra_body"))
 
         # The subclass (provider quirks) comes from the registry spec.
         return chat_cls(**llm_kwargs)
