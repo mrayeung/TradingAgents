@@ -17,7 +17,7 @@ from tradingagents.research.tiers import (
 )
 
 
-def _pass(ticker, sector, yield_):
+def _pass(ticker, sector, yield_, tab=None):
     return ScreenRow(
         ticker=ticker,
         passed=True,
@@ -29,7 +29,7 @@ def _pass(ticker, sector, yield_):
         catalyst=False,
         basket="1",
         sector=sector,
-        extra={},
+        extra={"universe_tab": tab} if tab else {},
         outcome="pass",
     )
 
@@ -43,16 +43,19 @@ def test_top_n_default_and_override(monkeypatch):
     assert tier2_top_n(DEFAULT_CONFIG) == 2
 
     rows = [
-        _pass("A1", "industrial", 0.09),
-        _pass("A2", "industrial", 0.08),
-        _pass("A3", "industrial", 0.07),
-        _pass("A4", "industrial", 0.01),
-        _pass("B1", "utilities", 0.2),
-        _pass("B2", "utilities", 0.1),
+        _pass("A1", "industrial", 0.09, "Technology"),
+        _pass("A2", "industrial", 0.08, "Technology"),
+        _pass("A3", "industrial", 0.07, "Technology"),
+        _pass("A4", "industrial", 0.01, "Technology"),
+        _pass("B1", "utilities", 0.2, "Utilities"),
+        _pass("B2", "utilities", 0.1, "Utilities"),
+        _pass("C1", "industrial", 0.5, "Healthcare"),
     ]
-    picked = {item["ticker"]: item["reasons"] for item in select_tier2(rows, top_n=3, as_of="2026-12-18")}
-    assert set(picked) == {"A1", "A2", "A3", "B1", "B2"}
-    assert picked["A1"] == ["top_n_sector"]
+    picked = {item["ticker"]: item for item in select_tier2(rows, top_n=3, as_of="2026-12-18")}
+    assert set(picked) == {"A1", "A2", "A3", "B1", "B2", "C1"}
+    assert picked["A1"]["reasons"] == ["top_n_sector"]
+    assert picked["A1"]["tab"] == "Technology"
+    assert picked["C1"]["tab"] == "Healthcare"
     assert "A4" not in picked
 
 

@@ -20,6 +20,8 @@ resolution:
     Healthcare/Distribution: drug_distributors
     Industrials/Distribution: waste_rails_distribution
     Staples/Distribution: staples
+    Real Estate/Storage: reits
+    Technology/Storage: semis
   cluster_map:
     Large banks: banks
     Custody: banks
@@ -28,6 +30,7 @@ resolution:
     Canadian banks: banks
     Insurance: insurers
     P&C insurance: insurers
+    P&C insurers: insurers
     Reinsurance: insurers
     Insurance brokers: exchanges_data
     Exchanges: exchanges_data
@@ -174,12 +177,29 @@ resolution:
     Solar / power demand: industrials
     Specialty materials: industrials
     Steel: commodities
-    Storage: reits
+    Vertical software: software
+    Neoclouds: semis
+    Consumer apps: internet_platforms
+    Optical networking: semis
+    Tankers: industrials
+    Auto dealers: auto_parts
+    Hotels: travel_hotels
+    Telecom equipment: telecom
+    Semi packaging: semis
+    Analog / FPGA: semis
+    Apparel / footwear: retail
+    Travel / cruise: travel_hotels
+    Personal care: staples
+    Grocery delivery: staples
+    Foreign banks: banks
+    Consumer lending: banks
+    Mortgage REITs: reits
+    Shipping: industrials
+    Digital health: software
     Towers: reits
     Trucks: industrials
     Uranium: commodities
     Vaccines / respiratory: pharma_large
-    Vertical software: software
   tab_map:
     Technology: software
     Healthcare: pharma_large

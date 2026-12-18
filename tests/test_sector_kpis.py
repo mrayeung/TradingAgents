@@ -10,6 +10,7 @@ from tradingagents.research.sector_kpis import (
     attach_sector_kpis,
     build_edgar_library,
     classify_group_kpis,
+    format_kpi_detail,
     framework_id,
     group_spec,
     load_sector_kpis,
@@ -153,7 +154,7 @@ class TestKpiGroupResolution:
 
         allowed = {"healthcare", "catalysts"}
         rows = load_universe(universe_path(_cfg()))
-        assert len(rows) == 449
+        assert len(rows) == 496
         outside = []
         for row in rows:
             resolved = resolve_kpi_group(basket=row.basket, cluster=row.cluster, tab=row.tab)
@@ -166,7 +167,7 @@ class TestKpiGroupResolution:
         from tradingagents.research.universe import load_universe, universe_path
 
         rows = load_universe(universe_path(_cfg()))
-        assert len(rows) == 449
+        assert len(rows) == 496
         spec = load_sector_kpis()
         groups = set(spec["groups"])
         mapped = {_norm(key) for key in spec["resolution"]["cluster_map"]}
@@ -176,10 +177,45 @@ class TestKpiGroupResolution:
         missing = sorted({row.cluster.strip() for row in rows if _norm(row.cluster) not in mapped})
         assert missing == []
         explicit = {"basket2", "tab_cluster_map", "cluster_map"}
+        assert len({row.ticker for row in rows}) == 496
         for row in rows:
             resolved = resolve_kpi_group(basket=row.basket, cluster=row.cluster, tab=row.tab)
             assert resolved.group in groups
             assert resolved.rule in explicit
+        by_ticker = {row.ticker: row for row in rows}
+        for ticker in ("CRWV", "IREN", "MSTR", "NBIS"):
+            row = by_ticker[ticker]
+            resolved = resolve_kpi_group(basket=row.basket, cluster=row.cluster, tab=row.tab)
+            assert resolved.group != "biotech_basket2"
+            assert row.screen_basket() == "basket_2"
+        tech_storage = resolve_kpi_group(basket="1", cluster="Storage", tab="Technology")
+        reit_storage = resolve_kpi_group(basket="1", cluster="Storage", tab="Real Estate")
+        assert tech_storage.group == "semis" and tech_storage.rule == "tab_cluster_map"
+        assert reit_storage.group == "reits" and reit_storage.rule == "tab_cluster_map"
+        mortgage = resolve_kpi_group(basket="1", cluster="Mortgage REITs", tab="Financials")
+        assert mortgage.group == "reits" and mortgage.rule == "cluster_map"
+
+    def test_new_foreign_filers_are_manual_and_basket_2_skips_fcf(self):
+        from tradingagents.research.numeric_screen import MANUAL_COVERAGE_TICKERS
+
+        foreign = {"SKHY", "NBIS", "ECO", "NOK", "SAP", "ONON", "MFG", "BBD", "SBLK", "ARM"}
+        assert foreign <= MANUAL_COVERAGE_TICKERS
+        assert "IREN" not in MANUAL_COVERAGE_TICKERS
+        screened = run_numeric_screen(
+            ["CRWV", "IREN", "NBIS", "MSTR"],
+            lambda ticker: {
+                **_good(sbc_adjusted_fcf=-5, fcf_conversion=0.1),
+                "annual_form": "10-K",
+            },
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        by_ticker = {row.ticker: row for row in screened.all_rows()}
+        assert by_ticker["NBIS"].outcome == "manual_coverage"
+        for ticker in ("CRWV", "IREN", "MSTR"):
+            assert by_ticker[ticker].outcome != "manual_coverage"
+            assert by_ticker[ticker].catalyst is True
+            assert not any("sbc_adjusted_fcf" in reason or "fcf_conversion" in reason for reason in by_ticker[ticker].reasons)
 
 
 @pytest.mark.unit
@@ -317,8 +353,14 @@ class TestEdgarKpiProvenance:
             config=_cfg(),
             as_of="2026-12-18",
         )
-        assert screened.data_gap[0].ticker == "WMT"
-        assert any(reason.startswith("stale inventory_days period 2015-12-31") for reason in screened.data_gap[0].reasons)
+        row = screened.all_rows()[0]
+        assert row.ticker == "WMT"
+        assert not any(reason.startswith("stale inventory_days") for reason in row.reasons)
+        screened_metrics = _by_metric(row.extra["kpis"])
+        assert screened_metrics["inventory_days"]["stale"] is True
+        detail = format_kpi_detail(row.extra)
+        assert "inventory_days=stale" in detail
+        assert "inventory_days=100" not in detail
 
     def test_fx_converts_money_components_and_leaves_ratios(self):
         from tradingagents.research.metrics import apply_listing_fx
@@ -508,7 +550,8 @@ class TestMemoCitations:
         assert items
         missing = fact_check_memo("The story is fine.", source)
         assert missing.ok is False
-        assert all(item.metric == "memo_kpi" for item in missing.mismatches)
+        assert missing.mismatches == []
+        assert missing.citation_failures == items
 
         prose = "\n".join(f"{item}: not disclosed" for item in items)
         assert memo_citation_failures(prose, items) == []

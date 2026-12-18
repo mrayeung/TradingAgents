@@ -92,6 +92,16 @@ def format_dry_run(result: ScreenResult, *, source: str, timing: dict | None = N
             "tier2: "
             + ", ".join(f"{item['ticker']}[{'+'.join(item['reasons'])}]" for item in promoted)
         )
+    from collections import Counter
+
+    tier1_tabs = Counter(
+        str((row.extra or {}).get("universe_tab") or row.sector or "industrial")
+        for row in result.passed
+    )
+    tier2_tabs = Counter(str(item.get("tab") or "unset") for item in promoted)
+    lines.append("tier counts by tab:")
+    for tab in sorted(set(tier1_tabs) | set(tier2_tabs)):
+        lines.append(f"  {tab}: tier1 {tier1_tabs[tab]}  tier2 {tier2_tabs[tab]}")
     from tradingagents.dataflows.eodhd import eodhd_stats
 
     stats = eodhd_stats()

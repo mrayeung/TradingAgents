@@ -1495,15 +1495,6 @@ def _slug(text: str) -> str:
     return slug[:80] or "kpi"
 
 
-def sector_stale_reasons(record: dict[str, Any] | None) -> list[str]:
-    reasons = []
-    for kpi in (record or {}).get("kpis") or []:
-        reason = kpi.get("stale_reason") if isinstance(kpi, dict) else None
-        if reason:
-            reasons.append(str(reason))
-    return reasons
-
-
 def format_kpi_detail(extra: dict[str, Any] | None) -> str:
     """One dry-run suffix: group, rule, framework, and fresh computed KPIs."""
     extra = extra or {}
@@ -1559,11 +1550,11 @@ def format_sector_kpi_prompt(record: dict[str, Any] | None) -> str:
             f"currency={kpi.get('currency')} fx_applied={kpi.get('fx_applied')} "
             f"fx_rate={kpi.get('fx_rate')}"
         )
-        if kpi.get("value") is None:
-            lines.append(f"- {kpi.get('item')}: {kpi.get('metric')} not in companyfacts ({provenance})")
+        if kpi.get("stale") or kpi.get("value") is None:
+            reason = "stale; excluded from memo values" if kpi.get("stale") else "not in companyfacts"
+            lines.append(f"- {kpi.get('item')}: {kpi.get('metric')} {reason} ({provenance})")
         else:
-            stale = " stale" if kpi.get("stale") else ""
-            lines.append(f"- {kpi.get('item')}: {kpi.get('metric')}={kpi.get('value')}{stale} ({provenance})")
+            lines.append(f"- {kpi.get('item')}: {kpi.get('metric')}={kpi.get('value')} ({provenance})")
     memo_items = list(record.get("memo_kpis") or [])
     lines.extend(
         [

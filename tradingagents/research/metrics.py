@@ -23,20 +23,30 @@ from tradingagents.dataflows.sec_companyfacts import (
 from tradingagents.dataflows.sec_edgar import SECEdgarUnavailableError
 
 _CACHE: dict[str, dict[str, Any]] = {}
+_UNIVERSE_INDEX: dict[str, Any] | None = None
+
+
+def _universe_index() -> dict[str, Any]:
+    """One read of config/universe.csv for the process."""
+    global _UNIVERSE_INDEX
+    if _UNIVERSE_INDEX is None:
+        from tradingagents.research.universe import load_universe
+
+        try:
+            _UNIVERSE_INDEX = {row.ticker: row for row in load_universe()}
+        except (FileNotFoundError, ValueError):
+            _UNIVERSE_INDEX = {}
+    return _UNIVERSE_INDEX
 
 
 def _operating_leases_for_ticker(ticker: str) -> bool:
-    from tradingagents.research.universe import include_operating_leases_for, load_universe
+    from tradingagents.research.universe import include_operating_leases_for
 
     symbol = (ticker or "").strip().upper()
-    try:
-        rows = load_universe()
-    except (FileNotFoundError, ValueError):
+    row = _universe_index().get(symbol)
+    if row is None:
         return include_operating_leases_for(symbol, "", "")
-    for row in rows:
-        if row.ticker == symbol:
-            return include_operating_leases_for(row.ticker, row.tab, row.cluster)
-    return include_operating_leases_for(symbol, "", "")
+    return include_operating_leases_for(row.ticker, row.tab, row.cluster)
 
 
 def clear_verified_metrics_cache() -> None:
@@ -112,7 +122,7 @@ def format_verified_metrics(record: dict[str, Any]) -> str:
             f"valuation={record.get('valuation_framework')}"
         )
     for kpi in record.get("kpis") or []:
-        if not isinstance(kpi, dict) or kpi.get("value") is None:
+        if not isinstance(kpi, dict) or kpi.get("value") is None or kpi.get("stale"):
             continue
         lines.append(
             f"{kpi.get('metric')}: {kpi.get('value')} source={kpi.get('source')} "
@@ -200,14 +210,9 @@ def _apply_edgar_fx(record: dict[str, Any]) -> None:
 def _attach_universe_kpis(record: dict[str, Any]) -> dict[str, Any]:
     """Bind the universe row's KPI group so memo tools read the screen record."""
     from tradingagents.research.sector_kpis import attach_sector_kpis
-    from tradingagents.research.universe import load_universe
 
     ticker = str(record.get("ticker") or "").upper()
-    try:
-        rows = {row.ticker: row for row in load_universe()}
-    except FileNotFoundError:
-        rows = {}
-    meta = rows.get(ticker)
+    meta = _universe_index().get(ticker)
     attached = attach_sector_kpis(
         record,
         basket=meta.basket if meta else None,
