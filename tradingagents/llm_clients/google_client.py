@@ -4,7 +4,12 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 
 from tradingagents.runtime.retry_policy import call_with_retry
 
-from .base_client import BaseLLMClient, normalize_content
+from .base_client import (
+    BaseLLMClient,
+    lower_reasoning_effort,
+    normalize_content,
+    truncated_empty,
+)
 from .validators import validate_model
 
 
@@ -17,8 +22,17 @@ class NormalizedChatGoogleGenerativeAI(ChatGoogleGenerativeAI):
 
     def invoke(self, input, config=None, **kwargs):
         parent_invoke = super().invoke
-        return normalize_content(
+        result = normalize_content(
             call_with_retry(lambda: parent_invoke(input, config, **kwargs))
+        )
+        if not truncated_empty(result):
+            return result
+        current = kwargs.get("thinking_level") or getattr(self, "thinking_level", None)
+        lowered = lower_reasoning_effort(None if current is None else str(current))
+        retry_kwargs = dict(kwargs)
+        retry_kwargs["thinking_level"] = lowered
+        return normalize_content(
+            call_with_retry(lambda: parent_invoke(input, config, **retry_kwargs))
         )
 
 

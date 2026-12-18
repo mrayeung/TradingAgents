@@ -7,6 +7,24 @@
 # FAST was checked in companyfacts: LongTermDebtNoncurrent is $100m at
 # 2025-12-31, so it is not on the zero-debt allowlist.
 
+# Verified 2026-12-18 against the latest 10-K/10-Q. Re-check yearly.
+# Only a dated verified value is active. pending stays in review.
+debt_free_allowlist:
+  CPRT:
+    verified: 2026-12-18
+    basis: "no debt outstanding FY2026; revolver undrawn"
+  EME:
+    verified: 2026-12-18
+    basis: "no debt excl. finance leases, FY2025 10-K"
+    note: finance_leases_only
+  SFM:
+    verified: 2026-12-18
+    basis: "no borrowings under credit agreement, FY2025 10-K"
+    note: lease_adjusted_still_applies
+  MNST:
+    verified: pending
+    basis: "term loan repaid Apr 2025; confirm revolver undrawn at FY2025"
+
 net_cash_rank_bonus: 0.005
 debt_rising_yoy: 0.50
 

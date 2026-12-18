@@ -3,6 +3,36 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 
+def truncated_empty(response) -> bool:
+    """True when the model stopped at the token cap with no user-facing text.
+
+    A tool call can legitimately have empty content. A ``finish_reason`` of
+    ``length`` with neither text nor tool calls means the reasoning budget
+    consumed the whole completion.
+    """
+    if getattr(response, "tool_calls", None):
+        return False
+    content = getattr(response, "content", "")
+    if isinstance(content, str) and content.strip():
+        return False
+    if isinstance(content, list) and any(
+        (isinstance(item, str) and item.strip())
+        or (isinstance(item, dict) and str(item.get("text") or "").strip())
+        for item in content
+    ):
+        return False
+    meta = getattr(response, "response_metadata", None) or {}
+    reason = str(meta.get("finish_reason") or meta.get("stop_reason") or "")
+    return reason == "length"
+
+
+def lower_reasoning_effort(level: str | None) -> str:
+    """One step down. ``high`` becomes ``medium``; anything softer becomes ``low``."""
+    if str(level or "") in {"high", "xhigh", "max"}:
+        return "medium"
+    return "low"
+
+
 def normalize_content(response):
     """Normalize LLM response content to a plain string.
 

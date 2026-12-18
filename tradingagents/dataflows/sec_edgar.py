@@ -26,6 +26,7 @@ from functools import lru_cache
 
 import requests
 
+from tradingagents.dataflows.feed_telemetry import note_live_call
 from tradingagents.runtime.retry_policy import call_with_retry, raise_if_retryable
 
 logger = logging.getLogger(__name__)
@@ -65,6 +66,7 @@ def _request(url: str, headers: dict) -> requests.Response:
     time.sleep(_RATE_DELAY)
 
     def attempt() -> requests.Response:
+        note_live_call("sec_edgar")
         resp = requests.get(url, headers=headers, timeout=_TIMEOUT)
         raise_if_retryable(resp)
         resp.raise_for_status()

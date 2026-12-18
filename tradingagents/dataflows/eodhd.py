@@ -18,7 +18,22 @@ from typing import Any
 
 import requests
 
+from tradingagents.dataflows.feed_telemetry import note_cache_hit, note_live_call
 from tradingagents.runtime.retry_policy import call_with_retry, raise_if_retryable
+
+_SECRET_QUERY = re.compile(r"(api_token|apikey|token)=([^&\s\"']+)", re.IGNORECASE)
+
+
+def redact_eodhd_secrets(text: str) -> str:
+    """Strip query credentials so a 402 URL cannot leak the API key into logs."""
+    return _SECRET_QUERY.sub(r"\1=REDACTED", text)
+
+
+def redact_exception(exc: Exception) -> Exception:
+    message = redact_eodhd_secrets(str(exc))
+    if message == str(exc):
+        return exc
+    return exc.__class__(message)
 
 # EODHD exchange suffixes that already appear on a symbol, or that are a
 # single letter and must not be mistaken for a US class share (BRK.B).
@@ -301,6 +316,7 @@ def fetch_eod_bar(
     cached_path = _prior_close_path(root, symbol, day) if use_cache else None
     cached = _read_cached_bar(cached_path) if cached_path is not None else None
     if cached is not None:
+        note_cache_hit("eodhd")
         return cached
     if not token:
         return None
@@ -309,6 +325,7 @@ def fetch_eod_bar(
     end = date.fromisoformat(day)
     start = end - timedelta(days=14)
     client = session or requests
+    note_live_call("eodhd")
     _note_call("/eod/")
     if coded.endswith(".FOREX"):
         _note_call(coded, counts_as_call=False)
@@ -330,7 +347,10 @@ def fetch_eod_bar(
         response.raise_for_status()
         return response
 
-    response = call_with_retry(attempt)
+    try:
+        response = call_with_retry(attempt)
+    except Exception as exc:
+        raise redact_exception(exc) from None
     body = response.json()
     rows = [row for row in body if isinstance(row, dict) and row.get("close") is not None] if isinstance(body, list) else []
     if not rows:
@@ -380,6 +400,7 @@ def fetch_bulk_last_day(
     code = exchange.strip().upper()
     url = f"{base_url.rstrip('/')}/eod-bulk-last-day/{code}"
     client = session or requests
+    note_live_call("eodhd")
     _note_call("/eod-bulk-last-day/")
 
     def attempt():
@@ -388,7 +409,10 @@ def fetch_bulk_last_day(
         response.raise_for_status()
         return response
 
-    response = call_with_retry(attempt)
+    try:
+        response = call_with_retry(attempt)
+    except Exception as exc:
+        raise redact_exception(exc) from None
     body = response.json()
     written = 0
     if not isinstance(body, list):

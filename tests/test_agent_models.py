@@ -87,7 +87,12 @@ def test_alias_social_media_analyst(spec):
 def test_client_kwargs_per_provider():
     orr = am.AgentModel("pm", "deep", "openrouter", NEON, "high", (SOL,))
     kw = am.client_kwargs(orr, {"callbacks": ["cb"], "reasoning_effort": "max"})
-    assert kw == {"callbacks": ["cb"], "openrouter_reasoning": "high", "fallback_models": [SOL]}
+    assert kw == {
+        "callbacks": ["cb"],
+        "openrouter_reasoning": "high",
+        "fallback_models": [SOL],
+        "max_tokens": 16384,
+    }
     google = am.AgentModel("pm", "deep", "google", "gemini", "low")
     assert am.client_kwargs(google) == {"thinking_level": "low"}
     off = am.AgentModel("x", "quick", "openai", "gpt", "off")

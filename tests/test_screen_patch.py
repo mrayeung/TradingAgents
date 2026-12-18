@@ -1,5 +1,7 @@
 """Fact check pairing, FRED gating, fundamentals marker, and immaterial SBC."""
 
+from datetime import date
+
 import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import Runnable
@@ -17,6 +19,11 @@ from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
 from tradingagents.dataflows.sec_edgar import sec_user_agent
 from tradingagents.research.fact_check import fact_check_memo
 from tradingagents.research.numeric_screen import apply_immaterial_sbc, run_numeric_screen
+from tradingagents.research.sector_debt import (
+    apply_debt_free_allowlist,
+    debt_free_entry,
+    load_sector_debt_rules,
+)
 
 
 @pytest.mark.unit
@@ -177,7 +184,7 @@ def test_stale_notes_with_only_a_finance_lease_are_not_a_data_gap():
     parsed = parse_companyfacts(facts, as_of="2026-12-18")
     assert parsed["debt_line_discontinued"] is True
     assert parsed["debt_tag_partial"] is False
-    screened = run_numeric_screen(["CPRT"], lambda ticker: parsed, config=_cfg(), as_of="2026-12-18")
+    screened = run_numeric_screen(["ZZZNOT"], lambda ticker: parsed, config=_cfg(), as_of="2026-12-18")
     row = screened.all_rows()[0]
     assert row.outcome != "data_gap"
     assert "debt_tag_partial" not in row.reasons
@@ -399,6 +406,55 @@ def test_royalty_financing_liability_is_added_to_debt():
     assert parsed["total_debt"] == pytest.approx(1400.0)
     assert parsed["implied_interest_rate"] == pytest.approx(0.05)
     assert parsed["debt_tag_partial"] is False
+
+
+@pytest.mark.unit
+def test_debt_free_allowlist_activates_only_dated_entries():
+    load_sector_debt_rules.cache_clear()
+    rules = load_sector_debt_rules()
+    assert debt_free_entry("CPRT", rules)["basis"].startswith("no debt outstanding")
+    assert debt_free_entry("EME", rules)["note"] == "finance_leases_only"
+    assert debt_free_entry("SFM", rules)["note"] == "lease_adjusted_still_applies"
+    assert debt_free_entry("MNST", rules) is None
+
+    discontinued = {
+        "debt_line_discontinued": True,
+        "debt_tag_partial": True,
+        "total_debt": 2_700_000.0,
+        "financial_debt": 2_700_000.0,
+        "cash": 1_000_000_000.0,
+        "equity": 2_000_000_000.0,
+        "operating_income": 400_000_000.0,
+        "tax_rate": 0.21,
+        "ebitda": 500_000_000.0,
+        "debt_components": {
+            "finance_lease": {"value": 6_000_000.0, "period": "2025-12-31", "tag": "FinanceLeaseLiability"},
+            "operating_lease": {"value": 80_000_000.0, "period": "2025-12-31", "tag": "OperatingLeaseLiability"},
+        },
+        "period_ends": {"ebitda": "2025-12-31"},
+    }
+    cprt = apply_debt_free_allowlist(discontinued, "CPRT", date(2026, 12, 18), rules)
+    assert cprt["debt_free_allowlisted"] is True
+    assert cprt["funded_debt"] == 0.0
+    assert cprt["total_debt"] == 0.0
+    assert cprt["debt_line_discontinued"] is False
+    assert cprt["net_debt_to_ebitda"] == pytest.approx(-1_000_000_000 / 500_000_000)
+
+    eme = apply_debt_free_allowlist(discontinued, "EME", date(2026, 12, 18), rules)
+    assert eme["funded_debt"] == 0.0
+    assert eme["total_debt"] == pytest.approx(6_000_000.0)
+    assert eme.get("operating_leases_included_in_debt") is not True
+
+    sfm = apply_debt_free_allowlist(discontinued, "SFM", date(2026, 12, 18), rules)
+    assert sfm["funded_debt"] == 0.0
+    assert sfm["total_debt"] == pytest.approx(86_000_000.0)
+    assert sfm["include_operating_leases"] is True
+    assert sfm["net_debt_to_ebitda"] == pytest.approx((86_000_000 - 1_000_000_000) / 500_000_000)
+    assert sfm["debt_line_discontinued"] is False
+
+    pending = apply_debt_free_allowlist(discontinued, "MNST", date(2026, 12, 18), rules)
+    assert pending["debt_line_discontinued"] is True
+    assert pending.get("debt_free_allowlisted") is not True
 
 
 @pytest.mark.unit

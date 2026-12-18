@@ -26,6 +26,8 @@ logger = logging.getLogger(__name__)
 
 AGENT_MODELS_ENV = "TRADINGAGENTS_AGENT_MODELS"
 REASONING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh")
+HIGH_REASONING_LEVELS = {"high", "xhigh", "max"}
+HIGH_REASONING_MAX_TOKENS = 16384
 SLOTS = ("quick", "debate", "deep")
 
 # Every LLM agent and the slot it used before per-agent routing existed.
@@ -192,6 +194,19 @@ def client_kwargs(
     kwargs = dict(base_kwargs or {})
     kwargs.pop("reasoning_effort", None)
     kwargs.pop("thinking_level", None)
+    if choice.reasoning in HIGH_REASONING_LEVELS:
+        # High effort can spend an 8192-token cap entirely on reasoning and
+        # return an empty report. Pro nodes get a larger completion budget.
+        token_key = "max_output_tokens" if choice.provider == "google" else "max_tokens"
+        current = kwargs.get(token_key) or kwargs.get("max_tokens") or 0
+        try:
+            current_n = int(current)
+        except (TypeError, ValueError):
+            current_n = 0
+        if current_n < HIGH_REASONING_MAX_TOKENS:
+            kwargs[token_key] = HIGH_REASONING_MAX_TOKENS
+        if token_key != "max_tokens":
+            kwargs.pop("max_tokens", None)
     if choice.provider == "openrouter":
         kwargs["openrouter_reasoning"] = choice.reasoning
         if choice.fallback_models:

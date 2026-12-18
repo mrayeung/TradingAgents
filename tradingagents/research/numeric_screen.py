@@ -39,6 +39,7 @@ from tradingagents.dataflows.sec_companyfacts import (
     apply_debt_policy,
 )
 from tradingagents.research.sector_debt import (
+    apply_debt_free_allowlist,
     classify_debt_policy,
     enforce_sector_debt,
     load_sector_debt_rules,
@@ -782,6 +783,7 @@ def run_numeric_screen(
                 ends.pop("cet1", None)
             raw = flag_missing_bank_cet1(raw, sector=sector)
         raw = apply_immaterial_sbc(raw, is_tech=_is_technology_for_sbc(meta), as_of=day)
+        raw = apply_debt_free_allowlist(raw, symbol, day)
         if raw.get("unavailable") == NO_FUNDAMENTALS_REASON:
             reasons = [NO_FUNDAMENTALS_REASON]
         elif fetch_error:

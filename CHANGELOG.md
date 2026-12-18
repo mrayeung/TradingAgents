@@ -10,6 +10,15 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **High-reasoning reports and feed telemetry.** High-reasoning nodes
+  get a 16384-token completion cap, and an empty `length` stop retries
+  once at a lower effort. Finnhub, SEC, Yahoo, Google News, and EODHD
+  share the per-run feed counters. EODHD error text redacts `api_token`.
+
+- **Debt-free allowlist.** Dated entries (`CPRT`, `EME`, `SFM`) zero
+  funded debt. `EME` keeps finance leases. `SFM` keeps the lease-adjusted
+  retail leverage. `MNST` stays pending and in review.
+
 - **Operating-capital ROIC and financials debt skip.** Negative equity or
   invested capital uses NOPAT over net PP&E plus net working capital, flagged
   `roic_operating_capital`. Financials skip every corporate debt check.
