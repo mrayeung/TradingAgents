@@ -154,7 +154,8 @@ class TestKpiGroupResolution:
 
         allowed = {"healthcare", "catalysts"}
         rows = load_universe(universe_path(_cfg()))
-        assert len(rows) == 496
+        # No fixed count: the universe grows. Guard non-empty and no duplicates.
+        assert rows and len({row.ticker for row in rows}) == len(rows)
         outside = []
         for row in rows:
             resolved = resolve_kpi_group(basket=row.basket, cluster=row.cluster, tab=row.tab)
@@ -167,7 +168,8 @@ class TestKpiGroupResolution:
         from tradingagents.research.universe import load_universe, universe_path
 
         rows = load_universe(universe_path(_cfg()))
-        assert len(rows) == 496
+        # No fixed count: the universe grows. Guard non-empty and no duplicates.
+        assert rows and len({row.ticker for row in rows}) == len(rows)
         spec = load_sector_kpis()
         groups = set(spec["groups"])
         mapped = {_norm(key) for key in spec["resolution"]["cluster_map"]}
