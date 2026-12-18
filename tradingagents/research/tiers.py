@@ -14,6 +14,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+from tradingagents.llm_clients.agent_models import load_spec, spec_path
 from tradingagents.research.numeric_screen import (
     ScreenResult,
     ScreenRow,
@@ -59,14 +60,29 @@ def _parse_day(value: Any) -> date | None:
         return None
 
 
+def _bundled_quick_model() -> str | None:
+    path = Path(__file__).resolve().parents[2] / "config" / "agent_models.yaml"
+    if not path.is_file():
+        return None
+    model = ((load_spec(path).get("slots") or {}).get("quick") or {}).get("model")
+    return str(model) if model else None
+
+
 def flash_model_name(config: dict | None = None) -> str:
-    """Quick/Flash model for Tier 1. Does not call a provider."""
+    """Quick/Flash model for Tier 1. Reads the YAML slot and does not call a provider."""
     config = config or {}
     explicit = _pipeline(config).get("tier1_model")
     if explicit:
         return str(explicit)
-    quick = config.get("quick_think_llm")
-    return str(quick or "deepseek/deepseek-v4.1-flash-1214")
+    path = spec_path(config)
+    if path:
+        model = ((load_spec(path).get("slots") or {}).get("quick") or {}).get("model")
+        if model:
+            return str(model)
+    bundled = _bundled_quick_model()
+    if bundled:
+        return bundled
+    return str(config.get("quick_think_llm") or "deepseek/deepseek-v4.1-flash-1214")
 
 
 def select_tier2(

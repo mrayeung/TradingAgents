@@ -105,7 +105,11 @@ def test_tier0_makes_no_llm_call_and_tier1_calls_flash_once_per_passer(tmp_path)
         path = tmp_path / "tier1" / f"{memo['ticker']}.json"
         assert path.exists()
         assert memo["verdict"] == "watch"
-    assert flash_model_name(DEFAULT_CONFIG)
+    assert flash_model_name(DEFAULT_CONFIG) == "deepseek/deepseek-v4.1-flash-1214"
+    assert (
+        flash_model_name({"research_pipeline": {"tier1_model": "google/gemini-3-flash-preview"}})
+        == "google/gemini-3-flash-preview"
+    )
 
 
 @pytest.mark.unit
