@@ -51,7 +51,8 @@ def format_dry_run(result: ScreenResult, *, source: str, timing: dict | None = N
         lines.append(f"{row.ticker:<12}{sector:<14}{status:<8}{yield_text:>10}  {detail}")
     lines.append(
         f"passed {len(result.passed)}  failed {len(result.rejected)}  "
-        f"data_gap {len(result.data_gap)}  review {len(result.review)}"
+        f"data_gap {len(result.data_gap)}  review {len(result.review)}  "
+        f"excluded {len(result.excluded)}"
     )
     lines.append("sector counts:")
     counts = sector_outcome_counts(result.all_rows())
@@ -73,6 +74,19 @@ def format_dry_run(result: ScreenResult, *, source: str, timing: dict | None = N
             score_text = "-" if score is None else f"{score:.4f}"
             parts.append(f"{index} {row.ticker} {score_text}")
         lines.append(f"  {sector}: " + ", ".join(parts))
+    from tradingagents.dataflows.eodhd import eodhd_stats
+
+    stats = eodhd_stats()
+    endpoint_text = ", ".join(
+        f"{name}={count}" for name, count in sorted(stats["endpoints"].items())
+    ) or "none"
+    source_counts: dict[str, int] = {}
+    for row in result.all_rows():
+        label = str((row.extra or {}).get("price_source") or "unset")
+        source_counts[label] = source_counts.get(label, 0) + 1
+    source_text = "  ".join(f"{name}={count}" for name, count in sorted(source_counts.items()))
+    lines.append(f"eodhd_calls {stats['calls']}  endpoints {endpoint_text}")
+    lines.append(f"price_source {source_text}")
     if timing:
         lines.append(
             "elapsed_s {elapsed_s:.3f}  universe_s {universe_s:.3f}  "

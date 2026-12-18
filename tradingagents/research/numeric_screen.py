@@ -167,6 +167,7 @@ class ScreenResult:
     as_of: str
     data_gap: list[ScreenRow] = field(default_factory=list)
     review: list[ScreenRow] = field(default_factory=list)
+    excluded: list[ScreenRow] = field(default_factory=list)
 
     @property
     def survivors(self) -> list[str]:
@@ -181,7 +182,7 @@ class ScreenResult:
         return self.data_gap
 
     def all_rows(self) -> list[ScreenRow]:
-        return [*self.passed, *self.rejected, *self.data_gap, *self.review]
+        return [*self.passed, *self.rejected, *self.data_gap, *self.review, *self.excluded]
 
 
 def _screen_config(config: dict | None) -> dict:
@@ -370,10 +371,13 @@ def _evaluate(
         elif value > cap:
             reasons.append(f"{metric} {value:.4f} above max {cap:.4f}")
 
-    if metrics.get("debt_tag_partial") is True:
-        reasons.append("debt_tag_partial")
-    if metrics.get("debt_unresolved") is True:
-        reasons.append("debt_unresolved")
+    # Corporate debt-tag checks do not apply to banks. Their gates are ROTCE
+    # and a reported CET1. Deposit interest is not a borrowings tag.
+    if sector != "financials":
+        if metrics.get("debt_tag_partial") is True:
+            reasons.append("debt_tag_partial")
+        if metrics.get("debt_unresolved") is True:
+            reasons.append("debt_unresolved")
 
     # fcf_yield is intentionally unread here. Ranking consumes it later.
     return reasons
@@ -475,6 +479,28 @@ def _stale_reasons(metrics: dict[str, Any], keys: list[str], as_of: date) -> lis
     return reasons
 
 
+def _current_revenue(metrics: dict[str, Any], as_of: date) -> float | None:
+    """Revenue still inside the 18-month window. A stale print counts as absent."""
+    value = _metric(metrics, "revenue")
+    ends = metrics.get("period_ends") or {}
+    stamp = ends.get("revenue") if isinstance(ends, dict) else None
+    if stamp:
+        try:
+            if date.fromisoformat(str(stamp)[:10]) < _subtract_months(as_of, 18):
+                return None
+        except ValueError:
+            return None
+    return value
+
+
+def _is_pre_revenue(metrics: dict[str, Any], catalyst: bool, as_of: date) -> bool:
+    """Basket 2 / FDA names with no current positive revenue stay out of the screen."""
+    if not catalyst or "revenue" not in metrics:
+        return False
+    revenue = _current_revenue(metrics, as_of)
+    return revenue is None or revenue <= 0
+
+
 def _outcome(reasons: list[str]) -> str:
     if not reasons:
         return "pass"
@@ -540,6 +566,7 @@ def run_numeric_screen(
     rejected: list[ScreenRow] = []
     data_gap: list[ScreenRow] = []
     review: list[ScreenRow] = []
+    excluded: list[ScreenRow] = []
 
     for ticker in tickers:
         symbol = ticker.strip().upper()
@@ -586,12 +613,18 @@ def run_numeric_screen(
                 _required_metrics(sector, cuts, catalyst=catalyst),
                 day,
             )
+        if not raw.get("price_source"):
+            raw["price_source"] = "unset"
         extra = {
             key: value
             for key, value in raw.items()
             if key not in {"fcf_yield", "roic", "net_debt_to_ebitda"}
         }
         outcome = _outcome(reasons)
+        # Pre-revenue Basket 2 / FDA names are not data gaps and cannot pass
+        # on an assumed-zero debt stock.
+        if _is_pre_revenue(raw, catalyst, day) and outcome in {"pass", "data_gap", "review"}:
+            outcome = "excluded"
         row = ScreenRow(
             ticker=symbol,
             passed=outcome == "pass",
@@ -612,6 +645,8 @@ def run_numeric_screen(
             data_gap.append(row)
         elif outcome == "review":
             review.append(row)
+        elif outcome == "excluded":
+            excluded.append(row)
         else:
             rejected.append(row)
 
@@ -620,6 +655,7 @@ def run_numeric_screen(
         rejected=rejected,
         data_gap=data_gap,
         review=review,
+        excluded=excluded,
         as_of=day.isoformat(),
     )
     _annotate_banks(screened.all_rows(), cuts)
@@ -721,6 +757,8 @@ def sector_outcome_counts(rows: Iterable[ScreenRow]) -> list[tuple[str, dict[str
     """Pass, fail, data_gap, and review counts inside each sector."""
     grouped: dict[str, dict[str, int]] = {}
     for row in rows:
+        if row.outcome == "excluded":
+            continue
         sector = row.sector or "industrial"
         bucket = grouped.setdefault(
             sector,

@@ -200,6 +200,7 @@ def load_verified_metrics(
             "ticker": key,
             "unavailable": NO_FUNDAMENTALS_REASON,
             "source": "sec_edgar_companyfacts",
+            "price_source": "not_requested",
             "timings": timings,
         }
         if use_cache:
@@ -217,6 +218,7 @@ def load_verified_metrics(
             "ticker": key,
             "unavailable": NO_FUNDAMENTALS_REASON,
             "source": "sec_edgar_companyfacts",
+            "price_source": "not_requested",
             "timings": timings,
         }
         if use_cache:
@@ -226,6 +228,7 @@ def load_verified_metrics(
 
     price = prior_close
     price_date = prior_close_date
+    price_source = "supplied" if prior_close is not None else "eodhd_eod_unavailable"
     if price is None:
         priced = time.perf_counter()
         bar = fetch_eod_bar(key)
@@ -233,12 +236,14 @@ def load_verified_metrics(
         if bar:
             price = bar["close"]
             price_date = bar["date"]
+            price_source = str(bar.get("price_source") or "eodhd_eod")
     record = parse_companyfacts(document, prior_close=price, as_of=date.today())
     record["ticker"] = key
     if _operating_leases_for_ticker(key):
         record["include_operating_leases"] = True
         record = apply_debt_policy(record, date.today())
     record["prior_close_date"] = price_date
+    record["price_source"] = price_source
     record["timings"] = timings
     if record.get("unavailable") == NO_FUNDAMENTALS_REASON:
         if use_cache:
@@ -253,7 +258,6 @@ def load_verified_metrics(
             pair = quoted["fx_pair"]
             fx_date = quoted["fx_date"]
     apply_listing_fx(record, fx_rate=rate, fx_pair=pair, fx_date=fx_date)
-    record["price_source"] = "eodhd_eod" if price is not None else "eodhd_eod_unavailable"
     if use_cache:
         _CACHE[key] = record
     return record

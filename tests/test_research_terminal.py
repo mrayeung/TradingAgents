@@ -1197,7 +1197,7 @@ class TestEodhdSymbols:
             assert symbol.count(".") == 1
             assert not symbol.endswith(".B.US")
 
-    def test_fetch_requests_the_normalized_symbol(self, monkeypatch):
+    def test_fetch_requests_the_normalized_symbol(self, monkeypatch, tmp_path):
         from tradingagents.dataflows.eodhd import fetch_prior_close
 
         monkeypatch.setenv("EODHD_API_KEY", "test-token")
@@ -1218,9 +1218,9 @@ class TestEodhdSymbols:
                 return _Response()
 
         session = _Session()
-        assert fetch_prior_close("BRK.B", session=session) == 10.5
-        assert fetch_prior_close("ASML", session=session) == 10.5
-        assert fetch_prior_close("6324.T", session=session) == 10.5
+        assert fetch_prior_close("BRK.B", session=session, cache_dir=tmp_path) == 10.5
+        assert fetch_prior_close("ASML", session=session, cache_dir=tmp_path) == 10.5
+        assert fetch_prior_close("6324.T", session=session, cache_dir=tmp_path) == 10.5
         assert session.urls == [
             "https://eodhd.com/api/eod/BRK-B.US",
             "https://eodhd.com/api/eod/ASML.US",
@@ -2280,3 +2280,110 @@ class TestDebtTagsLeasesAndUtilityFFO:
         assert by_ticker["FAIL"].outcome == "fail"
         assert "proxy within 2pp" not in by_ticker["FAIL"].reasons[0]
         assert "net_debt_to_ebitda" not in " ".join(by_ticker["FAIL"].reasons)
+
+
+@pytest.mark.unit
+class TestDebtTagCoverageAndPreRevenue:
+    def test_ifrs_bank_assets_and_interest_are_not_assumed_zero(self):
+        from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
+
+        def row(points, *, instant=False):
+            return _xbrl_series(points, unit="CAD", instant=instant, form="40-F")
+
+        parsed = parse_companyfacts(
+            {
+                "facts": {
+                    "ifrs-full": {
+                        "Assets": row([(2025, 1000.0)], instant=True),
+                        "Equity": row([(2025, 100.0)], instant=True),
+                        "ProfitLoss": row([(2025, 20.0)]),
+                        "InterestExpense": row([(2025, 40.0)]),
+                        "Goodwill": row([(2025, 5.0)], instant=True),
+                    }
+                }
+            },
+            as_of="2026-06-01",
+        )
+        assert parsed["currency"] == "CAD"
+        assert parsed["equity"] == pytest.approx(100.0)
+        assert parsed["interest_expense"] == pytest.approx(40.0)
+        assert parsed["debt_assumed_zero"] is False
+        assert parsed["debt_unresolved"] is True
+        assert parsed["rotce"] == pytest.approx(20.0 / 95.0)
+        screened = run_numeric_screen(
+            ["TD"],
+            lambda ticker: parsed,
+            sectors={"TD": "financials"},
+            config=_cfg(),
+            as_of="2026-06-01",
+        )
+        assert screened.passed[0].outcome == "pass"
+        assert screened.passed[0].extra["debt_assumed_zero"] is False
+        assert "debt_unresolved" not in screened.passed[0].reasons
+
+    def test_convertible_notes_and_builder_debt_enter_total_debt(self):
+        from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
+
+        convertible = parse_companyfacts(
+            _healthy_facts(
+                ConvertibleLongTermNotesPayable=_xbrl_series([(2025, 1491.0)], instant=True),
+                InterestExpense=_xbrl_series([(2025, 70.0)]),
+            ),
+            as_of="2026-06-01",
+        )
+        assert convertible["total_debt"] == pytest.approx(1491.0)
+        assert convertible["debt_assumed_zero"] is False
+        assert convertible["implied_interest_rate"] == pytest.approx(70.0 / 1491.0)
+
+        hims = parse_companyfacts(
+            _healthy_facts(
+                ConvertibleDebtNoncurrent=_xbrl_series([(2025, 972.58)], instant=True),
+            ),
+            as_of="2026-06-01",
+        )
+        assert hims["total_debt"] == pytest.approx(972.58)
+        assert hims["debt_assumed_zero"] is False
+
+        builder = parse_companyfacts(
+            _healthy_facts(
+                LoansPayable=_xbrl_series([(2025, 896.388)], instant=True),
+                SeniorNotes=_xbrl_series([(2025, 1741.525)], instant=True),
+                NotesPayable=_xbrl_series([(2025, 1800.0)], instant=True),
+            ),
+            as_of="2026-06-01",
+        )
+        # Senior notes and notes payable are alternate totals. Loans are separate.
+        assert builder["total_debt"] == pytest.approx(896.388 + 1800.0)
+        assert builder["debt_assumed_zero"] is False
+
+    def test_pre_revenue_basket_2_is_excluded_from_data_gap_and_passes(self):
+        screened = run_numeric_screen(
+            ["PVLA", "HIMS"],
+            lambda ticker: {
+                "PVLA": {
+                    "sbc_adjusted_fcf": 5.0,
+                    "fcf_conversion": 0.9,
+                    "roic": 0.2,
+                    "net_debt_to_ebitda": 0.2,
+                    "debt_assumed_zero": True,
+                    "revenue": None,
+                    "period_ends": {"revenue": "2023-12-31"},
+                },
+                "HIMS": {
+                    "sbc_adjusted_fcf": 5.0,
+                    "fcf_conversion": 0.9,
+                    "roic": 0.2,
+                    "net_debt_to_ebitda": 0.2,
+                    "revenue": 100.0,
+                    "period_ends": {"revenue": "2025-12-31"},
+                },
+            }[ticker],
+            baskets={"PVLA": "basket_2", "HIMS": "basket_2"},
+            config=_cfg(),
+            as_of="2026-06-01",
+        )
+        assert screened.excluded[0].ticker == "PVLA"
+        assert screened.excluded[0].outcome == "excluded"
+        assert screened.data_gap == []
+        assert [row.ticker for row in screened.passed] == ["HIMS"]
+        assert all(not row.extra.get("debt_assumed_zero") or row.outcome != "pass" for row in screened.excluded)

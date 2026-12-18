@@ -10,6 +10,11 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **EODHD prior-close cache.** Same-day repeats read an on-disk cache and
+  do not call EODHD again. Each run records call count, endpoint family
+  (`/eod/`, `/eod-bulk-last-day/`, FX pairs), and `price_source` on every
+  row. There is no default price fallback.
+
 - **Debt tags, lease debt, and utility FFO.** Combined debt
   (`DebtLongtermAndShorttermCombinedAmount`), capital-lease obligations,
   and nonoperating interest are read without stacking alternate totals.

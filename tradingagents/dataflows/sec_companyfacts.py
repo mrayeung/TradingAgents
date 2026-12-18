@@ -70,14 +70,35 @@ _CAPITAL_LEASE_DEBT_CURRENT = (
 # are not current, and not added on top of ShortTermBorrowings.
 _COMBINED_DEBT = ("DebtLongtermAndShorttermCombinedAmount",)
 _LONG_TERM_FALLBACK = ("LongTermDebt", "Borrowings")
-_SHORT_TERM = ("ShortTermBorrowings",)
+_SHORT_TERM = ("ShortTermBorrowings", "OtherShortTermBorrowings")
+_CONVERTIBLE_NONCURRENT = (
+    "ConvertibleLongTermNotesPayable",
+    "ConvertibleNotesPayable",
+    "ConvertibleDebtNoncurrent",
+    "ConvertibleDebt",
+)
+_CONVERTIBLE_CURRENT = ("ConvertibleDebtCurrent",)
+_LOANS_PAYABLE = ("LoansPayable",)
+_SENIOR_NOTES = ("SeniorNotes",)
+_NOTES_PAYABLE = ("NotesPayable",)
 _FINANCE_LEASE = ("FinanceLeaseLiability",)
 _FINANCE_LEASE_NONCURRENT = ("FinanceLeaseLiabilityNoncurrent",)
 _FINANCE_LEASE_CURRENT = ("FinanceLeaseLiabilityCurrent",)
 _OPERATING_LEASE = ("OperatingLeaseLiability",)
 _OPERATING_LEASE_NONCURRENT = ("OperatingLeaseLiabilityNoncurrent",)
 _OPERATING_LEASE_CURRENT = ("OperatingLeaseLiabilityCurrent",)
-_INTEREST = ("InterestExpense", "InterestExpenseDebt", "InterestExpenseNonoperating")
+_INTEREST = (
+    "InterestExpense",
+    "InterestExpenseDebt",
+    "InterestExpenseNonoperating",
+    "InterestExpenseBorrowings",
+)
+_REVENUE = (
+    "RevenueFromContractWithCustomerExcludingAssessedTax",
+    "Revenues",
+    "SalesRevenueNet",
+    "Revenue",
+)
 _DILUTED_SHARES = ("WeightedAverageNumberOfDilutedSharesOutstanding",)
 _EPS = ("EarningsPerShareDiluted",)
 _PPE = ("PropertyPlantAndEquipmentNet",)
@@ -148,6 +169,12 @@ _IFRS_TO_GAAP = {
     "Borrowings": "Borrowings",
     "ShorttermBorrowings": "ShortTermBorrowings",
     "FinanceCosts": "InterestExpense",
+    "InterestExpense": "InterestExpense",
+    "InterestRevenueExpense": "InterestIncomeExpenseNet",
+    "Assets": "Assets",
+    "Goodwill": "Goodwill",
+    "IntangibleAssetsOtherThanGoodwill": "IntangibleAssetsNetExcludingGoodwill",
+    "Revenue": "Revenue",
     "CashAndCashEquivalents": "CashAndCashEquivalentsAtCarryingValue",
     "DilutedEarningsLossPerShare": "EarningsPerShareDiluted",
     "AdjustedWeightedAverageShares": "WeightedAverageNumberOfDilutedSharesOutstanding",
@@ -375,6 +402,11 @@ def debt_components(gaap: dict, money: str) -> dict[str, dict[str, Any]]:
         "combined_debt": _component(gaap, _COMBINED_DEBT, unit=money, flow=False),
         "long_term_fallback": _component(gaap, _LONG_TERM_FALLBACK, unit=money, flow=False),
         "short_term_borrowings": _component(gaap, _SHORT_TERM, unit=money, flow=False),
+        "convertible_noncurrent": _component(gaap, _CONVERTIBLE_NONCURRENT, unit=money, flow=False),
+        "convertible_current": _component(gaap, _CONVERTIBLE_CURRENT, unit=money, flow=False),
+        "loans_payable": _component(gaap, _LOANS_PAYABLE, unit=money, flow=False),
+        "senior_notes": _component(gaap, _SENIOR_NOTES, unit=money, flow=False),
+        "notes_payable": _component(gaap, _NOTES_PAYABLE, unit=money, flow=False),
         "finance_lease": _component(gaap, _FINANCE_LEASE, unit=money, flow=False),
         "finance_lease_noncurrent": _component(
             gaap, _FINANCE_LEASE_NONCURRENT, unit=money, flow=False
@@ -504,6 +536,36 @@ def _assemble_total_debt(
         financial = (current or 0.0) + (short_term or 0.0)
     else:
         financial = None
+
+    if financial is None:
+        # Convertibles, loans payable, and notes are the debt stock for
+        # issuers that do not file the standard long-term debt tags.
+        # Senior notes and notes payable are alternate totals, so the
+        # larger one is kept instead of adding them together.
+        convertible_nc, convertible_nc_period = piece("convertible_noncurrent")
+        convertible_c, convertible_c_period = piece("convertible_current")
+        loans, loans_period = piece("loans_payable")
+        senior, senior_period = piece("senior_notes")
+        notes, notes_period = piece("notes_payable")
+        parts: list[float] = []
+        if convertible_nc is not None or convertible_c is not None:
+            parts.append((convertible_nc or 0.0) + (convertible_c or 0.0))
+            remember(convertible_nc_period)
+            remember(convertible_c_period)
+        if loans is not None:
+            parts.append(loans)
+            remember(loans_period)
+        if senior is not None and notes is not None:
+            parts.append(max(senior, notes))
+            remember(senior_period if senior >= notes else notes_period)
+        elif senior is not None:
+            parts.append(senior)
+            remember(senior_period)
+        elif notes is not None:
+            parts.append(notes)
+            remember(notes_period)
+        if parts:
+            financial = sum(parts)
 
     if add_finance_lease and financial is not None:
         lease, lease_period = _lease_amount(
@@ -814,6 +876,8 @@ def parse_companyfacts(
 
     dividends, div_end = take(_DIVIDENDS, unit=money, flow=True, spend=True)
     dividends = keep("dividends_paid", dividends, div_end)
+    revenue, revenue_end = take(_REVENUE, unit=money, flow=True)
+    revenue = keep("revenue", revenue, revenue_end)
     ocf_to_dividends = None
     if ocf is not None and dividends not in (None, 0):
         ocf_to_dividends = ocf / dividends
@@ -901,6 +965,7 @@ def parse_companyfacts(
         "rate_base_growth": rate_base_growth,
         "ocf_to_dividends": ocf_to_dividends,
         "dividends_paid": dividends,
+        "revenue": revenue,
         "ffo_proxy": ffo_proxy,
         "ffo_proxy_yield": ffo_proxy_yield,
         "ffo_per_share_growth_3y": ffo_per_share_growth_3y,

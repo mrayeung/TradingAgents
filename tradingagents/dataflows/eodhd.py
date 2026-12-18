@@ -8,9 +8,12 @@ EODHD-shaped document; the live research path does not fetch one.
 
 from __future__ import annotations
 
+import json
 import os
 import re
+from collections import Counter
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -24,6 +27,69 @@ _EXCHANGE_SUFFIXES = frozenset({
     "IR", "IS", "TA", "WAR", "PR", "BA", "SN", "JO", "MU", "HM", "DU",
     "BE", "LS", "AT",
 })
+
+
+_STATS: dict[str, Any] = {"calls": 0, "endpoints": Counter()}
+
+
+def reset_eodhd_stats() -> None:
+    """Clear the per-run call counter. Tests and a fresh screen start here."""
+    _STATS["calls"] = 0
+    _STATS["endpoints"] = Counter()
+
+
+def eodhd_stats() -> dict[str, Any]:
+    """Calls made this run and the endpoint families that were hit.
+
+    A cache hit is not a call. ``/eod/`` covers single-name bars and FX
+    pairs. ``/eod-bulk-last-day/`` is recorded only when that fetch runs.
+    """
+    return {
+        "calls": int(_STATS["calls"]),
+        "endpoints": dict(_STATS["endpoints"]),
+    }
+
+
+def _note_call(endpoint: str, *, counts_as_call: bool = True) -> None:
+    if counts_as_call:
+        _STATS["calls"] = int(_STATS["calls"]) + 1
+    _STATS["endpoints"][endpoint] = int(_STATS["endpoints"].get(endpoint, 0)) + 1
+
+
+def prior_close_cache_dir() -> Path:
+    """Per-day prior-close cache. Override with ``EODHD_CACHE_DIR``."""
+    raw = os.environ.get("EODHD_CACHE_DIR")
+    if raw:
+        return Path(raw)
+    return Path.home() / ".cache" / "tradingagents" / "eodhd"
+
+
+def _prior_close_path(cache_dir: Path, symbol: str, day: str) -> Path:
+    return cache_dir / day / f"{normalize_eodhd_symbol(symbol)}.json"
+
+
+def _read_cached_bar(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("close") is None:
+        return None
+    return {
+        "close": float(payload["close"]),
+        "date": str(payload.get("date") or ""),
+        "price_source": "eodhd_eod_cache",
+    }
+
+
+def _write_cached_bar(path: Path, bar: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"close": bar["close"], "date": bar["date"]}),
+        encoding="utf-8",
+    )
 
 
 def normalize_eodhd_symbol(ticker: str) -> str:
@@ -218,20 +284,32 @@ def fetch_eod_bar(
     base_url: str = "https://eodhd.com/api",
     timeout: float = 30.0,
     session: requests.Session | None = None,
+    cache_dir: Path | str | None = None,
+    use_cache: bool = True,
 ) -> dict[str, Any] | None:
-    """One EOD bar: ``{"close", "date"}``. None when the key or the bar is missing.
+    """One EOD bar: ``{"close", "date", "price_source"}``.
 
     ``symbol`` may be an equity ticker or a ``PAIR.FOREX`` code. The request
-    is always ``/eod/``, never ``/fundamentals``.
+    is always ``/eod/``, never ``/fundamentals``. A hit in the per-day
+    on-disk cache does not call EODHD. There is no synthetic price fallback.
     """
     token = api_token or os.environ.get("EODHD_API_KEY") or ""
+    day = (on_date or date.today().isoformat())[:10]
+    root = Path(cache_dir) if cache_dir is not None else prior_close_cache_dir()
+    cached_path = _prior_close_path(root, symbol, day) if use_cache else None
+    cached = _read_cached_bar(cached_path) if cached_path is not None else None
+    if cached is not None:
+        return cached
     if not token:
         return None
     coded = normalize_eodhd_symbol(symbol)
     url = f"{base_url.rstrip('/')}/eod/{coded}"
-    end = date.fromisoformat(on_date[:10]) if on_date else date.today()
+    end = date.fromisoformat(day)
     start = end - timedelta(days=14)
     client = session or requests
+    _note_call("/eod/")
+    if coded.endswith(".FOREX"):
+        _note_call(coded, counts_as_call=False)
     response = client.get(
         url,
         params={
@@ -261,7 +339,58 @@ def fetch_eod_bar(
             break
     if chosen is None:
         chosen = rows[0]
-    return {"close": float(chosen["close"]), "date": str(chosen.get("date") or "")}
+    bar = {
+        "close": float(chosen["close"]),
+        "date": str(chosen.get("date") or ""),
+        "price_source": "eodhd_eod",
+    }
+    if cached_path is not None:
+        _write_cached_bar(cached_path, bar)
+    return bar
+
+
+def fetch_bulk_last_day(
+    exchange: str,
+    api_token: str | None = None,
+    *,
+    on_date: str | None = None,
+    base_url: str = "https://eodhd.com/api",
+    timeout: float = 60.0,
+    session: requests.Session | None = None,
+    cache_dir: Path | str | None = None,
+) -> int:
+    """Fill the per-day cache from ``/eod-bulk-last-day/{exchange}``.
+
+    Not used by the default one-name prior-close path. Returns how many
+    symbols were written. A missing API key writes nothing and makes no call.
+    """
+    token = api_token or os.environ.get("EODHD_API_KEY") or ""
+    if not token:
+        return 0
+    day = (on_date or date.today().isoformat())[:10]
+    root = Path(cache_dir) if cache_dir is not None else prior_close_cache_dir()
+    code = exchange.strip().upper()
+    url = f"{base_url.rstrip('/')}/eod-bulk-last-day/{code}"
+    client = session or requests
+    _note_call("/eod-bulk-last-day/")
+    response = client.get(url, params={"api_token": token, "fmt": "json"}, timeout=timeout)
+    response.raise_for_status()
+    body = response.json()
+    written = 0
+    if not isinstance(body, list):
+        return 0
+    for row in body:
+        if not isinstance(row, dict) or row.get("close") is None:
+            continue
+        symbol = str(row.get("code") or row.get("symbol") or "").strip()
+        if not symbol:
+            continue
+        _write_cached_bar(
+            _prior_close_path(root, symbol, day),
+            {"close": float(row["close"]), "date": str(row.get("date") or day)},
+        )
+        written += 1
+    return written
 
 
 def fetch_fx_to_usd(
@@ -298,10 +427,13 @@ def fetch_prior_close(
     base_url: str = "https://eodhd.com/api",
     timeout: float = 30.0,
     session: requests.Session | None = None,
+    cache_dir: Path | str | None = None,
+    use_cache: bool = True,
 ) -> float | None:
     """Latest completed EOD close. Returns None when ``EODHD_API_KEY`` is unset.
 
     The request is ``/eod/{SYMBOL}``. The fundamentals endpoint is not used.
+    Same-day repeats read the on-disk cache and do not call EODHD again.
     """
     bar = fetch_eod_bar(
         ticker,
@@ -309,6 +441,8 @@ def fetch_prior_close(
         base_url=base_url,
         timeout=timeout,
         session=session,
+        cache_dir=cache_dir,
+        use_cache=use_cache,
     )
     if bar is None:
         return None
