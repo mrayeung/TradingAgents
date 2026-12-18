@@ -17,6 +17,11 @@ Basket 2 / FDA names skip the FCF gates (positive SBC-adjusted FCF and
 conversion) and still face ROIC and leverage. Sector overrides replace or
 relax those gates for financials, utilities, REITs, midstream, and
 commodities.
+
+Outcomes are ``pass``, ``fail``, ``data_gap``, and ``review``. A proxy rate
+that misses its threshold by at most 2 percentage points is ``review``.
+Missing CET1 on a bank is memo-required and is not a data gap. A reported
+CET1 below the configured floor still fails.
 """
 
 from __future__ import annotations
@@ -28,7 +33,11 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from tradingagents.dataflows.eodhd import parse_fundamentals
-from tradingagents.dataflows.sec_companyfacts import NO_FUNDAMENTALS_REASON
+from tradingagents.dataflows.sec_companyfacts import (
+    NO_FUNDAMENTALS_REASON,
+    PROXY_SOURCE,
+    apply_debt_policy,
+)
 from tradingagents.research.universe import resolve_universe_inputs
 
 MetricProvider = Callable[[str], dict | None]
@@ -65,13 +74,26 @@ _MIN_GATES = {
 _MAX_GATES = {
     "max_price_to_tangible_book": "price_to_tangible_book",
 }
+# Rate proxies. A miss of at most 2 percentage points is a review, not a fail.
+# Coverage ratios and leverage multiples stay hard gates.
+_PROXY_RATE_METRICS = frozenset({
+    "rate_base_growth",
+    "eps_growth",
+    "ffo_proxy_yield",
+    "ffo_per_share_growth_3y",
+    "affo_yield",
+    "affo_growth",
+})
+_PROXY_REVIEW_BAND = 0.02
 
 
 def _default_sector_overrides() -> dict[str, dict]:
     return {
         "financials": {
-            # ROTCE and CET1 are the hard gates. Rich P/TBV stays a pass
-            # but is left out of the new-buy rank.
+            # ROTCE is the hard gate. Missing CET1 is memo-required until a
+            # 10-K / FR Y-9C source is wired. A reported CET1 below the floor
+            # still fails. Rich P/TBV stays a pass but is left out of the
+            # new-buy rank.
             "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic", "net_debt_to_ebitda"],
             "min_rotce": 0.13,
             "min_cet1": 0.10,
@@ -117,9 +139,9 @@ class ScreenRow:
     extra: dict[str, Any] = field(default_factory=dict)
     outcome: str = "fail"
 
-    def source_metrics(self) -> dict[str, float]:
+    def source_metrics(self) -> dict[str, Any]:
         """Numbers the fact checker is allowed to trust for this name."""
-        source: dict[str, float] = {}
+        source: dict[str, Any] = {}
         for key in ("fcf_yield", "roic", "net_debt_to_ebitda"):
             value = getattr(self, key)
             if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -127,6 +149,11 @@ class ScreenRow:
         for key, value in self.extra.items():
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 source[key] = float(value)
+        if self.extra.get("cet1_memo_required"):
+            source["cet1_memo_required"] = True
+        fields = self.extra.get("memo_required_fields")
+        if fields:
+            source["memo_required_fields"] = [str(item) for item in fields]
         return source
 
 
@@ -136,6 +163,7 @@ class ScreenResult:
     rejected: list[ScreenRow]
     as_of: str
     data_gap: list[ScreenRow] = field(default_factory=list)
+    review: list[ScreenRow] = field(default_factory=list)
 
     @property
     def survivors(self) -> list[str]:
@@ -143,8 +171,14 @@ class ScreenResult:
 
     @property
     def review_queue(self) -> list[ScreenRow]:
-        """Names with missing inputs. They are not rejections."""
+        """Names with missing inputs. They are not rejections.
+
+        Near-miss proxy rows live on ``review``, not here.
+        """
         return self.data_gap
+
+    def all_rows(self) -> list[ScreenRow]:
+        return [*self.passed, *self.rejected, *self.data_gap, *self.review]
 
 
 def _screen_config(config: dict | None) -> dict:
@@ -315,10 +349,13 @@ def _evaluate(
             continue
         value = _metric(metrics, metric)
         floor = float(override[cfg_key])
+        if metric == "cet1" and value is None:
+            # Missing XBRL CET1 is memo-required. It does not block the name.
+            continue
         if value is None:
             reasons.append(f"missing {metric}")
         elif value < floor:
-            reasons.append(f"{metric} {value:.4f} below min {floor:.4f}")
+            reasons.append(_rate_reason(metrics, metric, value, floor, below=True))
 
     for cfg_key, metric in _MAX_GATES.items():
         if cfg_key not in override:
@@ -330,19 +367,55 @@ def _evaluate(
         elif value > cap:
             reasons.append(f"{metric} {value:.4f} above max {cap:.4f}")
 
+    if metrics.get("debt_tag_partial") is True:
+        reasons.append("debt_tag_partial")
+
     # fcf_yield is intentionally unread here. Ranking consumes it later.
     return reasons
 
 
+def _is_proxy_rate(metrics: dict[str, Any], metric: str) -> bool:
+    sources = metrics.get("sources")
+    return (
+        isinstance(sources, dict)
+        and sources.get(metric) == PROXY_SOURCE
+        and metric in _PROXY_RATE_METRICS
+    )
+
+
+def _rate_reason(
+    metrics: dict[str, Any],
+    metric: str,
+    value: float,
+    bound: float,
+    *,
+    below: bool,
+) -> str:
+    if below:
+        text = f"{metric} {value:.4f} below min {bound:.4f}"
+        gap = bound - value
+    else:
+        text = f"{metric} {value:.4f} above max {bound:.4f}"
+        gap = value - bound
+    if _is_proxy_rate(metrics, metric) and gap <= _PROXY_REVIEW_BAND + 1e-9:
+        return f"{text} proxy within 2pp"
+    return text
+
+
 def _is_data_gap(reason: str) -> bool:
-    """Missing or stale inputs are a review item. A breached threshold is a rejection."""
+    """Missing or stale inputs are a data gap. A breached threshold is a rejection."""
     text = reason.strip().lower()
     return (
         text.startswith("missing ")
         or text.startswith("stale ")
         or text == NO_FUNDAMENTALS_REASON
         or text.startswith("data fetch failed")
+        or text == "debt_tag_partial"
     )
+
+
+def _is_proxy_review(reason: str) -> bool:
+    return "proxy within 2pp" in reason
 
 
 def _subtract_months(day: date, months: int) -> date:
@@ -367,7 +440,8 @@ def _required_metrics(sector: str | None, cuts: dict, *, catalyst: bool) -> list
         if metric not in skip
     ]
     for cfg_key, metric in _MIN_GATES.items():
-        if cfg_key in override:
+        # CET1 is memo-required when absent, so a missing or stale tag is not a gap.
+        if cfg_key in override and metric != "cet1":
             keys.append(metric)
     return keys
 
@@ -400,7 +474,35 @@ def _outcome(reasons: list[str]) -> str:
         return "pass"
     if any(_is_data_gap(reason) for reason in reasons):
         return "data_gap"
+    if reasons and all(_is_proxy_review(reason) for reason in reasons):
+        return "review"
     return "fail"
+
+
+def flag_missing_bank_cet1(record: dict[str, Any], *, sector: str | None) -> dict[str, Any]:
+    """Mark a bank with no usable CET1 so the memo and fact check require it."""
+    if sector != "financials":
+        return record
+    value = record.get("cet1")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return record
+    updated = dict(record)
+    updated["cet1_memo_required"] = True
+    fields = [str(item) for item in (updated.get("memo_required_fields") or [])]
+    if "cet1" not in fields:
+        fields.append("cet1")
+    updated["memo_required_fields"] = fields
+    return updated
+
+
+def _prepare_metrics(raw: dict[str, Any], as_of: date) -> dict[str, Any]:
+    """Apply the debt window unless FX already converted the monetary fields."""
+    prepared = dict(raw)
+    if prepared.get("fx_status") == "converted":
+        return prepared
+    if isinstance(prepared.get("debt_components"), dict):
+        return apply_debt_policy(prepared, as_of)
+    return prepared
 
 
 def run_numeric_screen(
@@ -431,6 +533,7 @@ def run_numeric_screen(
     passed: list[ScreenRow] = []
     rejected: list[ScreenRow] = []
     data_gap: list[ScreenRow] = []
+    review: list[ScreenRow] = []
 
     for ticker in tickers:
         symbol = ticker.strip().upper()
@@ -444,6 +547,7 @@ def run_numeric_screen(
         else:
             fetch_error = None
 
+        raw = _prepare_metrics(raw, day)
         meta = _meta.get(symbol)
         if meta is not None and meta.is_royalty_name() and raw.get("royalty") is not False:
             raw = dict(raw)
@@ -455,6 +559,13 @@ def run_numeric_screen(
             sector = meta.screen_sector()
         else:
             sector = _normalize_sector(raw.get("sector") if isinstance(raw.get("sector"), str) else None)
+        if sector == "financials":
+            ends = dict(raw.get("period_ends") or {})
+            raw["period_ends"] = ends
+            if _stale_reasons(raw, ["cet1"], day):
+                raw["cet1"] = None
+                ends.pop("cet1", None)
+            raw = flag_missing_bank_cet1(raw, sector=sector)
         if raw.get("unavailable") == NO_FUNDAMENTALS_REASON:
             reasons = [NO_FUNDAMENTALS_REASON]
         elif fetch_error:
@@ -490,12 +601,20 @@ def run_numeric_screen(
             passed.append(row)
         elif outcome == "data_gap":
             data_gap.append(row)
+        elif outcome == "review":
+            review.append(row)
         else:
             rejected.append(row)
 
-    screened = passed + rejected + data_gap
-    _annotate_banks(screened, cuts)
-    return ScreenResult(passed=passed, rejected=rejected, data_gap=data_gap, as_of=day.isoformat())
+    screened = ScreenResult(
+        passed=passed,
+        rejected=rejected,
+        data_gap=data_gap,
+        review=review,
+        as_of=day.isoformat(),
+    )
+    _annotate_banks(screened.all_rows(), cuts)
+    return screened
 
 
 def justified_ptbv(rotce: float | None, *, coe: float = 0.11, growth: float = 0.04) -> float | None:
@@ -587,6 +706,20 @@ def sector_rank_score(row: ScreenRow) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value)
+
+
+def sector_outcome_counts(rows: Iterable[ScreenRow]) -> list[tuple[str, dict[str, int]]]:
+    """Pass, fail, data_gap, and review counts inside each sector."""
+    grouped: dict[str, dict[str, int]] = {}
+    for row in rows:
+        sector = row.sector or "industrial"
+        bucket = grouped.setdefault(
+            sector,
+            {"pass": 0, "fail": 0, "data_gap": 0, "review": 0},
+        )
+        outcome = row.outcome if row.outcome in bucket else "fail"
+        bucket[outcome] += 1
+    return [(sector, grouped[sector]) for sector in sorted(grouped)]
 
 
 def rank_passes_by_sector(rows: list[ScreenRow]) -> list[tuple[str, list[ScreenRow]]]:

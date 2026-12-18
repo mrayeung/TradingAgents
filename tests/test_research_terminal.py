@@ -1411,7 +1411,7 @@ class TestScreenOutcomesAndProxies:
             if ticker == "GAP":
                 return {"roic": 0.20}
             if ticker == "NOPRICE":
-                return {"roe": 0.15, "rotce": 0.12}
+                return {"roe": 0.15, "rotce": 0.18}
             return _good(sbc_fcf=-1)
 
         result = run_numeric_screen(
@@ -1421,8 +1421,10 @@ class TestScreenOutcomesAndProxies:
             config=_cfg(),
             as_of="2026-01-01",
         )
-        assert [row.ticker for row in result.data_gap] == ["GAP", "NOPRICE"]
-        assert [row.ticker for row in result.review_queue] == ["GAP", "NOPRICE"]
+        assert [row.ticker for row in result.data_gap] == ["GAP"]
+        assert [row.ticker for row in result.review_queue] == ["GAP"]
+        assert [row.ticker for row in result.passed] == ["NOPRICE"]
+        assert result.passed[0].extra["cet1_memo_required"] is True
         assert [row.ticker for row in result.rejected] == ["FAIL"]
         assert all(row.outcome == "data_gap" for row in result.data_gap)
         assert result.rejected[0].outcome == "fail"
@@ -1726,3 +1728,342 @@ class TestBankValuationAndCreditFlags:
         flags = {row.ticker: row.extra["fast_loan_growth"] for row in batch.passed}
         assert flags["FAST"] is True
         assert flags["SLOW"] is False
+
+
+def _xbrl_series(points, *, unit="USD", instant=False, form="10-K"):
+    rows = []
+    for year, value in points:
+        item = {
+            "end": f"{year}-12-31",
+            "val": value,
+            "form": form,
+            "fp": "FY",
+            "fy": year,
+        }
+        if not instant:
+            item["start"] = f"{year}-01-01"
+        rows.append(item)
+    return {"units": {unit: rows}}
+
+
+def _healthy_facts(year=2025, **tags):
+    """One current annual statement. Extra tags are merged into us-gaap."""
+    gaap = {
+        "NetCashProvidedByUsedInOperatingActivities": _xbrl_series([(year, 100.0)]),
+        "PaymentsToAcquirePropertyPlantAndEquipment": _xbrl_series([(year, 20.0)]),
+        "ShareBasedCompensation": _xbrl_series([(year, 10.0)]),
+        "NetIncomeLoss": _xbrl_series([(year, 50.0)]),
+        "OperatingIncomeLoss": _xbrl_series([(year, 80.0)]),
+        "DepreciationDepletionAndAmortization": _xbrl_series([(year, 20.0)]),
+        "IncomeTaxExpenseBenefit": _xbrl_series([(year, 10.0)]),
+        "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest": _xbrl_series([(year, 50.0)]),
+        "StockholdersEquity": _xbrl_series([(year, 200.0)], instant=True),
+        "CashAndCashEquivalentsAtCarryingValue": _xbrl_series([(year, 20.0)], instant=True),
+        "Assets": _xbrl_series([(year, 400.0)], instant=True),
+    }
+    gaap.update(tags)
+    return {"facts": {"us-gaap": gaap}}
+
+
+@pytest.mark.unit
+class TestDebtCet1AndProxyReview:
+    def test_composite_debt_includes_short_term_and_finance_leases(self):
+        from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
+
+        full = parse_companyfacts(
+            _healthy_facts(
+                LongTermDebtNoncurrent=_xbrl_series([(2025, 4000.0)], instant=True),
+                LongTermDebtCurrent=_xbrl_series([(2025, 800.0)], instant=True),
+                ShortTermBorrowings=_xbrl_series([(2025, 100.0)], instant=True),
+                FinanceLeaseLiability=_xbrl_series([(2025, 100.0)], instant=True),
+                InterestExpense=_xbrl_series([(2025, 300.0)]),
+            ),
+            as_of="2026-06-01",
+        )
+        assert full["total_debt"] == pytest.approx(5000.0)
+        assert full["debt"] == pytest.approx(5000.0)
+        assert full["implied_interest_rate"] == pytest.approx(300.0 / 5000.0)
+        assert full["debt_tag_partial"] is False
+        assert full["net_debt_to_ebitda"] == pytest.approx((5000.0 - 20.0) / 100.0)
+
+        split_lease = parse_companyfacts(
+            _healthy_facts(
+                LongTermDebtNoncurrent=_xbrl_series([(2025, 1000.0)], instant=True),
+                FinanceLeaseLiabilityNoncurrent=_xbrl_series([(2025, 30.0)], instant=True),
+                FinanceLeaseLiabilityCurrent=_xbrl_series([(2025, 10.0)], instant=True),
+                InterestExpenseDebt=_xbrl_series([(2025, 52.0)]),
+            ),
+            as_of="2026-06-01",
+        )
+        assert split_lease["total_debt"] == pytest.approx(1040.0)
+        assert split_lease["debt_tag_partial"] is False
+
+        not_stacked = parse_companyfacts(
+            _healthy_facts(
+                LongTermDebtNoncurrent=_xbrl_series([(2025, 1000.0)], instant=True),
+                FinanceLeaseLiability=_xbrl_series([(2025, 40.0)], instant=True),
+                FinanceLeaseLiabilityNoncurrent=_xbrl_series([(2025, 30.0)], instant=True),
+                FinanceLeaseLiabilityCurrent=_xbrl_series([(2025, 10.0)], instant=True),
+                InterestExpense=_xbrl_series([(2025, 52.0)]),
+            ),
+            as_of="2026-06-01",
+        )
+        assert not_stacked["total_debt"] == pytest.approx(1040.0)
+
+    def test_interest_rate_outside_2_to_12_percent_is_debt_tag_partial(self):
+        from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
+
+        def parsed(interest: float):
+            return parse_companyfacts(
+                _healthy_facts(
+                    LongTermDebtNoncurrent=_xbrl_series([(2025, 1000.0)], instant=True),
+                    InterestExpense=_xbrl_series([(2025, interest)]),
+                ),
+                as_of="2026-06-01",
+            )
+
+        assert parsed(20.0)["debt_tag_partial"] is False
+        assert parsed(120.0)["debt_tag_partial"] is False
+        assert parsed(19.0)["debt_tag_partial"] is True
+        assert parsed(121.0)["debt_tag_partial"] is True
+        assert parsed(19.0)["implied_interest_rate"] == pytest.approx(0.019)
+
+        stale_long_term = parse_companyfacts(
+            _healthy_facts(
+                LongTermDebtNoncurrent=_xbrl_series([(2019, 10000.0)], instant=True),
+                ShortTermBorrowings=_xbrl_series([(2025, 100.0)], instant=True),
+                InterestExpense=_xbrl_series([(2025, 400.0)]),
+            ),
+            as_of="2026-06-01",
+        )
+        assert stale_long_term["total_debt"] == pytest.approx(100.0)
+        assert stale_long_term["debt_tag_partial"] is True
+        screened = run_numeric_screen(
+            ["PART"],
+            lambda ticker: stale_long_term,
+            config=_cfg(),
+            as_of="2026-06-01",
+        )
+        assert screened.rejected == []
+        assert screened.data_gap[0].outcome == "data_gap"
+        assert screened.data_gap[0].reasons == ["debt_tag_partial"]
+
+    def test_ifrs_borrowings_are_not_added_on_top_of_the_split(self):
+        from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
+
+        def row(points, *, instant=False):
+            return _xbrl_series(points, instant=instant, form="40-F")
+
+        parsed = parse_companyfacts(
+            {
+                "facts": {
+                    "ifrs-full": {
+                        "LongtermBorrowings": row([(2025, 100.0)], instant=True),
+                        "CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings": row(
+                            [(2025, 25.0)], instant=True
+                        ),
+                        "Borrowings": row([(2025, 800.0)], instant=True),
+                        "ShorttermBorrowings": row([(2025, 10.0)], instant=True),
+                        "FinanceCosts": row([(2025, 8.1)]),
+                        "Assets": row([(2025, 400.0)], instant=True),
+                    }
+                }
+            },
+            as_of="2026-06-01",
+        )
+        assert parsed["total_debt"] == pytest.approx(135.0)
+        assert parsed["implied_interest_rate"] == pytest.approx(8.1 / 135.0)
+        assert parsed["debt_tag_partial"] is False
+
+    def test_current_balance_sheet_with_stale_debt_is_zero(self, tmp_path):
+        from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
+
+        parsed = parse_companyfacts(
+            _healthy_facts(
+                LongTermDebtNoncurrent=_xbrl_series([(2019, 500.0)], instant=True),
+                InterestExpense=_xbrl_series([(2025, 40.0)]),
+            ),
+            as_of="2026-06-01",
+        )
+        assert parsed["debt_assumed_zero"] is True
+        assert parsed["total_debt"] == pytest.approx(0.0)
+        assert parsed["debt_tag_partial"] is False
+        assert parsed["implied_interest_rate"] is None
+        assert parsed["period_ends"]["net_debt_to_ebitda"] == "2025-12-31"
+        assert parsed["net_debt_to_ebitda"] == pytest.approx((0.0 - 20.0) / 100.0)
+
+        screened = run_numeric_screen(
+            ["FNV"],
+            lambda ticker: {**parsed, "royalty": True},
+            sectors={"FNV": "commodities"},
+            config=_cfg(),
+            as_of="2026-06-01",
+        )
+        assert screened.data_gap == []
+        assert screened.rejected == []
+        assert screened.passed[0].extra["debt_assumed_zero"] is True
+        assert screened.passed[0].extra["period_ends"]["net_debt_to_ebitda"] == "2025-12-31"
+        book = ThesisBook(tmp_path / "rejected.jsonl")
+        book.log_screen_rejections(screened.rejected, as_of=screened.as_of)
+        assert ThesisBook(tmp_path / "rejected.jsonl").rejections == []
+
+    def test_missing_cet1_is_memo_required_and_a_low_cet1_still_fails(self):
+        from tradingagents.research.fact_check import fact_check_memo
+        from tradingagents.research.memo import research_memo_addon
+
+        missing = run_numeric_screen(
+            ["JPM"],
+            lambda ticker: {"rotce": 0.18, "price_to_tangible_book": 1.4},
+            sectors={"JPM": "financials"},
+            config=_cfg(),
+            as_of="2026-06-01",
+        )
+        row = missing.passed[0]
+        assert row.outcome == "pass"
+        assert row.extra["cet1_memo_required"] is True
+        assert row.extra["memo_required_fields"] == ["cet1"]
+        source = row.source_metrics()
+        assert fact_check_memo("ROTCE is 18%.", source).ok is False
+        cited = fact_check_memo("ROTCE is 18%. CET1 is 13%.", source)
+        assert cited.ok is True
+        assert cited.missing_required == []
+        addon = research_memo_addon(
+            {"source_fundamentals": source},
+            {"terminal_mode": "research"},
+        )
+        assert "CET1 is memo-required" in addon
+
+        low = run_numeric_screen(
+            ["LOW"],
+            lambda ticker: {"rotce": 0.18, "cet1": 0.09, "price_to_tangible_book": 1.2},
+            sectors={"LOW": "financials"},
+            config=_cfg(),
+            as_of="2026-06-01",
+        )
+        assert low.rejected[0].outcome == "fail"
+        assert "cet1" in low.rejected[0].reasons[0]
+        assert low.rejected[0].extra.get("cet1_memo_required") is not True
+
+        reported = fact_check_memo("CET1 is 12%.", {"cet1": 0.12})
+        assert reported.ok is True
+        wrong = fact_check_memo("CET1 is 4%.", {"cet1": 0.12})
+        assert wrong.ok is False
+
+        stale = run_numeric_screen(
+            ["OLD"],
+            lambda ticker: {
+                "rotce": 0.18,
+                "cet1": 0.05,
+                "price_to_tangible_book": 1.1,
+                "period_ends": {"cet1": "2015-12-31"},
+            },
+            sectors={"OLD": "financials"},
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        assert stale.data_gap == []
+        assert stale.passed[0].extra["cet1_memo_required"] is True
+
+    def test_proxy_within_two_points_is_review_and_dry_run_counts_it(self, tmp_path):
+        from cli.research_cmd import format_dry_run
+        from tradingagents.dataflows.sec_companyfacts import PROXY_SOURCE, parse_companyfacts
+
+        end_ffo = 10.0 * ((1.0 - 0.0082) ** 3)
+        payload = {
+            "facts": {
+                "us-gaap": {
+                    "NetIncomeLoss": _xbrl_series([(2022, 8.0), (2025, end_ffo - 2.0)]),
+                    "DepreciationDepletionAndAmortization": _xbrl_series([(2022, 2.0), (2025, 2.0)]),
+                    "OperatingIncomeLoss": _xbrl_series([(2025, 10.0)]),
+                    "StockholdersEquity": _xbrl_series([(2025, 100.0)], instant=True),
+                    "CashAndCashEquivalentsAtCarryingValue": _xbrl_series([(2025, 5.0)], instant=True),
+                    "Assets": _xbrl_series([(2025, 200.0)], instant=True),
+                    "LongTermDebtNoncurrent": _xbrl_series([(2025, 20.0)], instant=True),
+                    "WeightedAverageNumberOfDilutedSharesOutstanding": _xbrl_series(
+                        [(2022, 1.0), (2025, 1.0)], unit="shares"
+                    ),
+                }
+            }
+        }
+        parsed = parse_companyfacts(payload, prior_close=100.0, as_of="2026-06-01")
+        assert parsed["ffo_per_share_growth_3y"] == pytest.approx(-0.0082, abs=1e-6)
+        assert parsed["sources"]["ffo_per_share_growth_3y"] == PROXY_SOURCE
+
+        def provider(ticker: str) -> dict:
+            if ticker == "PLD":
+                return parsed
+            if ticker == "NEM":
+                return _good()
+            if ticker == "NEAR":
+                return {
+                    "rate_base_growth": 0.012,
+                    "eps_growth": 0.05,
+                    "net_debt_to_ebitda": 5.0,
+                    "sources": {"rate_base_growth": PROXY_SOURCE, "eps_growth": PROXY_SOURCE},
+                }
+            if ticker == "FAR":
+                return {
+                    **_good(),
+                    "ffo_proxy_yield": 0.05,
+                    "ffo_per_share_growth_3y": -0.05,
+                    "net_debt_to_ebitda": 4.0,
+                    "sources": {"ffo_per_share_growth_3y": PROXY_SOURCE},
+                }
+            return _good()
+
+        screened = run_numeric_screen(
+            ["PLD", "ASML", "NEM", "NEAR", "FAR"],
+            provider,
+            sectors={
+                "PLD": "reits",
+                "NEM": "commodities",
+                "NEAR": "utilities",
+                "FAR": "reits",
+            },
+            config=_cfg(),
+            as_of="2026-06-01",
+        )
+        by_ticker = {row.ticker: row for row in screened.all_rows()}
+        assert by_ticker["PLD"].outcome == "review"
+        assert "proxy within 2pp" in by_ticker["PLD"].reasons[0]
+        assert "-0.0082" in by_ticker["PLD"].reasons[0]
+        assert by_ticker["NEAR"].outcome == "review"
+        assert by_ticker["FAR"].outcome == "fail"
+        assert "proxy within 2pp" not in by_ticker["FAR"].reasons[0]
+        assert by_ticker["ASML"].outcome == "pass"
+        assert by_ticker["NEM"].outcome == "fail"
+
+        hard_cover = run_numeric_screen(
+            ["WMB"],
+            lambda ticker: {
+                **_good(leverage=4.0),
+                "ocf_to_dividends": 1.49,
+                "sources": {"ocf_to_dividends": PROXY_SOURCE},
+            },
+            sectors={"WMB": "midstream"},
+            config=_cfg(),
+            as_of="2026-06-01",
+        )
+        assert hard_cover.rejected[0].outcome == "fail"
+
+        text = format_dry_run(screened, source="unit")
+        assert "passed 1  failed 2  data_gap 0  review 2" in text
+        assert "sector counts:" in text
+        assert "reits: pass 0  fail 1  data_gap 0  review 1" in text
+        assert "utilities: pass 0  fail 0  data_gap 0  review 1" in text
+        assert "industrial: pass 1  fail 0  data_gap 0  review 0" in text
+        assert "commodities: pass 0  fail 1  data_gap 0  review 0" in text
+        assert "sector rank:" in text
+        assert "industrial: 1 ASML" in text
+
+        batch = run_research_batch(
+            ["PLD"],
+            provider,
+            sectors={"PLD": "reits"},
+            config=_cfg(),
+            as_of="2026-06-01",
+            book=ThesisBook(tmp_path / "review.jsonl"),
+        )
+        assert batch["screen"]["review"][0]["ticker"] == "PLD"
+        assert batch["screen"]["rejected"] == []
+        assert ThesisBook(tmp_path / "review.jsonl").rejections == []

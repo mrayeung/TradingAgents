@@ -13,6 +13,7 @@ from tradingagents.research.numeric_screen import (
     ScreenResult,
     rank_passes_by_sector,
     run_numeric_screen,
+    sector_outcome_counts,
     sector_rank_score,
 )
 from tradingagents.research.universe import append_universe_row, load_universe, universe_path
@@ -31,10 +32,7 @@ def _parse_tickers(raw: str | None) -> list[str] | None:
 
 def format_dry_run(result: ScreenResult, *, source: str, timing: dict | None = None) -> str:
     """Plain summary: pass/fail, the sector override, FCF-yield rank, and timing."""
-    rows = sorted(
-        result.passed + result.rejected + result.data_gap,
-        key=lambda row: row.ticker,
-    )
+    rows = sorted(result.all_rows(), key=lambda row: row.ticker)
     count = len(rows)
     lines = [
         (
@@ -53,8 +51,17 @@ def format_dry_run(result: ScreenResult, *, source: str, timing: dict | None = N
         lines.append(f"{row.ticker:<12}{sector:<14}{status:<8}{yield_text:>10}  {detail}")
     lines.append(
         f"passed {len(result.passed)}  failed {len(result.rejected)}  "
-        f"data_gap {len(result.data_gap)}"
+        f"data_gap {len(result.data_gap)}  review {len(result.review)}"
     )
+    lines.append("sector counts:")
+    counts = sector_outcome_counts(result.all_rows())
+    if not counts:
+        lines.append("  (none)")
+    for sector, bucket in counts:
+        lines.append(
+            f"  {sector}: pass {bucket['pass']}  fail {bucket['fail']}  "
+            f"data_gap {bucket['data_gap']}  review {bucket['review']}"
+        )
     lines.append("sector rank:")
     grouped = rank_passes_by_sector(result.passed)
     if not grouped:
@@ -98,6 +105,8 @@ def _bank_detail(row, detail: str) -> str:
         bits.append("nii_declining")
     if extra.get("fast_loan_growth") is True:
         bits.append("fast_loan_growth")
+    if extra.get("cet1_memo_required"):
+        bits.append("cet1_memo_required")
     if not bits:
         return detail
     return (detail + " " if detail else "") + " ".join(bits)
@@ -118,11 +127,11 @@ def _live_provider(ticker: str) -> dict:
 def _dry_run_timing(result: ScreenResult, *, universe_s: float, screen_s: float) -> dict:
     facts_s = 0.0
     eod_s = 0.0
-    for row in result.passed + result.rejected + result.data_gap:
+    for row in result.all_rows():
         timings = row.extra.get("timings") or {}
         facts_s += float(timings.get("companyfacts_s") or 0.0)
         eod_s += float(timings.get("eod_s") or 0.0)
-    count = len(result.passed) + len(result.rejected) + len(result.data_gap)
+    count = len(result.all_rows())
     per_ticker = screen_s / count if count else 0.0
     return {
         "elapsed_s": universe_s + screen_s,

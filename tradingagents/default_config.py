@@ -395,8 +395,9 @@ DEFAULT_CONFIG = _apply_env_overrides({
         "catalyst_skip_metrics": ["sbc_adjusted_fcf", "fcf_conversion"],
         "sector_overrides": {
             "financials": {
-                # ROTCE and CET1 are the hard gates. Rich P/TBV stays a pass
-                # but is left out of the new-buy rank.
+                # ROTCE is the hard gate. Missing CET1 is memo-required.
+                # A reported CET1 below 10% still fails. Rich P/TBV stays a
+                # pass but is left out of the new-buy rank.
                 "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic", "net_debt_to_ebitda"],
                 "min_rotce": 0.13,
                 "min_cet1": 0.10,

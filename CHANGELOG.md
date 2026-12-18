@@ -10,9 +10,17 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Debt composition, CET1 memos, and proxy review.** Total debt sums the
+  current long-term pieces, short-term borrowings, and finance leases.
+  An interest rate outside 2%–12% is `debt_tag_partial` (a data gap). A
+  current balance sheet with no current debt tag is zero debt. Missing
+  bank CET1 is memo-required; a reported CET1 below 10% still fails. A
+  proxy rate within 2 percentage points of its threshold is `review`.
+  The dry-run prints that bucket and per-sector counts.
+
 - **Bank valuation tiers.** Justified P/TBV is `(ROTCE - g) / (COE - g)`.
   Cheap and fair banks rank by the lowest price-to-justified multiple.
-  A rich multiple still passes ROTCE and CET1 but is left out of the
+  A rich multiple still passes the hard gates but is left out of the
   new-buy rank. NII trend and fast loan growth are flags, not gates.
 
 - **Period, FX, banks, and sector ranks.** Companyfacts picks the newest

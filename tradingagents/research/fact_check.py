@@ -17,6 +17,8 @@ from typing import Any
 # Label in the memo → source key. Order matters: longer labels first so
 # "net debt/ebitda" wins over a bare "ebitda" substring.
 _LABELS: tuple[tuple[str, str], ...] = (
+    ("common equity tier one", "cet1"),
+    ("common equity tier 1", "cet1"),
     ("sbc-adjusted fcf yield", "fcf_yield"),
     ("sbc adjusted fcf yield", "fcf_yield"),
     ("free cash flow yield", "fcf_yield"),
@@ -30,7 +32,13 @@ _LABELS: tuple[tuple[str, str], ...] = (
     ("implied odds", "implied_odds"),
     ("fair value", "fair_value"),
     ("fair-value", "fair_value"),
+    ("cet-1", "cet1"),
+    ("cet1", "cet1"),
 )
+
+_REQUIRED_TOKENS = {
+    "cet1": ("cet1", "cet-1", "common equity tier 1", "common equity tier one"),
+}
 
 _NUMBER = re.compile(r"(-?\d+(?:\.\d+)?)\s*(%|x)?", re.IGNORECASE)
 
@@ -55,22 +63,29 @@ class FactMismatch:
 class FactCheck:
     mismatches: list[FactMismatch] = field(default_factory=list)
     checked: list[dict[str, Any]] = field(default_factory=list)
+    missing_required: list[str] = field(default_factory=list)
     note: str = ""
 
     @property
     def ok(self) -> bool:
-        return not self.mismatches
+        return not self.mismatches and not self.missing_required
 
     def as_text(self) -> str:
-        if self.note and not self.checked and not self.mismatches:
+        if self.note and not self.checked and not self.mismatches and not self.missing_required:
             return self.note
-        if self.ok:
+        if not self.mismatches and not self.missing_required:
             return f"Fact check passed ({len(self.checked)} cited figure(s) matched source data)."
-        lines = ["Fact check flagged mismatches:"]
-        for item in self.mismatches:
+        lines = []
+        if self.mismatches:
+            lines.append("Fact check flagged mismatches:")
+            for item in self.mismatches:
+                lines.append(
+                    f"- {item.metric}: memo {item.memo_value} vs source {item.source_value} "
+                    f"({item.context!r})"
+                )
+        if self.missing_required:
             lines.append(
-                f"- {item.metric}: memo {item.memo_value} vs source {item.source_value} "
-                f"({item.context!r})"
+                "Fact check missing required memo fields: " + ", ".join(self.missing_required)
             )
         return "\n".join(lines)
 
@@ -79,8 +94,24 @@ class FactCheck:
             "ok": self.ok,
             "mismatches": [item.as_dict() for item in self.mismatches],
             "checked": list(self.checked),
+            "missing_required": list(self.missing_required),
             "note": self.note,
         }
+
+
+def missing_memo_fields(text: str, source: dict[str, Any] | None) -> list[str]:
+    """Fields the memo must cite because XBRL did not supply them."""
+    source = source or {}
+    required = [str(item) for item in (source.get("memo_required_fields") or [])]
+    if source.get("cet1_memo_required") and "cet1" not in required:
+        required.append("cet1")
+    lowered = text.lower()
+    missing = []
+    for name in required:
+        tokens = _REQUIRED_TOKENS.get(name, (name.lower(),))
+        if not any(token in lowered for token in tokens):
+            missing.append(name)
+    return missing
 
 
 def _tolerances(config: dict | None) -> tuple[float, float]:
@@ -158,12 +189,13 @@ def fact_check_memo(
 
     text = memo_to_text(memo)
     source = source or {}
+    missing = missing_memo_fields(text, source)
     if not text.strip():
-        return FactCheck(note="Fact check skipped: memo is empty.")
+        return FactCheck(note="Fact check skipped: memo is empty.", missing_required=missing)
     if not source:
-        return FactCheck(note="Fact check skipped: no source metrics bound.")
+        return FactCheck(note="Fact check skipped: no source metrics bound.", missing_required=missing)
 
-    result = FactCheck()
+    result = FactCheck(missing_required=missing)
     lowered = text.lower()
     occupied: list[tuple[int, int]] = []
 

@@ -19,6 +19,10 @@ _CATALYST_MEMO = """
 **Catalyst lane** (Basket 2 / FDA): this name skipped the FCF-yield hard cut. The memo must cover cash runway, the event date, and the implied odds of the event. Do not lean on FCF yield.
 """.strip()
 
+_CET1_MEMO = """
+**CET1 is memo-required.** Companyfacts did not include a current Common Equity Tier 1 ratio. Cite CET1 from the 10-K or FR Y-9C. Fact check rejects a memo that omits it.
+""".strip()
+
 
 def _catalyst_baskets(config: dict | None) -> set[str]:
     screen = (config or {}).get("numeric_screen") or {}
@@ -59,4 +63,7 @@ def research_memo_addon(state: dict | None, config: dict | None) -> str:
         note = source.get("reit_affo_check")
         if note:
             parts.append(str(note))
+        required = source.get("memo_required_fields") or []
+        if source.get("cet1_memo_required") or "cet1" in required:
+            parts.append(_CET1_MEMO)
     return "\n\n".join(parts)

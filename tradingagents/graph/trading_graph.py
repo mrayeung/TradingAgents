@@ -561,10 +561,22 @@ class TradingAgentsGraph:
         """Verified SEC + EOD record for a research run. Empty on the desk."""
         from tradingagents.research.flags import terminal_mode
         from tradingagents.research.metrics import load_verified_metrics
+        from tradingagents.research.numeric_screen import flag_missing_bank_cet1
+        from tradingagents.research.universe import load_universe
 
         if terminal_mode(self.config) != "research":
             return {}
-        return load_verified_metrics(company_name)
+        record = load_verified_metrics(company_name)
+        sector = None
+        try:
+            symbol = company_name.strip().upper()
+            for row in load_universe(config=self.config):
+                if row.ticker == symbol:
+                    sector = row.screen_sector()
+                    break
+        except (FileNotFoundError, ValueError):
+            sector = None
+        return flag_missing_bank_cet1(record, sector=sector)
 
     def propagate(self, company_name, trade_date, asset_type: str = "stock"):
         """Run the trading agents graph for a company on a specific date.

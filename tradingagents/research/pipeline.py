@@ -151,6 +151,10 @@ def run_research_batch(
                 {"ticker": row.ticker, "reason": "; ".join(row.reasons)}
                 for row in screen.data_gap
             ],
+            "review": [
+                {"ticker": row.ticker, "reason": "; ".join(row.reasons)}
+                for row in screen.review
+            ],
             "review_queue": [row.ticker for row in screen.review_queue],
         },
         "cash_overlay": overlay,

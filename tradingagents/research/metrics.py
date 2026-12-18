@@ -9,6 +9,7 @@ not called.
 from __future__ import annotations
 
 import time
+from datetime import date
 from typing import Any
 
 from tradingagents.dataflows.eodhd import fetch_eod_bar, fetch_fx_to_usd
@@ -60,6 +61,10 @@ def format_verified_metrics(record: dict[str, Any]) -> str:
         "roe",
         "rotce",
         "price_to_tangible_book",
+        "cet1",
+        "total_debt",
+        "interest_expense",
+        "implied_interest_rate",
         "eps",
         "eps_growth",
         "rate_base_growth",
@@ -76,6 +81,15 @@ def format_verified_metrics(record: dict[str, Any]) -> str:
     note = record.get("reit_affo_check")
     if note:
         lines.append(str(note))
+    if record.get("debt_assumed_zero"):
+        lines.append(
+            "debt_assumed_zero: true. No current debt tag; total_debt is 0."
+        )
+    if record.get("cet1_memo_required"):
+        lines.append(
+            "CET1 is memo-required. Cite Common Equity Tier 1 from the 10-K or "
+            "FR Y-9C. XBRL did not report a current ratio."
+        )
     return "\n".join(lines)
 
 
@@ -90,6 +104,8 @@ _FX_AMOUNTS = (
     "eps",
     "equity",
     "debt",
+    "total_debt",
+    "interest_expense",
     "cash",
     "net_debt",
     "capex",
@@ -201,7 +217,7 @@ def load_verified_metrics(
         if bar:
             price = bar["close"]
             price_date = bar["date"]
-    record = parse_companyfacts(document, prior_close=price)
+    record = parse_companyfacts(document, prior_close=price, as_of=date.today())
     record["ticker"] = key
     record["prior_close_date"] = price_date
     record["timings"] = timings
