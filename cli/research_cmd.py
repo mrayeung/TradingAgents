@@ -26,7 +26,10 @@ def _parse_tickers(raw: str | None) -> list[str] | None:
 
 def format_dry_run(result: ScreenResult, *, source: str, timing: dict | None = None) -> str:
     """Plain summary: pass/fail, the sector override, FCF-yield rank, and timing."""
-    rows = sorted(result.passed + result.rejected, key=lambda row: row.ticker)
+    rows = sorted(
+        result.passed + result.rejected + result.data_gap,
+        key=lambda row: row.ticker,
+    )
     count = len(rows)
     lines = [
         (
@@ -37,7 +40,7 @@ def format_dry_run(result: ScreenResult, *, source: str, timing: dict | None = N
     ]
     for row in rows:
         sector = row.sector or "industrial"
-        status = "pass" if row.passed else "fail"
+        status = getattr(row, "outcome", "pass" if row.passed else "fail")
         yield_text = "-" if row.fcf_yield is None else f"{row.fcf_yield:.4f}"
         detail = "" if row.passed else "; ".join(row.reasons)
         lines.append(f"{row.ticker:<12}{sector:<14}{status:<8}{yield_text:>10}  {detail}")
@@ -46,7 +49,10 @@ def format_dry_run(result: ScreenResult, *, source: str, timing: dict | None = N
         key=lambda row: (-float(row.fcf_yield), row.ticker),
     )
     rank_text = ", ".join(f"{row.ticker} {row.fcf_yield:.4f}" for row in ranked) or "(none)"
-    lines.append(f"passed {len(result.passed)}  failed {len(result.rejected)}")
+    lines.append(
+        f"passed {len(result.passed)}  failed {len(result.rejected)}  "
+        f"data_gap {len(result.data_gap)}"
+    )
     lines.append(f"fcf_yield rank: {rank_text}")
     if timing:
         lines.append(
@@ -77,11 +83,11 @@ def _live_provider(ticker: str) -> dict:
 def _dry_run_timing(result: ScreenResult, *, universe_s: float, screen_s: float) -> dict:
     facts_s = 0.0
     eod_s = 0.0
-    for row in result.passed + result.rejected:
+    for row in result.passed + result.rejected + result.data_gap:
         timings = row.extra.get("timings") or {}
         facts_s += float(timings.get("companyfacts_s") or 0.0)
         eod_s += float(timings.get("eod_s") or 0.0)
-    count = len(result.passed) + len(result.rejected)
+    count = len(result.passed) + len(result.rejected) + len(result.data_gap)
     per_ticker = screen_s / count if count else 0.0
     return {
         "elapsed_s": universe_s + screen_s,

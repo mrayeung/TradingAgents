@@ -56,4 +56,7 @@ def research_memo_addon(state: dict | None, config: dict | None) -> str:
         from tradingagents.research.metrics import format_verified_metrics
 
         parts.append(format_verified_metrics(source))
+        note = source.get("reit_affo_check")
+        if note:
+            parts.append(str(note))
     return "\n\n".join(parts)

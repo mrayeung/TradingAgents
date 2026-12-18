@@ -56,6 +56,9 @@ _MIN_GATES = {
     "min_eps_growth": "eps_growth",
     "min_affo_yield": "affo_yield",
     "min_affo_growth": "affo_growth",
+    "min_ffo_proxy_yield": "ffo_proxy_yield",
+    "min_ffo_per_share_growth_3y": "ffo_per_share_growth_3y",
+    "min_ocf_to_dividends": "ocf_to_dividends",
 }
 _MAX_GATES = {
     "max_price_to_tangible_book": "price_to_tangible_book",
@@ -79,11 +82,13 @@ def _default_sector_overrides() -> dict[str, dict]:
         },
         "reits": {
             "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic"],
-            "min_affo_yield": 0.04,
-            "min_affo_growth": 0.0,
-            "max_net_debt_to_ebitda": 6.0,
+            "min_ffo_proxy_yield": 0.04,
+            "min_ffo_per_share_growth_3y": 0.0,
+            "max_net_debt_to_ebitda": 6.5,
         },
         "midstream": {
+            "skip": ["fcf_conversion"],
+            "min_ocf_to_dividends": 1.5,
             "max_net_debt_to_ebitda": 4.5,
         },
         "commodities": {
@@ -105,6 +110,7 @@ class ScreenRow:
     basket: str | None
     sector: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    outcome: str = "fail"
 
     def source_metrics(self) -> dict[str, float]:
         """Numbers the fact checker is allowed to trust for this name."""
@@ -124,10 +130,16 @@ class ScreenResult:
     passed: list[ScreenRow]
     rejected: list[ScreenRow]
     as_of: str
+    data_gap: list[ScreenRow] = field(default_factory=list)
 
     @property
     def survivors(self) -> list[str]:
         return [row.ticker for row in self.passed]
+
+    @property
+    def review_queue(self) -> list[ScreenRow]:
+        """Names with missing inputs. They are not rejections."""
+        return self.data_gap
 
 
 def _screen_config(config: dict | None) -> dict:
@@ -317,6 +329,24 @@ def _evaluate(
     return reasons
 
 
+def _is_data_gap(reason: str) -> bool:
+    """Missing inputs are a review item. A breached threshold is a rejection."""
+    text = reason.strip().lower()
+    return (
+        text.startswith("missing ")
+        or text == NO_FUNDAMENTALS_REASON
+        or text.startswith("data fetch failed")
+    )
+
+
+def _outcome(reasons: list[str]) -> str:
+    if not reasons:
+        return "pass"
+    if any(_is_data_gap(reason) for reason in reasons):
+        return "data_gap"
+    return "fail"
+
+
 def run_numeric_screen(
     tickers: Iterable[str] | None,
     provider: MetricProvider,
@@ -344,6 +374,7 @@ def run_numeric_screen(
     sector_map = {ticker.upper(): sector for ticker, sector in (sectors or {}).items()}
     passed: list[ScreenRow] = []
     rejected: list[ScreenRow] = []
+    data_gap: list[ScreenRow] = []
 
     for ticker in tickers:
         symbol = ticker.strip().upper()
@@ -379,11 +410,12 @@ def run_numeric_screen(
             for key, value in raw.items()
             if key not in {"fcf_yield", "roic", "net_debt_to_ebitda"}
         }
+        outcome = _outcome(reasons)
         row = ScreenRow(
             ticker=symbol,
-            passed=not reasons,
+            passed=outcome == "pass",
             reasons=reasons,
-            revisit_date=None if not reasons else revisit,
+            revisit_date=revisit if outcome == "fail" else None,
             fcf_yield=_metric(raw, "fcf_yield"),
             roic=_metric(raw, "roic"),
             net_debt_to_ebitda=_metric(raw, "net_debt_to_ebitda"),
@@ -391,7 +423,13 @@ def run_numeric_screen(
             basket=basket,
             sector=sector,
             extra=extra,
+            outcome=outcome,
         )
-        (passed if row.passed else rejected).append(row)
+        if outcome == "pass":
+            passed.append(row)
+        elif outcome == "data_gap":
+            data_gap.append(row)
+        else:
+            rejected.append(row)
 
-    return ScreenResult(passed=passed, rejected=rejected, as_of=day.isoformat())
+    return ScreenResult(passed=passed, rejected=rejected, data_gap=data_gap, as_of=day.isoformat())

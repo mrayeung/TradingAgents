@@ -10,6 +10,14 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Screen outcomes and sector proxies.** Missing inputs, including an
+  unpriced prior close, are `data_gap` and stay out of the rejected log.
+  Utilities use a 3-year CAGR of PP&E net and diluted EPS. REITs gate on an
+  FFO proxy and a 6.5 net-debt cap, and the memo is told to check the proxy
+  against reported AFFO. Midstream replaces FCF conversion with operating
+  cash flow over dividends paid of at least 1.5. Proxy fields are tagged
+  `source=sec_edgar_proxy`.
+
 - **SEC companyfacts plus EODHD prior close.** The numeric screen reads US
   fundamentals from SEC EDGAR XBRL companyfacts (SBC-adjusted FCF is
   operating cash flow minus capex minus SBC) and the prior close from the

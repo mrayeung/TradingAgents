@@ -51,6 +51,7 @@ def _memo_record(
         "text": text,
         "fact_check": check.as_dict(),
         "source": source,
+        "reit_affo_check": row.extra.get("reit_affo_check"),
     }
 
 
@@ -146,6 +147,11 @@ def run_research_batch(
                 }
                 for row in screen.rejected
             ],
+            "data_gap": [
+                {"ticker": row.ticker, "reason": "; ".join(row.reasons)}
+                for row in screen.data_gap
+            ],
+            "review_queue": [row.ticker for row in screen.review_queue],
         },
         "cash_overlay": overlay,
         "memos": prepared,

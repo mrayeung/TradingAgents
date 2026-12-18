@@ -401,18 +401,24 @@ DEFAULT_CONFIG = _apply_env_overrides({
                 "max_price_to_tangible_book": 2.0,
             },
             "utilities": {
+                # rate_base_growth is the 3-year CAGR of PP&E net.
+                # eps_growth is the 3-year CAGR of diluted EPS.
                 "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic"],
                 "min_rate_base_growth": 0.03,
                 "min_eps_growth": 0.03,
                 "max_net_debt_to_ebitda": 5.5,
             },
             "reits": {
+                # FFO proxy yield and 3-year FFO/share growth. Cap is 6.5.
                 "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic"],
-                "min_affo_yield": 0.04,
-                "min_affo_growth": 0.0,
-                "max_net_debt_to_ebitda": 6.0,
+                "min_ffo_proxy_yield": 0.04,
+                "min_ffo_per_share_growth_3y": 0.0,
+                "max_net_debt_to_ebitda": 6.5,
             },
             "midstream": {
+                # Distribution cover replaces FCF conversion.
+                "skip": ["fcf_conversion"],
+                "min_ocf_to_dividends": 1.5,
                 "max_net_debt_to_ebitda": 4.5,
             },
             "commodities": {

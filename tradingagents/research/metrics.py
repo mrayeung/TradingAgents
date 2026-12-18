@@ -62,9 +62,20 @@ def format_verified_metrics(record: dict[str, Any]) -> str:
         "price_to_tangible_book",
         "eps",
         "eps_growth",
+        "rate_base_growth",
+        "ffo_proxy",
+        "ffo_proxy_yield",
+        "ffo_per_share_growth_3y",
+        "ocf_to_dividends",
+        "ebitda",
     ):
         if key in record and record[key] is not None:
-            lines.append(f"{key}: {record[key]}")
+            origin = (record.get("sources") or {}).get(key)
+            suffix = f" source={origin}" if origin else ""
+            lines.append(f"{key}: {record[key]}{suffix}")
+    note = record.get("reit_affo_check")
+    if note:
+        lines.append(str(note))
     return "\n".join(lines)
 
 

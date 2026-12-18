@@ -449,12 +449,12 @@ class TestNumericScreen:
                     "net_debt_to_ebitda": 5.6,
                 },
                 "PLD": {
-                    "affo_yield": 0.05,
-                    "affo_growth": 0.04,
-                    "net_debt_to_ebitda": 5.9,
+                    "ffo_proxy_yield": 0.05,
+                    "ffo_per_share_growth_3y": 0.04,
+                    "net_debt_to_ebitda": 6.4,
                 },
-                "MMP": _good(leverage=4.4),
-                "TIGHT": _good(leverage=4.6),
+                "MMP": {**_good(leverage=4.4), "ocf_to_dividends": 2.0},
+                "TIGHT": {**_good(leverage=4.6), "ocf_to_dividends": 2.0},
                 "VNOM": {**_good(), "royalty": True},
                 "XOM": _good(),
             }
@@ -1139,9 +1139,13 @@ class TestUniverseSectorMap:
             if ticker == "NEE":
                 return {"rate_base_growth": 0.04, "eps_growth": 0.05, "net_debt_to_ebitda": 5.0}
             if ticker == "PLD":
-                return {"affo_yield": 0.05, "affo_growth": 0.02, "net_debt_to_ebitda": 5.4}
+                return {
+                    "ffo_proxy_yield": 0.05,
+                    "ffo_per_share_growth_3y": 0.02,
+                    "net_debt_to_ebitda": 6.4,
+                }
             if ticker == "WMB":
-                return _good(leverage=4.0)
+                return {**_good(leverage=4.0), "ocf_to_dividends": 1.8}
             return _good()
 
         result = run_numeric_screen(
@@ -1150,7 +1154,10 @@ class TestUniverseSectorMap:
             config=_cfg(),
             as_of="2026-06-01",
         )
-        by_ticker = {row.ticker: row for row in result.passed + result.rejected}
+        by_ticker = {
+            row.ticker: row
+            for row in result.passed + result.rejected + result.data_gap
+        }
         assert by_ticker["ASML"].sector is None and by_ticker["ASML"].passed
         assert by_ticker["JPM"].sector == "financials" and by_ticker["JPM"].passed
         assert by_ticker["NEE"].sector == "utilities" and by_ticker["NEE"].passed
@@ -1158,7 +1165,7 @@ class TestUniverseSectorMap:
         assert by_ticker["WMB"].sector == "midstream" and by_ticker["WMB"].passed
         assert by_ticker["FNV"].sector == "commodities" and by_ticker["FNV"].passed
         assert by_ticker["FNV"].extra["royalty"] is True
-        assert by_ticker["NEM"].passed is False
+        assert by_ticker["NEM"].outcome == "fail"
         assert by_ticker["NEM"].reasons[0].startswith("price-taker rule")
 
 
@@ -1353,7 +1360,9 @@ class TestSecCompanyFacts:
             return load_verified_metrics(ticker, use_cache=False)
 
         screened = run_numeric_screen(["CSU.TO"], provider, config=_cfg(), as_of="2026-06-01")
-        assert screened.rejected[0].reasons == ["no fundamentals source"]
+        assert screened.data_gap[0].reasons == ["no fundamentals source"]
+        assert screened.rejected == []
+        assert screened.data_gap[0].outcome == "data_gap"
 
     def test_research_memo_tools_read_the_same_record(self, monkeypatch):
         from tradingagents.agents.utils.fundamental_data_tools import get_fundamentals
@@ -1385,3 +1394,124 @@ class TestSecCompanyFacts:
         assert "sbc_adjusted_fcf: 60.0" in text
         assert calls["n"] == 0
         clear_verified_metrics_cache()
+
+
+def _year(year: int, val: float, *, instant: bool = False) -> dict:
+    item = {"end": f"{year}-12-31", "val": val, "form": "10-K", "fp": "FY", "fy": year}
+    if not instant:
+        item["start"] = f"{year}-01-01"
+    return item
+
+
+@pytest.mark.unit
+class TestScreenOutcomesAndProxies:
+    def test_missing_inputs_are_data_gaps_and_skip_the_rejected_log(self, tmp_path):
+        def provider(ticker: str) -> dict:
+            if ticker == "GAP":
+                return {"roic": 0.20}
+            if ticker == "NOPRICE":
+                return {"roe": 0.15, "rotce": 0.12}
+            return _good(sbc_fcf=-1)
+
+        result = run_numeric_screen(
+            ["GAP", "NOPRICE", "FAIL"],
+            provider,
+            sectors={"NOPRICE": "financials"},
+            config=_cfg(),
+            as_of="2026-01-01",
+        )
+        assert [row.ticker for row in result.data_gap] == ["GAP", "NOPRICE"]
+        assert [row.ticker for row in result.review_queue] == ["GAP", "NOPRICE"]
+        assert [row.ticker for row in result.rejected] == ["FAIL"]
+        assert all(row.outcome == "data_gap" for row in result.data_gap)
+        assert result.rejected[0].outcome == "fail"
+        book = ThesisBook(tmp_path / "rejected.jsonl")
+        book.log_screen_rejections(result.rejected, as_of=result.as_of)
+        stored = ThesisBook(tmp_path / "rejected.jsonl")
+        assert [row["ticker"] for row in stored.rejections] == ["FAIL"]
+
+        batch = run_research_batch(
+            ["GAP", "FAIL"],
+            provider,
+            config=_cfg(),
+            as_of="2026-01-01",
+            memos={},
+            book=ThesisBook(tmp_path / "batch.jsonl"),
+        )
+        assert batch["screen"]["data_gap"][0]["ticker"] == "GAP"
+        assert batch["screen"]["review_queue"] == ["GAP"]
+        assert batch["screen"]["rejected"][0]["ticker"] == "FAIL"
+        logged = ThesisBook(tmp_path / "batch.jsonl")
+        assert [row["ticker"] for row in logged.rejections] == ["FAIL"]
+
+    def test_proxy_cagrs_ffo_and_distribution_cover(self):
+        from tradingagents.dataflows.sec_companyfacts import PROXY_SOURCE, parse_companyfacts
+
+        def series(values, *, unit="USD", instant=False):
+            return {"units": {unit: [_year(year, val, instant=instant) for year, val in values]}}
+
+        payload = {
+            "facts": {
+                "us-gaap": {
+                    "NetCashProvidedByUsedInOperatingActivities": series([(2021, 80.0), (2024, 100.0)]),
+                    "PaymentsToAcquirePropertyPlantAndEquipment": series([(2024, 20.0)]),
+                    "ShareBasedCompensation": series([(2024, 10.0)]),
+                    "NetIncomeLoss": series([(2021, 40.0), (2024, 50.0)]),
+                    "OperatingIncomeLoss": series([(2024, 80.0)]),
+                    "DepreciationDepletionAndAmortization": series([(2021, 4.0), (2024, 5.0)]),
+                    "IncomeTaxExpenseBenefit": series([(2024, 10.0)]),
+                    "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest": series([(2024, 50.0)]),
+                    "StockholdersEquity": series([(2024, 200.0)], instant=True),
+                    "LongTermDebtNoncurrent": series([(2024, 80.0)], instant=True),
+                    "CashAndCashEquivalentsAtCarryingValue": series([(2024, 20.0)], instant=True),
+                    "PropertyPlantAndEquipmentNet": series([(2021, 100.0), (2024, 133.1)], instant=True),
+                    "EarningsPerShareDiluted": series([(2021, 1.0), (2024, 1.331)], unit="USD/shares"),
+                    "PaymentsOfDividends": series([(2024, 40.0)]),
+                    "GainLossOnSaleOfProperties": series([(2021, 1.0), (2024, 1.0)]),
+                    "WeightedAverageNumberOfDilutedSharesOutstanding": series(
+                        [(2021, 10.0), (2024, 10.0)], unit="shares"
+                    ),
+                }
+            }
+        }
+        record = parse_companyfacts(payload, prior_close=20.0)
+        assert record["rate_base_growth"] == pytest.approx(0.10, rel=1e-3)
+        assert record["eps_growth"] == pytest.approx(0.10, rel=1e-3)
+        assert record["ffo_proxy"] == pytest.approx(54.0)
+        assert record["ffo_proxy_yield"] == pytest.approx(54.0 / 200.0)
+        assert record["ocf_to_dividends"] == pytest.approx(100.0 / 40.0)
+        assert record["ebitda"] == pytest.approx(85.0)
+        for key in (
+            "rate_base_growth",
+            "eps_growth",
+            "ffo_proxy",
+            "ffo_proxy_yield",
+            "ffo_per_share_growth_3y",
+            "ebitda",
+            "ocf_to_dividends",
+        ):
+            assert record["sources"][key] == PROXY_SOURCE
+        assert "AFFO reconciliation" in record["reit_affo_check"]
+
+        unpriced = parse_companyfacts(payload, prior_close=None)
+        screened = run_numeric_screen(
+            ["PLD"],
+            lambda ticker: unpriced,
+            sectors={"PLD": "reits"},
+            config=_cfg(),
+            as_of="2026-01-01",
+        )
+        assert screened.data_gap[0].ticker == "PLD"
+        assert screened.rejected == []
+        assert any("ffo_proxy_yield" in reason for reason in screened.data_gap[0].reasons)
+
+        covered = run_numeric_screen(
+            ["WMB"],
+            lambda ticker: {**_good(leverage=4.0), "ocf_to_dividends": 1.2},
+            sectors={"WMB": "midstream"},
+            config=_cfg(),
+            as_of="2026-01-01",
+        )
+        assert covered.rejected[0].outcome == "fail"
+        assert "ocf_to_dividends" in covered.rejected[0].reasons[0]
+        assert "1.5000" in covered.rejected[0].reasons[0]

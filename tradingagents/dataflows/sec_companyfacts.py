@@ -57,6 +57,24 @@ _CASH = (
 _DEBT_CURRENT = ("LongTermDebtCurrent", "DebtCurrent", "ShortTermBorrowings", "CommercialPaper")
 _DILUTED_SHARES = ("WeightedAverageNumberOfDilutedSharesOutstanding",)
 _EPS = ("EarningsPerShareDiluted",)
+_PPE = ("PropertyPlantAndEquipmentNet",)
+_GAINS = (
+    "GainLossOnSaleOfProperties",
+    "GainLossOnDispositionOfAssets",
+    "GainLossOnSaleOfPropertyPlantEquipment",
+)
+_DIVIDENDS = (
+    "PaymentsOfDividends",
+    "PaymentsOfDividendsCommonStock",
+    "PaymentsOfOrdinaryDividends",
+)
+
+REIT_AFFO_CHECK = (
+    "FFO proxy is net income + real-estate D&A - gains on property sales "
+    "(source=sec_edgar_proxy). The memo must verify this proxy against the "
+    "company's reported AFFO reconciliation."
+)
+PROXY_SOURCE = "sec_edgar_proxy"
 
 
 def sec_lookup_symbol(ticker: str) -> str | None:
@@ -93,6 +111,9 @@ _IFRS_TO_GAAP = {
     "DilutedEarningsLossPerShare": "EarningsPerShareDiluted",
     "AdjustedWeightedAverageShares": "WeightedAverageNumberOfDilutedSharesOutstanding",
     "WeightedAverageShares": "WeightedAverageNumberOfDilutedSharesOutstanding",
+    "PropertyPlantAndEquipment": "PropertyPlantAndEquipmentNet",
+    "DividendsPaidClassifiedAsFinancingActivities": "PaymentsOfDividends",
+    "DividendsPaid": "PaymentsOfDividends",
 }
 
 
@@ -208,6 +229,42 @@ def _latest_two(gaap: dict, tags: tuple[str, ...], *, unit: str) -> list[float]:
     return []
 
 
+def _annual_points(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool) -> list[tuple[str, float]]:
+    for tag in tags:
+        rows = _annual_flows(_series(gaap, tag, unit)) if flow else _annual_instants(_series(gaap, tag, unit))
+        points: list[tuple[str, float]] = []
+        for row in rows:
+            try:
+                points.append((str(row["end"])[:10], float(row["val"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+        if points:
+            return points
+    return []
+
+
+def _cagr_3y(points: list[tuple[str, float]]) -> float | None:
+    """CAGR from the annual observation three fiscal years before the latest."""
+    if len(points) < 2:
+        return None
+    end_s, end_v = points[-1]
+    try:
+        target = int(end_s[:4]) - 3
+    except ValueError:
+        return None
+    start_v = None
+    for stamp, value in points:
+        if stamp[:4] == str(target):
+            start_v = value
+    if start_v is None or start_v <= 0 or end_v <= 0:
+        return None
+    return (end_v / start_v) ** (1.0 / 3.0) - 1.0
+
+
+def _aligned(points: list[tuple[str, float]]) -> dict[str, float]:
+    return dict(points)
+
+
 def _spend(value: float | None) -> float | None:
     """XBRL payment and SBC tags are positive amounts. Subtract that magnitude."""
     if value is None:
@@ -308,11 +365,48 @@ def parse_companyfacts(payload: dict | None, *, prior_close: float | None = None
         if sbc_adjusted_fcf is not None and market_cap:
             fcf_yield = sbc_adjusted_fcf / market_cap
 
-    eps_points = _latest_two(gaap, _EPS, unit=f"{money}/shares")
-    eps = eps_points[-1] if eps_points else None
-    eps_growth = None
-    if len(eps_points) == 2 and eps_points[0] not in (None, 0):
-        eps_growth = (eps_points[1] - eps_points[0]) / abs(eps_points[0])
+    eps_series = _annual_points(gaap, _EPS, unit=f"{money}/shares", flow=True)
+    eps = eps_series[-1][1] if eps_series else None
+    # Utilities gate: 3-year CAGR of diluted EPS, not a one-year change.
+    eps_growth = _cagr_3y(eps_series)
+    ppe_series = _annual_points(gaap, _PPE, unit=money, flow=False)
+    rate_base_growth = _cagr_3y(ppe_series)
+
+    dividends = _spend(_latest_value(gaap, _DIVIDENDS, unit=money, flow=True))
+    ocf_to_dividends = None
+    if ocf is not None and dividends not in (None, 0):
+        ocf_to_dividends = ocf / dividends
+
+    ni_by_end = _aligned(_annual_points(gaap, _NET_INCOME, unit=money, flow=True))
+    da_by_end = _aligned(_annual_points(gaap, _DA, unit=money, flow=True))
+    gain_by_end = _aligned(_annual_points(gaap, _GAINS, unit=money, flow=True))
+    share_by_end = _aligned(_annual_points(gaap, _DILUTED_SHARES, unit="shares", flow=True))
+    ffo_points: list[tuple[str, float]] = []
+    ffo_share_points: list[tuple[str, float]] = []
+    for stamp in sorted(set(ni_by_end) & set(da_by_end)):
+        ffo_value = ni_by_end[stamp] + abs(da_by_end[stamp]) - gain_by_end.get(stamp, 0.0)
+        ffo_points.append((stamp, ffo_value))
+        share_count = share_by_end.get(stamp)
+        if share_count not in (None, 0):
+            ffo_share_points.append((stamp, ffo_value / share_count))
+    ffo_proxy = ffo_points[-1][1] if ffo_points else None
+    ffo_per_share_growth_3y = _cagr_3y(ffo_share_points)
+    ffo_proxy_yield = None
+    if ffo_proxy is not None and market_cap not in (None, 0):
+        ffo_proxy_yield = ffo_proxy / market_cap
+
+    sources: dict[str, str] = {}
+    for key, value in (
+        ("rate_base_growth", rate_base_growth),
+        ("eps_growth", eps_growth),
+        ("ebitda", ebitda),
+        ("ffo_proxy", ffo_proxy),
+        ("ffo_proxy_yield", ffo_proxy_yield),
+        ("ffo_per_share_growth_3y", ffo_per_share_growth_3y),
+        ("ocf_to_dividends", ocf_to_dividends),
+    ):
+        if value is not None:
+            sources[key] = PROXY_SOURCE
 
     return {
         "source": "sec_edgar_companyfacts",
@@ -342,6 +436,14 @@ def parse_companyfacts(payload: dict | None, *, prior_close: float | None = None
         "price_to_tangible_book": price_to_tangible_book,
         "eps": eps,
         "eps_growth": eps_growth,
+        "rate_base_growth": rate_base_growth,
+        "ocf_to_dividends": ocf_to_dividends,
+        "dividends_paid": dividends,
+        "ffo_proxy": ffo_proxy,
+        "ffo_proxy_yield": ffo_proxy_yield,
+        "ffo_per_share_growth_3y": ffo_per_share_growth_3y,
+        "sources": sources,
+        "reit_affo_check": REIT_AFFO_CHECK if ffo_proxy is not None else None,
     }
 
 
