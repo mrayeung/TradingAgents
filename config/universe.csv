@@ -392,7 +392,7 @@ LGND,Catalysts,FDA catalyst,Watch,2
 PVLA,Catalysts,FDA catalyst,Watch,2
 SRPT,Catalysts,FDA catalyst,Watch,2
 ZLAB,Catalysts,FDA catalyst,Watch,2
-EXEL,Catalysts,FDA catalyst,Watch,2
+EXEL,Healthcare,Oncology,Candidate,1
 NTLA,Catalysts,FDA catalyst,Watch,2
 AQST,Catalysts,FDA catalyst,Watch,2
 CORT,Catalysts,FDA catalyst,Watch,2
@@ -413,7 +413,7 @@ ZBIO,Catalysts,FDA catalyst,Watch,2
 IDYA,Catalysts,FDA catalyst,Watch,2
 URGN,Catalysts,FDA catalyst,Watch,2
 KYTX,Catalysts,FDA catalyst,Watch,2
-UTHR,Catalysts,FDA catalyst,Watch,2
+UTHR,Healthcare,Rare / genetic,Candidate,1
 COGT,Catalysts,FDA catalyst,Watch,2
 TGTX,Catalysts,FDA catalyst,Watch,2
 GOSS,Catalysts,FDA catalyst,Watch,2
@@ -462,7 +462,7 @@ PK,Real Estate,Hotels,Watch,1
 NOK,Technology,Telecom equipment,Watch,1
 SNDK,Technology,Memory,Watch,1
 STX,Technology,Storage,Watch,1
-PSTG,Technology,Storage,Watch,1
+P,Technology,Storage,Watch,1
 QLYS,Technology,Cybersecurity,Watch,1
 AMKR,Technology,Semi packaging,Watch,1
 U,Technology,Digital advertising,Watch,1
@@ -495,3 +495,23 @@ APP,Technology,Digital advertising,Watch,1
 WDC,Technology,Storage,Watch,1
 HON,Industrials,Aerospace aftermarket,Watch,1
 TRV,Financials,P&C insurers,Watch,1
+MANH,Technology,Vertical software,Candidate,1
+JKHY,Technology,Vertical software,Candidate,1
+SPSC,Technology,Vertical software,Candidate,1
+MEDP,Healthcare,Tools / CRO,Candidate,1
+MMSI,Healthcare,Devices,Candidate,1
+ERIE,Financials,P&C insurance,Candidate,1
+RLI,Financials,P&C insurance,Candidate,1
+HLI,Financials,Capital markets,Candidate,1
+CSL,Industrials,Specialty materials,Candidate,1
+GGG,Industrials,Machinery,Candidate,1
+CW,Industrials,Diversified industrials,Candidate,1
+NVT,Industrials,AI power,Candidate,1
+BMI,Industrials,Industrial tech,Candidate,1
+CWST,Industrials,Waste,Candidate,1
+VLTO,Industrials,Industrial tech,Candidate,1
+USLM,Industrials,Aggregates,Candidate,1
+WSM,Discretionary,Specialty retail,Candidate,1
+DECK,Discretionary,Apparel / footwear,Candidate,1
+TXRH,Discretionary,Restaurants,Candidate,1
+TPL,Energy,Royalties / streams,Candidate,1
