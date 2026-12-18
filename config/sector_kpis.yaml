@@ -4,13 +4,22 @@ notes:
 - Spec for the sector KPI layer. Not yet read by code.
 - 'data_source: ''EDGAR'' items can be computed in the screen; ''memo'' items must be filled by memo agents
   with citations to company filings or reconciliation tables.'
-- Basket 2 names use biotech_basket2 regardless of cluster.
+- Basket 2 names in the Healthcare and Catalysts tabs use biotech_basket2; Basket 2 names elsewhere (e.g.
+  INTC, CBRS) keep their cluster group.
 resolution:
   order:
-  - basket_2 -> biotech_basket2
+  - basket 2 in basket2_tabs -> biotech_basket2
+  - tab_cluster_map ('Tab/Cluster')
   - cluster_map
   - tab_map
   - baseline
+  basket2_tabs:
+  - Healthcare
+  - Catalysts
+  tab_cluster_map:
+    Healthcare/Distribution: drug_distributors
+    Industrials/Distribution: waste_rails_distribution
+    Staples/Distribution: staples
   cluster_map:
     Large banks: banks
     Custody: banks
@@ -50,7 +59,6 @@ resolution:
     Medicaid: managed_care
     Hospitals: hospitals_services
     Senior care: hospitals_services
-    Distribution: drug_distributors
     Surgical robotics / ortho: devices_tools
     Cardiology devices: devices_tools
     Diabetes devices: devices_tools
