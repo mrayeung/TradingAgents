@@ -66,25 +66,32 @@ class TestKpiGroupResolution:
         groups = document["groups"]
         assert len(groups) == 40
         assert document["resolution"]["order"] == [
-            "basket_2 -> biotech_basket2",
+            "basket 2 in basket2_tabs -> biotech_basket2",
+            "tab_cluster_map ('Tab/Cluster')",
             "cluster_map",
             "tab_map",
             "baseline",
         ]
+        assert {str(tab).strip().casefold() for tab in document["resolution"]["basket2_tabs"]} == {
+            "healthcare",
+            "catalysts",
+        }
+        assert "Distribution" not in document["resolution"]["cluster_map"]
         for mapping in (
+            document["resolution"]["tab_cluster_map"],
             document["resolution"]["cluster_map"],
             document["resolution"]["tab_map"],
         ):
             assert set(mapping.values()) <= set(groups)
 
     def test_precedence_is_basket_then_cluster_then_tab_then_baseline(self):
-        basket = resolve_kpi_group(basket="2", cluster="Large banks", tab="Financials")
-        assert basket.group == "biotech_basket2"
-        assert basket.rule == "basket_2"
+        outside = resolve_kpi_group(basket="2", cluster="Large banks", tab="Financials")
+        assert outside.group == "banks"
+        assert outside.rule == "cluster_map"
 
-        spaced = resolve_kpi_group(basket="  BASKET_2 ", cluster="Large banks", tab="Healthcare")
+        spaced = resolve_kpi_group(basket="  BASKET_2 ", cluster="Large banks", tab=" healthcare ")
         assert spaced.group == "biotech_basket2"
-        assert spaced.rule == "basket_2"
+        assert spaced.rule == "basket2"
 
         cluster = resolve_kpi_group(basket="1", cluster="  large   BANKS ", tab="Healthcare")
         assert cluster.group == "banks"
@@ -110,13 +117,49 @@ class TestKpiGroupResolution:
         )
         rows = {row.ticker: row for row in result.passed + result.rejected + result.data_gap}
         assert rows["MDGL"].extra["kpi_group"] == "biotech_basket2"
-        assert rows["MDGL"].extra["kpi_group_rule"] == "basket_2"
+        assert rows["MDGL"].extra["kpi_group_rule"] == "basket2"
         assert rows["JPM"].extra["kpi_group"] == "banks"
         assert rows["JPM"].extra["kpi_group_rule"] == "cluster_map"
         assert rows["LLY"].extra["kpi_group"] == "pharma_large"
         assert rows["LLY"].extra["kpi_group_rule"] == "tab_map"
         assert rows["ZZZZ"].extra["kpi_group"] == "baseline"
         assert rows["ZZZZ"].extra["kpi_group_rule"] == "baseline"
+
+    def test_named_universe_rows_follow_the_scoped_order(self):
+        from tradingagents.research.universe import load_universe, universe_path
+
+        by_ticker = {row.ticker: row for row in load_universe(universe_path(_cfg()))}
+        expected = {
+            "INTC": "semis",
+            "COIN": "brokers_wealth",
+            "FAST": "waste_rails_distribution",
+            "MCK": "drug_distributors",
+        }
+        for ticker, group in expected.items():
+            row = by_ticker[ticker]
+            resolved = resolve_kpi_group(basket=row.basket, cluster=row.cluster, tab=row.tab)
+            assert resolved.group == group, ticker
+
+        distribution = resolve_kpi_group(
+            basket="1",
+            cluster="  distribution ",
+            tab=" HEALTHCARE ",
+        )
+        assert distribution.group == "drug_distributors"
+        assert distribution.rule == "tab_cluster_map"
+
+    def test_basket2_biotech_is_limited_to_healthcare_and_catalysts(self):
+        from tradingagents.research.universe import load_universe, universe_path
+
+        allowed = {"healthcare", "catalysts"}
+        rows = load_universe(universe_path(_cfg()))
+        assert len(rows) == 421
+        outside = []
+        for row in rows:
+            resolved = resolve_kpi_group(basket=row.basket, cluster=row.cluster, tab=row.tab)
+            if row.tab.strip().casefold() not in allowed and resolved.group == "biotech_basket2":
+                outside.append(row.ticker)
+        assert outside == []
 
 
 @pytest.mark.unit

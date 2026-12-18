@@ -249,13 +249,17 @@ def load_sector_kpis(path: str | Path | None = None) -> dict[str, Any]:
     if not isinstance(resolution, dict):
         raise ValueError(f"{csv_path} is missing resolution")
     targets = set(groups)
-    for map_name in ("cluster_map", "tab_map"):
+    for map_name in ("tab_cluster_map", "cluster_map", "tab_map"):
         mapping = resolution.get(map_name) or {}
         if not isinstance(mapping, dict):
             raise ValueError(f"{csv_path} resolution.{map_name} is not a mapping")
         unknown = sorted({str(value) for value in mapping.values() if str(value) not in targets})
         if unknown:
             raise ValueError(f"{csv_path} {map_name} points at unknown groups: {', '.join(unknown)}")
+    if "Distribution" in (resolution.get("cluster_map") or {}):
+        raise ValueError(
+            f"{csv_path} cluster_map must not contain Distribution; use tab_cluster_map"
+        )
     _CACHE[key] = document
     return document
 
@@ -276,6 +280,22 @@ def _index(mapping: dict) -> dict[str, tuple[str, str]]:
     return indexed
 
 
+def _basket2_tabs(resolution: dict) -> set[str]:
+    return {_norm(item) for item in (resolution.get("basket2_tabs") or [])}
+
+
+def _pair_index(mapping: dict) -> dict[str, tuple[str, str]]:
+    """Index ``Tab/Cluster`` keys after normalizing each side."""
+    indexed: dict[str, tuple[str, str]] = {}
+    for raw_key, group in mapping.items():
+        text = str(raw_key)
+        if "/" not in text:
+            continue
+        left, right = text.split("/", 1)
+        indexed[f"{_norm(left)}/{_norm(right)}"] = (text, str(group))
+    return indexed
+
+
 def resolve_kpi_group(
     *,
     basket: str | None = None,
@@ -284,31 +304,40 @@ def resolve_kpi_group(
 ) -> KpiResolution:
     """Resolve one name to a KPI group.
 
-    Precedence is the spec order: ``basket_2 -> biotech_basket2``, then
-    ``cluster_map``, then ``tab_map``, then ``baseline``. Matching ignores
+    Precedence is the spec order: Basket 2 only when ``tab`` is in
+    ``resolution.basket2_tabs``, then ``tab_cluster_map`` (``Tab/Cluster``),
+    then ``cluster_map``, then ``tab_map``, then ``baseline``. Matching ignores
     case and repeated whitespace. The returned ``rule`` is the step that hit.
     """
     resolution = load_sector_kpis()["resolution"]
+    pair_index = _pair_index(resolution.get("tab_cluster_map") or {})
     cluster_index = _index(resolution.get("cluster_map") or {})
     tab_index = _index(resolution.get("tab_map") or {})
+    allowed_tabs = _basket2_tabs(resolution)
     for step in resolution.get("order") or []:
         text = str(step).strip()
-        if "->" in text:
-            rule, group = [part.strip() for part in text.split("->", 1)]
-            if rule == "basket_2" and _is_basket_2(basket):
-                return KpiResolution(group=group, rule="basket_2", matched="basket_2")
+        folded = text.casefold()
+        if "->" in text and "basket" in folded:
+            group = text.split("->", 1)[1].strip()
+            if _is_basket_2(basket) and _norm(tab) in allowed_tabs:
+                return KpiResolution(group=group, rule="basket2", matched="basket2")
             continue
-        if text == "cluster_map":
+        if folded.startswith("tab_cluster_map"):
+            hit = pair_index.get(f"{_norm(tab)}/{_norm(cluster)}")
+            if hit:
+                return KpiResolution(group=hit[1], rule="tab_cluster_map", matched=hit[0])
+            continue
+        if folded.startswith("cluster_map"):
             hit = cluster_index.get(_norm(cluster))
             if hit:
                 return KpiResolution(group=hit[1], rule="cluster_map", matched=hit[0])
             continue
-        if text == "tab_map":
+        if folded.startswith("tab_map"):
             hit = tab_index.get(_norm(tab))
             if hit:
                 return KpiResolution(group=hit[1], rule="tab_map", matched=hit[0])
             continue
-        if text == "baseline":
+        if folded.startswith("baseline"):
             return KpiResolution(group="baseline", rule="baseline", matched=None)
     return KpiResolution(group="baseline", rule="baseline", matched=None)
 
