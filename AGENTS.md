@@ -162,8 +162,7 @@ Circuit breaker on repeated failures.
 - **ALNY:** royalty liability needs a manual debt entry.
 - **Commodities and Real Estate:** 0 Tier 1 passers is suspect. Check that
   royalties are handled and that REITs are screened on FFO/AFFO.
-- **New net-cash names** (TPL, WSM, GGG, BMI, USLM, ERIE): verify zero debt
-  in the 10-K, then add a dated allowlist entry.
+- **Allowlist added 2026-12-18:** TPL, WSM, BMI, USLM. GGG (small bank debt) and ERIE (financials) not needed.
 - **KPI groups to fix:** HLI resolves to `banks` (should be an asset-light
   advisory group); ERIE resolves to `insurers`, but it earns a management
   fee and takes no underwriting risk.

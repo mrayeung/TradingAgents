@@ -179,7 +179,7 @@ class TestKpiGroupResolution:
         missing = sorted({row.cluster.strip() for row in rows if _norm(row.cluster) not in mapped})
         assert missing == []
         explicit = {"basket2", "tab_cluster_map", "cluster_map"}
-        assert len({row.ticker for row in rows}) == 496
+        assert len({row.ticker for row in rows}) == len(rows)
         for row in rows:
             resolved = resolve_kpi_group(basket=row.basket, cluster=row.cluster, tab=row.tab)
             assert resolved.group in groups

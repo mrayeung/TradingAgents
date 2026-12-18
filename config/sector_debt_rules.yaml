@@ -25,6 +25,25 @@ debt_free_allowlist:
     verified: 2026-12-18
     basis: "FY2025 10-K shows the term loan repaid and no revolver balance"
 
+  TPL:
+    verified: 2026-12-18
+    basis: "no borrowings; company calls the balance sheet debt-free (FY2024 letter, FY2025 calls); ~$16m on aggregators looks like leases"
+    note: lease_adjusted_still_applies
+  WSM:
+    verified: 2026-12-18
+    basis: "no outstanding debt at FY2025 year-end (Feb 1, 2026); credit facility undrawn"
+    note: lease_adjusted_still_applies
+  BMI:
+    verified: 2026-12-18
+    basis: "debt-free, net cash $226m at 2025-12-31 (FY2025 annual report)"
+  USLM:
+    verified: 2026-12-18
+    basis: "no debt at 2025-12-31; $75m revolver undrawn (FY2025 10-K)"
+  # Checked, NOT allowlisted:
+  # GGG: notes payable to banks $23m + current LTD $1.6m at FY2025 and new
+  #   long-term debt in 2026. Net cash, so the normal debt test passes it.
+  # ERIE: Financials tab, which has no corporate leverage test. Not needed.
+
 manual_debt_override:
   NVR:
     total_debt: 910000000
