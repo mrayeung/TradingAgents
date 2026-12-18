@@ -15,6 +15,7 @@ from typing import Any
 from tradingagents.dataflows.eodhd import fetch_eod_bar, fetch_fx_to_usd
 from tradingagents.dataflows.sec_companyfacts import (
     NO_FUNDAMENTALS_REASON,
+    apply_debt_policy,
     fetch_companyfacts,
     parse_companyfacts,
     sec_lookup_symbol,
@@ -22,6 +23,20 @@ from tradingagents.dataflows.sec_companyfacts import (
 from tradingagents.dataflows.sec_edgar import SECEdgarUnavailableError
 
 _CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _operating_leases_for_ticker(ticker: str) -> bool:
+    from tradingagents.research.universe import include_operating_leases_for, load_universe
+
+    symbol = (ticker or "").strip().upper()
+    try:
+        rows = load_universe()
+    except (FileNotFoundError, ValueError):
+        return include_operating_leases_for(symbol, "", "")
+    for row in rows:
+        if row.ticker == symbol:
+            return include_operating_leases_for(row.ticker, row.tab, row.cluster)
+    return include_operating_leases_for(symbol, "", "")
 
 
 def clear_verified_metrics_cache() -> None:
@@ -71,6 +86,7 @@ def format_verified_metrics(record: dict[str, Any]) -> str:
         "ffo_proxy",
         "ffo_proxy_yield",
         "ffo_per_share_growth_3y",
+        "ffo_to_debt",
         "ocf_to_dividends",
         "ebitda",
     ):
@@ -219,6 +235,9 @@ def load_verified_metrics(
             price_date = bar["date"]
     record = parse_companyfacts(document, prior_close=price, as_of=date.today())
     record["ticker"] = key
+    if _operating_leases_for_ticker(key):
+        record["include_operating_leases"] = True
+        record = apply_debt_policy(record, date.today())
     record["prior_close_date"] = price_date
     record["timings"] = timings
     if record.get("unavailable") == NO_FUNDAMENTALS_REASON:

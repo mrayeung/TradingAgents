@@ -408,10 +408,11 @@ DEFAULT_CONFIG = _apply_env_overrides({
             "utilities": {
                 # rate_base_growth is the 3-year CAGR of PP&E net.
                 # eps_growth is the 3-year CAGR of diluted EPS.
-                "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic"],
+                # ffo_to_debt replaces the 5.5x net-debt cap.
+                "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic", "net_debt_to_ebitda"],
                 "min_rate_base_growth": 0.03,
                 "min_eps_growth": 0.03,
-                "max_net_debt_to_ebitda": 5.5,
+                "min_ffo_to_debt": 0.12,
             },
             "reits": {
                 # FFO proxy yield and 3-year FFO/share growth. Cap is 6.5.

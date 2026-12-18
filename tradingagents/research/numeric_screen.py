@@ -38,7 +38,7 @@ from tradingagents.dataflows.sec_companyfacts import (
     PROXY_SOURCE,
     apply_debt_policy,
 )
-from tradingagents.research.universe import resolve_universe_inputs
+from tradingagents.research.universe import include_operating_leases_for, resolve_universe_inputs
 
 MetricProvider = Callable[[str], dict | None]
 
@@ -68,6 +68,7 @@ _MIN_GATES = {
     "min_affo_growth": "affo_growth",
     "min_ffo_proxy_yield": "ffo_proxy_yield",
     "min_ffo_per_share_growth_3y": "ffo_per_share_growth_3y",
+    "min_ffo_to_debt": "ffo_to_debt",
     "min_ocf_to_dividends": "ocf_to_dividends",
     "min_cet1": "cet1",
 }
@@ -81,6 +82,7 @@ _PROXY_RATE_METRICS = frozenset({
     "eps_growth",
     "ffo_proxy_yield",
     "ffo_per_share_growth_3y",
+    "ffo_to_debt",
     "affo_yield",
     "affo_growth",
 })
@@ -102,10 +104,11 @@ def _default_sector_overrides() -> dict[str, dict]:
             "loan_deposit_spread": 0.05,
         },
         "utilities": {
-            "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic"],
+            # FFO / total debt replaces the old 5.5x net-debt cap.
+            "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic", "net_debt_to_ebitda"],
             "min_rate_base_growth": 0.03,
             "min_eps_growth": 0.03,
-            "max_net_debt_to_ebitda": 5.5,
+            "min_ffo_to_debt": 0.12,
         },
         "reits": {
             "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic"],
@@ -369,6 +372,8 @@ def _evaluate(
 
     if metrics.get("debt_tag_partial") is True:
         reasons.append("debt_tag_partial")
+    if metrics.get("debt_unresolved") is True:
+        reasons.append("debt_unresolved")
 
     # fcf_yield is intentionally unread here. Ranking consumes it later.
     return reasons
@@ -411,6 +416,7 @@ def _is_data_gap(reason: str) -> bool:
         or text == NO_FUNDAMENTALS_REASON
         or text.startswith("data fetch failed")
         or text == "debt_tag_partial"
+        or text == "debt_unresolved"
     )
 
 
@@ -547,8 +553,11 @@ def run_numeric_screen(
         else:
             fetch_error = None
 
-        raw = _prepare_metrics(raw, day)
         meta = _meta.get(symbol)
+        if meta is not None and include_operating_leases_for(meta.ticker, meta.tab, meta.cluster):
+            raw = dict(raw)
+            raw["include_operating_leases"] = True
+        raw = _prepare_metrics(raw, day)
         if meta is not None and meta.is_royalty_name() and raw.get("royalty") is not False:
             raw = dict(raw)
             raw["royalty"] = True

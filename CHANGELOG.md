@@ -10,13 +10,23 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Debt tags, lease debt, and utility FFO.** Combined debt
+  (`DebtLongtermAndShorttermCombinedAmount`), capital-lease obligations,
+  and nonoperating interest are read without stacking alternate totals.
+  Zero debt is assumed only when there is no current debt tag, no current
+  interest, and any older debt was under 5% of assets. Casinos, retail,
+  restaurants, and hotels add operating leases to debt after the interest
+  check. Utilities gate on FFO / total debt of at least 12% instead of a
+  5.5x net-debt cap; a proxy within 2 percentage points is `review`.
+
 - **Debt composition, CET1 memos, and proxy review.** Total debt sums the
   current long-term pieces, short-term borrowings, and finance leases.
   An interest rate outside 2%–12% is `debt_tag_partial` (a data gap). A
-  current balance sheet with no current debt tag is zero debt. Missing
-  bank CET1 is memo-required; a reported CET1 below 10% still fails. A
-  proxy rate within 2 percentage points of its threshold is `review`.
-  The dry-run prints that bucket and per-sector counts.
+  current balance sheet with no current debt tag is zero debt only when
+  the tighter rule above holds. Missing bank CET1 is memo-required; a
+  reported CET1 below 10% still fails. A proxy rate within 2 percentage
+  points of its threshold is `review`. The dry-run prints that bucket
+  and per-sector counts.
 
 - **Bank valuation tiers.** Justified P/TBV is `(ROTCE - g) / (COE - g)`.
   Cheap and fair banks rank by the lowest price-to-justified multiple.

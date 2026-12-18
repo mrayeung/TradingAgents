@@ -60,12 +60,24 @@ _CASH = (
 # on top of ShortTermBorrowings.
 _LONG_TERM_NONCURRENT = ("LongTermDebtNoncurrent",)
 _LONG_TERM_CURRENT = ("LongTermDebtCurrent", "DebtCurrent")
+_CAPITAL_LEASE_DEBT = ("LongTermDebtAndCapitalLeaseObligations",)
+_CAPITAL_LEASE_DEBT_CURRENT = (
+    "LongTermDebtAndCapitalLeaseObligationsCurrent",
+    "LongTermDebtCurrent",
+    "DebtCurrent",
+)
+# Combined long-term and short-term total. Used only when the split tags
+# are not current, and not added on top of ShortTermBorrowings.
+_COMBINED_DEBT = ("DebtLongtermAndShorttermCombinedAmount",)
 _LONG_TERM_FALLBACK = ("LongTermDebt", "Borrowings")
 _SHORT_TERM = ("ShortTermBorrowings",)
 _FINANCE_LEASE = ("FinanceLeaseLiability",)
 _FINANCE_LEASE_NONCURRENT = ("FinanceLeaseLiabilityNoncurrent",)
 _FINANCE_LEASE_CURRENT = ("FinanceLeaseLiabilityCurrent",)
-_INTEREST = ("InterestExpense", "InterestExpenseDebt")
+_OPERATING_LEASE = ("OperatingLeaseLiability",)
+_OPERATING_LEASE_NONCURRENT = ("OperatingLeaseLiabilityNoncurrent",)
+_OPERATING_LEASE_CURRENT = ("OperatingLeaseLiabilityCurrent",)
+_INTEREST = ("InterestExpense", "InterestExpenseDebt", "InterestExpenseNonoperating")
 _DILUTED_SHARES = ("WeightedAverageNumberOfDilutedSharesOutstanding",)
 _EPS = ("EarningsPerShareDiluted",)
 _PPE = ("PropertyPlantAndEquipmentNet",)
@@ -356,6 +368,11 @@ def debt_components(gaap: dict, money: str) -> dict[str, dict[str, Any]]:
     return {
         "long_term_noncurrent": _component(gaap, _LONG_TERM_NONCURRENT, unit=money, flow=False),
         "long_term_current": _component(gaap, _LONG_TERM_CURRENT, unit=money, flow=False),
+        "capital_lease_debt": _component(gaap, _CAPITAL_LEASE_DEBT, unit=money, flow=False),
+        "capital_lease_debt_current": _component(
+            gaap, _CAPITAL_LEASE_DEBT_CURRENT, unit=money, flow=False
+        ),
+        "combined_debt": _component(gaap, _COMBINED_DEBT, unit=money, flow=False),
         "long_term_fallback": _component(gaap, _LONG_TERM_FALLBACK, unit=money, flow=False),
         "short_term_borrowings": _component(gaap, _SHORT_TERM, unit=money, flow=False),
         "finance_lease": _component(gaap, _FINANCE_LEASE, unit=money, flow=False),
@@ -363,6 +380,13 @@ def debt_components(gaap: dict, money: str) -> dict[str, dict[str, Any]]:
             gaap, _FINANCE_LEASE_NONCURRENT, unit=money, flow=False
         ),
         "finance_lease_current": _component(gaap, _FINANCE_LEASE_CURRENT, unit=money, flow=False),
+        "operating_lease": _component(gaap, _OPERATING_LEASE, unit=money, flow=False),
+        "operating_lease_noncurrent": _component(
+            gaap, _OPERATING_LEASE_NONCURRENT, unit=money, flow=False
+        ),
+        "operating_lease_current": _component(
+            gaap, _OPERATING_LEASE_CURRENT, unit=money, flow=False
+        ),
         "interest_expense": _component(gaap, _INTEREST, unit=money, flow=True, absolute=True),
         "assets": _component(gaap, _ASSETS, unit=money, flow=False),
         "equity": _component(gaap, _EQUITY, unit=money, flow=False),
@@ -393,17 +417,42 @@ def _piece(component: dict | None, cutoff: date | None) -> tuple[float | None, s
     return abs(float(value)), None if period is None else str(period)[:10]
 
 
+def _lease_amount(
+    components: dict[str, dict[str, Any]],
+    cutoff: date | None,
+    *,
+    total_key: str,
+    noncurrent_key: str,
+    current_key: str,
+) -> tuple[float | None, str | None]:
+    """One lease total, or the split, never both."""
+    total, total_period = _piece(components.get(total_key), cutoff)
+    if total is not None:
+        return total, total_period
+    noncurrent, noncurrent_period = _piece(components.get(noncurrent_key), cutoff)
+    current, current_period = _piece(components.get(current_key), cutoff)
+    if noncurrent is None and current is None:
+        return None, None
+    periods = [period for period in (noncurrent_period, current_period) if period]
+    return (noncurrent or 0.0) + (current or 0.0), min(periods) if periods else None
+
+
 def _assemble_total_debt(
     components: dict[str, dict[str, Any]],
     cutoff: date | None,
 ) -> dict[str, Any]:
-    """Sum current long-term, short-term, and finance-lease tags without stacking totals.
+    """Financial debt from the current tags, without stacking alternate totals.
 
-    Long-term debt is ``LongTermDebtNoncurrent + LongTermDebtCurrent`` when
-    the noncurrent tag is current. ``LongTermDebt`` / IFRS ``Borrowings`` is
-    the fallback otherwise, so a total that already includes the current
-    portion is not added again. A single ``FinanceLeaseLiability`` wins over
-    the current/noncurrent split.
+    Preference:
+
+    1. ``LongTermDebtNoncurrent`` plus one current portion.
+    2. ``LongTermDebtAndCapitalLeaseObligations`` plus one current portion.
+       Finance-lease tags are not added again.
+    3. ``DebtLongtermAndShorttermCombinedAmount`` alone. Short-term
+       borrowings are already inside that total.
+    4. ``LongTermDebt`` / IFRS ``Borrowings``, plus short-term borrowings.
+
+    A single finance-lease tag wins over its current/noncurrent split.
     """
     periods: list[str] = []
 
@@ -416,43 +465,71 @@ def _assemble_total_debt(
 
     noncurrent, noncurrent_period = piece("long_term_noncurrent")
     current, current_period = piece("long_term_current")
+    capital, capital_period = piece("capital_lease_debt")
+    capital_current, capital_current_period = piece("capital_lease_debt_current")
+    combined, combined_period = piece("combined_debt")
     fallback, fallback_period = piece("long_term_fallback")
+    short_term, short_period = piece("short_term_borrowings")
+    add_finance_lease = True
     if noncurrent is not None:
         long_term = noncurrent + (current or 0.0)
         remember(noncurrent_period)
         if current is not None:
             remember(current_period)
+        if short_term is not None:
+            remember(short_period)
+        financial = long_term + (short_term or 0.0)
+    elif capital is not None:
+        long_term = capital + (capital_current or 0.0)
+        remember(capital_period)
+        if capital_current is not None:
+            remember(capital_current_period)
+        if short_term is not None:
+            remember(short_period)
+        financial = long_term + (short_term or 0.0)
+        add_finance_lease = False
+    elif combined is not None:
+        financial = combined
+        remember(combined_period)
     elif fallback is not None:
-        long_term = fallback
         remember(fallback_period)
-    elif current is not None:
-        long_term = current
-        remember(current_period)
+        if short_term is not None:
+            remember(short_period)
+        financial = fallback + (short_term or 0.0)
+    elif current is not None or short_term is not None:
+        if current is not None:
+            remember(current_period)
+        if short_term is not None:
+            remember(short_period)
+        financial = (current or 0.0) + (short_term or 0.0)
     else:
-        long_term = None
+        financial = None
 
-    short_term, short_period = piece("short_term_borrowings")
-    if short_term is not None:
-        remember(short_period)
+    if add_finance_lease and financial is not None:
+        lease, lease_period = _lease_amount(
+            components,
+            cutoff,
+            total_key="finance_lease",
+            noncurrent_key="finance_lease_noncurrent",
+            current_key="finance_lease_current",
+        )
+        if lease is not None:
+            financial += lease
+            remember(lease_period)
+    elif add_finance_lease and financial is None:
+        lease, lease_period = _lease_amount(
+            components,
+            cutoff,
+            total_key="finance_lease",
+            noncurrent_key="finance_lease_noncurrent",
+            current_key="finance_lease_current",
+        )
+        if lease is not None:
+            financial = lease
+            remember(lease_period)
 
-    lease, lease_period = piece("finance_lease")
-    if lease is not None:
-        remember(lease_period)
-    else:
-        lease_noncurrent, lease_noncurrent_period = piece("finance_lease_noncurrent")
-        lease_current, lease_current_period = piece("finance_lease_current")
-        if lease_noncurrent is None and lease_current is None:
-            lease = None
-        else:
-            lease = (lease_noncurrent or 0.0) + (lease_current or 0.0)
-            if lease_noncurrent is not None:
-                remember(lease_noncurrent_period)
-            if lease_current is not None:
-                remember(lease_current_period)
-
-    parts = [part for part in (long_term, short_term, lease) if part is not None]
     return {
-        "total_debt": sum(parts) if parts else None,
+        "total_debt": financial,
         "debt_period": min(periods) if periods else None,
     }
 
@@ -466,14 +543,27 @@ def _anchor_period(components: dict[str, dict[str, Any]], cutoff: date | None) -
     return max(periods) if periods else None
 
 
+def _operating_lease_amount(
+    components: dict[str, dict[str, Any]],
+    cutoff: date | None,
+) -> tuple[float | None, str | None]:
+    return _lease_amount(
+        components,
+        cutoff,
+        total_key="operating_lease",
+        noncurrent_key="operating_lease_noncurrent",
+        current_key="operating_lease_current",
+    )
+
+
 def apply_debt_policy(record: dict[str, Any], as_of: date | str | None = None) -> dict[str, Any]:
     """Window each debt tag to 18 months and recompute leverage, ROIC, and the rate check.
 
-    A current balance sheet with no current debt tag is zero debt
-    (``debt_assumed_zero``), so an old IFRS borrowing tag cannot stale
-    ``net_debt_to_ebitda``. The 2%–12% interest check runs only when debt
-    and interest are both positive. A rate outside that band sets
-    ``debt_tag_partial``.
+    Zero debt is assumed only when the balance sheet is current, no debt
+    tag is current, no interest expense is current, and any older debt was
+    under 5% of current assets. Otherwise a missing current debt tag is
+    ``debt_unresolved``. The 2%–12% check uses financial debt before
+    operating leases are added for casinos, retail, restaurants, and hotels.
     """
     components = record.get("debt_components")
     if not isinstance(components, dict):
@@ -481,27 +571,55 @@ def apply_debt_policy(record: dict[str, Any], as_of: date | str | None = None) -
     day = _coerce_day(as_of)
     cutoff = _subtract_months(day, 18) if day is not None else None
     assembled = _assemble_total_debt(components, cutoff)
-    total = assembled["total_debt"]
+    financial = assembled["total_debt"]
     anchor = _anchor_period(components, cutoff)
     assumed_zero = False
-    if total is None and day is not None and anchor is not None:
-        total = 0.0
-        assumed_zero = True
-        debt_period = anchor
+    unresolved = False
+    interest, interest_period = _piece(components.get("interest_expense"), cutoff)
+    if financial is None and day is not None and anchor is not None:
+        historical = _assemble_total_debt(components, None)["total_debt"]
+        assets_now, _assets_period = _piece(components.get("assets"), cutoff)
+        no_interest = interest is None or interest == 0
+        if historical is None:
+            small_history = True
+        elif isinstance(assets_now, (int, float)) and assets_now:
+            small_history = float(historical) / float(assets_now) < 0.05
+        else:
+            small_history = False
+        if no_interest and small_history:
+            financial = 0.0
+            assumed_zero = True
+            debt_period = anchor
+        else:
+            unresolved = True
+            debt_period = assembled["debt_period"]
     else:
         debt_period = assembled["debt_period"]
+
+    lease_added = 0.0
+    lease_period = None
+    if record.get("include_operating_leases") is True and financial is not None:
+        lease_amount, lease_period = _operating_lease_amount(components, cutoff)
+        if lease_amount:
+            lease_added = lease_amount
+    total = None if financial is None else float(financial) + lease_added
 
     updated = dict(record)
     ends = dict(record.get("period_ends") or {})
     updated["period_ends"] = ends
     updated["debt_components"] = components
+    updated["financial_debt"] = financial
     updated["total_debt"] = total
     updated["debt"] = total
     updated["debt_assumed_zero"] = assumed_zero
-    interest, interest_period = _piece(components.get("interest_expense"), cutoff)
+    updated["debt_unresolved"] = unresolved
+    updated["operating_leases_included_in_debt"] = lease_added > 0
+    updated["operating_lease_liability"] = lease_added if lease_added else None
     updated["interest_expense"] = interest
     if interest_period:
         ends["interest_expense"] = interest_period
+    if lease_period and lease_added:
+        ends["operating_lease_liability"] = lease_period
 
     cash = updated.get("cash")
     cash_value = float(cash) if isinstance(cash, (int, float)) and not isinstance(cash, bool) else 0.0
@@ -545,15 +663,30 @@ def apply_debt_policy(record: dict[str, Any], as_of: date | str | None = None) -
     implied = None
     partial = False
     if (
-        total is not None
-        and total > 0
+        financial is not None
+        and financial > 0
         and interest is not None
         and interest > 0
     ):
-        implied = interest / float(total)
+        implied = interest / float(financial)
         partial = not (0.02 - 1e-12 <= implied <= 0.12 + 1e-12)
     updated["implied_interest_rate"] = implied
     updated["debt_tag_partial"] = partial
+    ffo_proxy = updated.get("ffo_proxy")
+    if (
+        isinstance(ffo_proxy, (int, float))
+        and not isinstance(ffo_proxy, bool)
+        and total not in (None, 0)
+    ):
+        updated["ffo_to_debt"] = float(ffo_proxy) / float(total)
+        sources = dict(updated.get("sources") or {})
+        sources["ffo_to_debt"] = PROXY_SOURCE
+        updated["sources"] = sources
+        ffo_end = ends.get("ffo_proxy") or debt_period
+        if ffo_end:
+            ends["ffo_to_debt"] = ffo_end
+    else:
+        updated["ffo_to_debt"] = None
     if as_of is not None and day is not None:
         updated["debt_policy_as_of"] = day.isoformat()
     return updated

@@ -47,6 +47,33 @@ def is_royalty_cluster(cluster: str) -> bool:
     return "royalt" in text or text.startswith("stream")
 
 
+# Operating-lease debt. Cluster text is the universe's own label.
+# "Crypto / retail trading" is financials and is excluded by tab.
+# MGM is a casino filed under Sports betting, so the ticker is listed too.
+_OPERATING_LEASE_CLUSTERS = {
+    "off-price",
+    "home improvement",
+    "auto parts",
+    "specialty retail",
+    "restaurants",
+    "travel",
+}
+_OPERATING_LEASE_TICKERS = {"MGM"}
+_OPERATING_LEASE_WORDS = ("retail", "restaurant", "hotel", "casino")
+
+
+def include_operating_leases_for(ticker: str, tab: str, cluster: str) -> bool:
+    """Casinos, retail, restaurants, and hotels keep operating leases in debt."""
+    if (tab or "").strip().lower() == "financials":
+        return False
+    if (ticker or "").strip().upper() in _OPERATING_LEASE_TICKERS:
+        return True
+    cluster_key = (cluster or "").strip().lower()
+    if cluster_key in _OPERATING_LEASE_CLUSTERS:
+        return True
+    return any(word in cluster_key for word in _OPERATING_LEASE_WORDS)
+
+
 def _repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
