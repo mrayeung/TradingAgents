@@ -85,7 +85,7 @@ _SECTOR_TICKERS: Dict[str, List[str]] = {
                        "CI", "ELV", "MCK", "ZTS"],
     "Financials":     ["JPM", "V", "MA", "BAC", "WFC", "GS", "MS", "BLK", "SPGI",
                        "AXP", "C", "USB", "TFC", "PNC", "COF", "SCHW", "ICE", "CME",
-                       "MMC", "AON"],
+                       "MRSH", "AON"],
     "ConsumerDisc":   ["AMZN", "TSLA", "HD", "MCD", "NKE", "SBUX", "LOW", "TJX",
                        "BKNG", "CMG", "GM", "F", "ROST", "ORLY", "AZO"],
     "Energy":         ["XOM", "CVX", "COP", "EOG", "SLB", "MPC", "PSX", "VLO",
