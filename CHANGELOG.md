@@ -10,6 +10,11 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Offline graph test.** A scripted chat model and stubbed tools run the
+  research lane and the trading-desk lane with no network. The test checks
+  the nodes, tool payloads on the next turn, the identical-call stop, and
+  non-zero cost and token accounting.
+
 - **Tool nodes are invoked, not called.** The per-agent budget wrapper
   enters a LangGraph `ToolNode` through `invoke`, so `tools_fundamentals`
   no longer raises `TypeError: LoggingToolNode object is not callable`.
