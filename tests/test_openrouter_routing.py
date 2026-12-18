@@ -191,6 +191,7 @@ def test_failed_fetch_keeps_previous_route(tmp_path):
     r.ensure_routing([MODEL], path=path, fetch=fetcher())
     previous = r.load_routing(path)
     previous["generated_at"] = "2000-01-01T00:00:00+00:00"
+    previous["models"][MODEL]["generated_at"] = "2000-01-01T00:00:00+00:00"
     r.save_routing(previous, path)
 
     def broken(p):
@@ -231,3 +232,53 @@ def test_configured_models_reads_slots():
     }
     assert r.configured_models(cfg) == [MODEL, "deepseek/deepseek-v4-pro"]
     assert r.configured_models({**cfg, "llm_provider": "openai"}) == []
+
+
+OTHER = "google/gemini-4-neon-20261118"
+
+
+def two_model_fetcher():
+    def fetch(path):
+        if path == "/endpoints/zdr":
+            zdr = ZDR + [{"model_id": OTHER, "tag": "google-vertex"}]
+            return {"data": zdr}
+        if path == f"/models/{OTHER}/endpoints":
+            other = {**ep("google-vertex", 140, 3.0, 15.0), "model_id": OTHER}
+            return {"data": {"id": OTHER, "endpoints": [other]}}
+        return fetcher()(path)
+
+    return fetch
+
+
+def test_separate_refreshes_do_not_overwrite_each_other(tmp_path):
+    path = tmp_path / "routing.json"
+    r.ensure_routing([MODEL], path=path, fetch=two_model_fetcher())
+    r.ensure_routing([OTHER], path=path, fetch=two_model_fetcher())
+    models = r.load_routing(path)["models"]
+    assert set(models) == {MODEL, OTHER}
+    assert models[MODEL]["primary"] == "mid-a"
+    assert models[OTHER]["primary"] == "google-vertex"
+
+
+def test_only_stale_models_are_refetched(tmp_path):
+    path = tmp_path / "routing.json"
+    r.ensure_routing([MODEL, OTHER], path=path, fetch=two_model_fetcher())
+    data = r.load_routing(path)
+    data["models"][OTHER]["generated_at"] = "2000-01-01T00:00:00+00:00"
+    r.save_routing(data, path)
+    calls = []
+
+    def counting(p):
+        calls.append(p)
+        return two_model_fetcher()(p)
+
+    r.ensure_routing([MODEL, OTHER], path=path, fetch=counting)
+    assert f"/models/{OTHER}/endpoints" in calls
+    assert f"/models/{MODEL}/endpoints" not in calls
+
+
+def test_quantized_tag_rejected_even_if_field_unknown():
+    eps = [ep("wafer/mxfp4", 900, 0.01, 0.05, quant="unknown"), ep("x/nvfp4", 800, 0.01, 0.05)]
+    zdr = {(PERMASLUG, e["tag"]) for e in eps}
+    reasons = {c.tag: c.rejected for c in r.build_candidates(eps, zdr, r.RoutingPolicy())}
+    assert reasons == {"wafer/mxfp4": "quantized (tag fp4)", "x/nvfp4": "quantized (tag fp4)"}

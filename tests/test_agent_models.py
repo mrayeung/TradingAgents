@@ -153,3 +153,39 @@ def test_graph_setup_uses_agent_llm():
 def test_disabled_without_path(monkeypatch):
     monkeypatch.delenv(am.AGENT_MODELS_ENV, raising=False)
     assert am.AgentLLMFactory.from_config({"agent_models_path": None}) is None
+
+
+def test_graph_skips_default_slot_clients_when_yaml_on(monkeypatch):
+    """With agent_models on, the config's default models (e.g. gpt-5.5) are never built."""
+    import tradingagents.graph.trading_graph as tg
+
+    built = []
+
+    class FakeClient:
+        def __init__(self, provider, model, base_url=None, **kw):
+            built.append(model)
+
+        def get_llm(self):
+            return f"llm:{built[-1]}"
+
+    monkeypatch.setattr(tg, "create_llm_client", FakeClient)
+    monkeypatch.setattr("tradingagents.llm_clients.factory.create_llm_client", FakeClient)
+    monkeypatch.setattr(tg.TradingAgentsGraph, "_create_tool_nodes", lambda self: {})
+
+    class StopAfterModels(Exception):
+        pass
+
+    def stop(self):
+        raise StopAfterModels
+
+    monkeypatch.setattr(tg, "TradingMemoryLog", lambda cfg: stop(None))
+    config = {
+        **tg.DEFAULT_CONFIG,
+        "agent_models_path": str(REPO_YAML),
+        "deep_think_llm": "gpt-5.5",
+        "quick_think_llm": "gpt-5.4-mini",
+    }
+    with pytest.raises(StopAfterModels):
+        tg.TradingAgentsGraph(config=config)
+    assert "gpt-5.5" not in built and "gpt-5.4-mini" not in built
+    assert set(built) <= {FLASH, PRO, NEON}
