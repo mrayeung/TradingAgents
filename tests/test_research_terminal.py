@@ -934,7 +934,7 @@ class TestUniverseFile:
     def test_seed_file_has_the_master_columns_and_rows(self):
         path = universe_path(_cfg())
         rows = load_universe(path)
-        assert len(rows) == 496
+        assert len(rows) >= 496  # universe only grows; duplicates checked below
         tickers = [row.ticker for row in rows]
         assert len(tickers) == len(set(tickers))
         by_ticker = {row.ticker: row for row in rows}
@@ -956,7 +956,7 @@ class TestUniverseFile:
         assert by_ticker["LEU"].is_speculative() is True
         assert by_ticker["LEU"].screen_basket() == "basket_2"
         fda = [row for row in rows if row.tab == "Catalysts" and row.basket == "2"]
-        assert len(fda) == 45
+        assert len(fda) == 43  # UTHR, EXEL moved to Healthcare basket 1 (2026-12-18)
         assert all(row.is_speculative() and row.screen_basket() == "basket_2" for row in fda)
 
     def test_csv_cluster_and_basket_2_cap_the_buy_list(self, tmp_path):
@@ -1141,8 +1141,8 @@ class TestUniverseSectorMap:
                 "commodities",
             }
         assert counts == {
-            "industrial": 381,
-            "financials": 62,
+            "industrial": 398,
+            "financials": 65,
             "utilities": 8,
             "reits": 11,
             "midstream": 5,
@@ -1153,7 +1153,7 @@ class TestUniverseSectorMap:
         assert screen_sector_for("Technology", "Semi equipment") is None
         assert screen_sector_for("Catalysts", "FDA catalyst") is None
         royalties = [row.ticker for row in rows if row.is_royalty_name()]
-        assert royalties == ["FNV", "WPM", "RGLD"]
+        assert royalties == ["FNV", "WPM", "RGLD", "TPL"]
 
     def test_screen_applies_the_universe_sector_without_a_manual_tag(self):
         def provider(ticker: str) -> dict:

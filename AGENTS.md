@@ -1,0 +1,171 @@
+# AGENTS.md — read this first
+
+Brief for any coding agent (Grok, Cursor, Claude) working in this repo.
+Read it once per session instead of re-exploring the tree. If something here
+is out of date, fix this file in the same PR.
+
+## What this repo is
+
+A fork of TradingAgents turned into a **stock-picking research terminal**
+(primary) with an optional **trading desk** lane. Focus: quality companies
+with real free cash flow, a moat, and sensible debt, screened sector by
+sector. It is not a quant/HFT system.
+
+## Hard rules
+
+1. **Never push to `main`.** Work on a feature branch and open a PR. The
+   owner merges.
+2. **Disable, don't delete.** Turn agents and code paths off with flags.
+   Don't remove modules, agents, or files the owner didn't ask you to
+   remove. Ask before deleting even scratch files outside the repo.
+3. **This repo is public.** Never commit secrets, API keys, `.env` files,
+   run output, logs, or routing caches. Output and caches live outside the
+   repo (`~/tradingagents/...`). If a key ever shows up in a log or in git
+   history, say so: it must be rotated.
+4. **Never enter or ask for credentials in chat.** Keys come from the
+   environment or the agent's vault.
+5. **Voice and any chat interface are read-only.** Nothing places, approves,
+   or changes a trade except the owner.
+6. **Prove no regressions.** Any screen change must report outcome diffs vs
+   `main` on the shared names (target: 0 unexplained diffs).
+
+## Token budget: how to report
+
+The owner pays per token. Keep it lean.
+
+- **Reply with one summary table plus exceptions.** Don't paste full name
+  lists, logs, or diffs unless asked. Put long output in a file outside the
+  repo and give the path.
+- **Don't watch long runs in chat.** Start the script, let it write a
+  summary JSON, and read only the summary when it finishes.
+- **One task per session.** Start a fresh session for a new task, using
+  this file plus a 3–5 line brief (goal, branch, files).
+- Mechanical edits (universe rows, allowlist entries, ticker renames) may
+  arrive as ready-made commits from Claude on a branch. Review and merge;
+  don't redo them.
+
+## Layout (the parts that matter)
+
+| Path | What it is |
+|---|---|
+| `config/universe.csv` | Stock universe: `ticker,tab,cluster,status,basket`. Source of truth for what gets screened. |
+| `config/etf_universe.csv` | Index and country ETFs. |
+| `config/sector_debt_rules.yaml` | Debt policy: dated zero-debt allowlist, `manual_debt_override`, thresholds. |
+| `config/sector_kpis.yaml` | Sector-specific KPIs and the tab/cluster → KPI-group map. |
+| `config/agent_models.yaml` | Per-agent model routing (enabled by `TRADINGAGENTS_AGENT_MODELS`). |
+| `tradingagents/research/numeric_screen.py` | Tier 0 code screen (no LLM). |
+| `tradingagents/research/tiers.py` | Tier 0 → Tier 1 (Flash triage) → Tier 2 (full pipeline, top 3 per tab). |
+| `tradingagents/research/universe.py` | Universe loading, tab → screen-sector mapping, royalty and lease rules. |
+| `tradingagents/research/sector_debt.py`, `sector_kpis.py` | Debt rules and sector KPI resolution. |
+| `tradingagents/research/flags.py` | Terminal mode, which agents run in which lane. |
+| `tradingagents/llm_clients/agent_models.py` | Per-agent LLM factory. |
+| `tradingagents/llm_clients/openrouter_routing.py` | Daily OpenRouter host selection. |
+| `desk_server/` | FastAPI server: `/research/*` endpoints (screen, batch, schedules). |
+| `cli/main.py` | CLI (`analyze`, `portfolio`). |
+
+## Two lanes
+
+Set by `TERMINAL_MODE` (`research` is the default; `trading_desk` alias `desk`).
+
+- **Research** (nightly at 00:30 PT, concurrency 8). Analyst pod:
+  fundamentals, valuation, news → bull/bear → research manager → portfolio
+  manager as batch ranker. Trader and risk debators are **off**.
+- **Trading desk** (05:30 and 12:30 PT, on the Mac mini for now). Adds
+  market analyst, market technician, trader, three risk debators, and the
+  portfolio manager. Turning desk agents on without opting in raises
+  `TradingDeskOptInError`.
+
+## Models (OpenRouter, Zero Data Retention required)
+
+- quick: `deepseek/deepseek-v4.1-flash-1214`, reasoning off
+- debate: same Flash model, reasoning low
+- deep: `deepseek/deepseek-v4-pro-0813`, reasoning high (off on the desk lane)
+- portfolio_manager: `google/gemini-4-neon-20261118`, fallback
+  `openai/gpt-6.2-sol-20261117`
+
+Host routing: ZDR only, no int4/fp4/fp6 quantization, uptime ≥99%, speed in
+the top 25%, then cheapest. Switch hosts only when ≥10% cheaper. Cache:
+`~/tradingagents/cache/openrouter_routing.json`.
+
+## Guardrails (all agents, keep them)
+
+At most 10 tool calls per agent; stop after 3 identical calls; per-agent
+timeouts and cost budgets based on the real `usage.cost`. When a cap trips,
+run a final write turn with no tools. Retry only on 429/5xx/timeouts
+(1/2/4/8 s with jitter, at most 4 tries); never on 400/401/402/403/404.
+Circuit breaker on repeated failures.
+
+## Screen rules (owner-approved; don't change without asking)
+
+- **Outcomes:** pass / fail / review / data_gap / excluded / not_investable /
+  manual_coverage.
+- **Merge gate:** data-gap rate under 15%, measured on 10-K filers that are
+  eligible for the screen.
+- **Debt is judged by sector:**
+  - Zero debt is a positive only in **tech**.
+  - Every other sector needs explicit zero debt in the filing or an entry on
+    the dated allowlist.
+  - Financials and utilities always carry debt: no corporate leverage test.
+  - Industrials, healthcare and staples normally carry debt. Some debt is
+    good; excessive debt is not.
+- **Debt quality:** ROIC minus after-tax cost of debt. Flags:
+  debt-funded payouts (3 years), maturity wall, leverage creep, implausibly
+  low implied rate, discontinued debt line.
+- **Midstream:** ROIC ≥7%, ND/EBITDA ≤4.5x, self-funding ≥0. Midstream,
+  utilities, telecom and REITs use EBITDA/interest ≥3x.
+- **LPs that issue K-1s** (ET, MPLX): `not_investable`.
+- **Foreign 20-F/40-F filers:** `manual_coverage`.
+- **Profitability:** ROIC on operating capital when equity is negative;
+  ROIC capped at 100% for ranking only. 3-year FCF conversion; when net
+  income ≤0, fall back to SBC-adjusted FCF margin ≥10%.
+- **Stale sector KPIs** are informational only. They must never turn a pass
+  into a data_gap.
+- **Royalty clusters** (text contains "royalt"): no capex or FCF-conversion
+  penalty.
+
+## Universe conventions
+
+- **Tabs:** Healthcare, Catalysts, Financials, Industrials, Technology,
+  Staples, Discretionary, Utilities, Energy, Commodities, Real Estate,
+  Nuclear & Rare Earth.
+- **Basket 1** is quality (screened). **Basket 2** is speculative, e.g.
+  FDA catalysts.
+- **Use an existing cluster label** whenever one fits, so every row
+  resolves to a KPI group. A new label needs an entry in
+  `config/sector_kpis.yaml`.
+- **Tests don't pin the universe size.** They check for duplicates and
+  that every cluster is mapped. Snapshot counts per screen sector do
+  change when rows are added; update them in the same commit.
+
+## Data feeds (environment variables)
+
+- `EODHD_API_KEY`: prices. A 402 means the quota is used up; it resets at
+  00:00 UTC (4 PM PT).
+- `FRED_API_KEY`, `FINNHUB_API_KEY`, `OPENROUTER_API_KEY`.
+- `SEC_USER_AGENT`: required for EDGAR companyfacts.
+- yfinance is the fallback. Always tag `price_source`.
+- Feed responses are cached daily.
+
+## Tests
+
+- `python -m pytest -q tests/test_research_terminal.py tests/test_sector_kpis.py`
+  covers the fast core.
+- The offline end-to-end graph test uses a fake LLM and needs no keys.
+- Known pre-existing failures (not yours to fix unless asked):
+  `test_cli_no_console` (×2), `test_dataflows_config`, `test_env_overrides`,
+  `test_llm_max_tokens` (×2).
+
+## Open follow-ups
+
+- **NVR:** EBIT fallback is not firing.
+- **PCAR:** verify zero debt in the industrial segment before allowlisting.
+- **ALNY:** royalty liability needs a manual debt entry.
+- **Commodities and Real Estate:** 0 Tier 1 passers is suspect. Check that
+  royalties are handled and that REITs are screened on FFO/AFFO.
+- **New net-cash names** (TPL, WSM, GGG, BMI, USLM, ERIE): verify zero debt
+  in the 10-K, then add a dated allowlist entry.
+- **KPI groups to fix:** HLI resolves to `banks` (should be an asset-light
+  advisory group); ERIE resolves to `insurers`, but it earns a management
+  fee and takes no underwriting risk.
+- **Clusters to split:** storage (WDC, STX, SNDK, P) is currently mapped to
+  `semis`; give it its own cluster.
