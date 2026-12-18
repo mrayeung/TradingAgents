@@ -293,10 +293,30 @@ def _normalize_sector(sector: str | None) -> str | None:
 
 ROYALTY_MIN_FCF_MARGIN = 0.40
 ROYALTY_MAX_NET_DEBT_TO_EBITDA = 2.0
+# Parser fields used only by royalty clusters. Other names drop them so a
+# non-royalty row stays the industrial record.
+_ROYALTY_PARSE_KEYS = (
+    "royalty_fcf_margin_3y",
+    "royalty_fcf_margin_years",
+    "royalty_fcf_sum_3y",
+    "royalty_revenue_sum_3y",
+    "royalty_capex_3y_avg",
+    "royalty_capex_sum_3y",
+    "royalty_capex_schedule",
+    "royalty_fcf_margin_basis",
+)
 
 
 def _royalty_fcf_margin(metrics: dict[str, Any]) -> float | None:
-    """SBC-adjusted FCF / revenue. Conversion is not the royalty gate."""
+    """Three-year sum of royalty FCF over the sum of revenue.
+
+    The ratio is ``royalty_fcf_margin_3y`` when companyfacts supplied the
+    aligned years. A flat fixture with only the latest FCF and revenue uses
+    that year's SBC-adjusted FCF / revenue. Conversion is not the royalty gate.
+    """
+    margin = _metric(metrics, "royalty_fcf_margin_3y")
+    if margin is not None:
+        return margin
     fcf = _metric(metrics, "sbc_adjusted_fcf")
     revenue = _metric(metrics, "revenue")
     if fcf is not None and revenue:
@@ -305,10 +325,11 @@ def _royalty_fcf_margin(metrics: dict[str, Any]) -> float | None:
 
 
 def _royalty_reasons(metrics: dict[str, Any]) -> list[str]:
-    """Royalty and streaming names: FCF margin and 2.0x net debt, no ROIC, no conversion penalty.
+    """Royalty and streaming names: 3-year FCF margin and 2.0x net debt.
 
-    Without revenue the margin cannot be formed, so the positive-FCF check
-    stays in place and this list is empty.
+    No ROIC gate and no FCF-conversion penalty. Without revenue the margin
+    cannot be formed, so the positive-FCF check stays in place and this list
+    is empty.
     """
     margin = _royalty_fcf_margin(metrics)
     if margin is None and _metric(metrics, "revenue") is None:
@@ -322,11 +343,24 @@ def _royalty_reasons(metrics: dict[str, Any]) -> list[str]:
     return []
 
 
-def _fill_unreported_royalty_capex(raw: dict[str, Any]) -> dict[str, Any]:
-    """A royalty filer with no capex tag has no sustaining PP&E spend to subtract.
+def _drop_royalty_parse_fields(raw: dict[str, Any]) -> dict[str, Any]:
+    """Keep royalty acquisition math off names that are not royalty clusters."""
+    if not any(key in raw for key in _ROYALTY_PARSE_KEYS):
+        return raw
+    updated = dict(raw)
+    for key in _ROYALTY_PARSE_KEYS:
+        updated.pop(key, None)
+    ends = dict(updated.get("period_ends") or {})
+    ends.pop("royalty_fcf_margin_3y", None)
+    updated["period_ends"] = ends
+    return updated
 
-    Stream and royalty acquisitions stay out of capex. They are not the
-    PaymentsToAcquirePropertyPlantAndEquipment line.
+
+def _fill_unreported_royalty_capex(raw: dict[str, Any]) -> dict[str, Any]:
+    """A royalty filer with no PP&E tag has no sustaining plant spend to subtract.
+
+    Mineral, royalty, real-estate, and intangible acquisitions are in the
+    three-year royalty capex, not in this latest-year fill.
     """
     if not _is_royalty(raw) or _metric(raw, "sbc_adjusted_fcf") is not None:
         return raw
@@ -855,6 +889,8 @@ def run_numeric_screen(
             raw["royalty"] = True
         if raw.get("royalty"):
             raw = _fill_unreported_royalty_capex(raw)
+        else:
+            raw = _drop_royalty_parse_fields(raw)
         if meta is not None:
             group_basket, group_cluster, group_tab = meta.basket, meta.cluster, meta.tab
         else:
@@ -924,8 +960,9 @@ def run_numeric_screen(
                     raw = dict(raw)
                     raw["sbc_adjusted_fcf_margin"] = margin
                     ends = dict(raw.get("period_ends") or {})
-                    if ends.get("sbc_adjusted_fcf") and "sbc_adjusted_fcf_margin" not in ends:
-                        ends["sbc_adjusted_fcf_margin"] = ends["sbc_adjusted_fcf"]
+                    stamp = ends.get("royalty_fcf_margin_3y") or ends.get("sbc_adjusted_fcf")
+                    if stamp:
+                        ends["sbc_adjusted_fcf_margin"] = stamp
                         raw["period_ends"] = ends
             reasons = list(reasons) + _stale_reasons(raw, required, day)
             raw["ticker"] = symbol

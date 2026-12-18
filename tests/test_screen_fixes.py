@@ -240,6 +240,147 @@ def test_royalty_gate_skips_roic_and_conversion_and_caps_leverage():
 
 
 @pytest.mark.unit
+def test_royalty_fcf_margin_is_three_year_sum_including_acquisition_capex():
+    """Sum of royalty FCF over sum of revenue for the last three aligned years.
+
+    2022 is outside the window. Ordinary capex stays PP&E only, so a
+    non-royalty conversion does not pick up mineral or royalty purchases.
+    """
+    facts = _healthy_facts(
+        NetCashProvidedByUsedInOperatingActivities=_xbrl_series(
+            [(2022, 100.0), (2023, 200.0), (2024, 300.0), (2025, 400.0)]
+        ),
+        PaymentsToAcquirePropertyPlantAndEquipment=_xbrl_series(
+            [(2022, 10.0), (2023, 10.0), (2024, 10.0), (2025, 10.0)]
+        ),
+        PaymentsToAcquireMineralRights=_xbrl_series(
+            [(2022, 1000.0), (2023, 20.0), (2024, 30.0), (2025, 40.0)]
+        ),
+        PaymentsToAcquireRoyaltyInterestsInMiningProperties=_xbrl_series(
+            [(2023, 5.0), (2024, 0.0), (2025, 7.0)]
+        ),
+        ShareBasedCompensation=_xbrl_series([(2022, 1.0), (2023, 2.0), (2024, 3.0), (2025, 4.0)]),
+        NetIncomeLoss=_xbrl_series([(2022, 50.0), (2023, 80.0), (2024, 90.0), (2025, 100.0)]),
+        RevenueFromContractWithCustomerExcludingAssessedTax=_xbrl_series(
+            [(2022, 500.0), (2023, 600.0), (2024, 700.0), (2025, 800.0)]
+        ),
+        OperatingIncomeLoss=_xbrl_series([(2025, 8.0)]),
+        LongTermDebtNoncurrent=_xbrl_series([(2025, 20.0)], instant=True),
+        InterestExpense=_xbrl_series([(2025, 1.0)]),
+    )
+    parsed = parse_companyfacts(facts, as_of="2026-12-18")
+    # Standard capex is still the FY2025 PP&E line. Conversion uses that capex:
+    # FCF 188+287+386 = 861, net income 80+90+100 = 270.
+    assert parsed["capex"] == pytest.approx(10.0)
+    assert parsed["fcf_conversion"] == pytest.approx(861.0 / 270.0)
+    # Royalty window is 2023-2025. Capex 35, 40, 57. FCF 163, 257, 339.
+    assert parsed["royalty_fcf_margin_years"] == 3
+    assert [row["year"] for row in parsed["royalty_capex_schedule"]] == ["2023", "2024", "2025"]
+    assert [row["capex"] for row in parsed["royalty_capex_schedule"]] == pytest.approx([35.0, 40.0, 57.0])
+    assert parsed["royalty_capex_3y_avg"] == pytest.approx((35.0 + 40.0 + 57.0) / 3.0)
+    assert parsed["royalty_fcf_sum_3y"] == pytest.approx(163.0 + 257.0 + 339.0)
+    assert parsed["royalty_revenue_sum_3y"] == pytest.approx(600.0 + 700.0 + 800.0)
+    assert parsed["royalty_fcf_margin_3y"] == pytest.approx((163.0 + 257.0 + 339.0) / 2100.0)
+    assert parsed["period_ends"]["royalty_fcf_margin_3y"] == "2025-12-31"
+
+    royalty = run_numeric_screen(["RGLD"], lambda ticker: parsed, config=_cfg(), as_of="2026-12-18")
+    row = royalty.all_rows()[0]
+    assert row.outcome == "fail"
+    assert row.extra["sbc_adjusted_fcf_margin"] == pytest.approx(parsed["royalty_fcf_margin_3y"])
+    assert any("0.4000" in reason for reason in row.reasons)
+    assert not any(reason.startswith("roic ") for reason in row.reasons)
+    assert not any("fcf_conversion" in reason for reason in row.reasons)
+
+    industrial = run_numeric_screen(["EMR"], lambda ticker: parsed, config=_cfg(), as_of="2026-12-18")
+    industrial_row = industrial.all_rows()[0]
+    assert "royalty_fcf_margin_3y" not in industrial_row.extra
+    assert "royalty_capex_schedule" not in industrial_row.extra
+    assert not any("sbc_adjusted_fcf_margin" in reason for reason in industrial_row.reasons)
+
+
+@pytest.mark.unit
+def test_royalty_real_estate_successor_is_not_double_counted():
+    facts = _healthy_facts(
+        NetCashProvidedByUsedInOperatingActivities=_xbrl_series(
+            [(2023, 100.0), (2024, 110.0), (2025, 120.0)]
+        ),
+        PaymentsToAcquirePropertyPlantAndEquipment=_xbrl_series([(2022, 19.0)]),
+        PaymentsToAcquireRealEstate=_xbrl_series([(2023, 20.0), (2024, 2.0), (2025, 36.0)]),
+        PaymentsToAcquireRoyaltyInterestsInMiningProperties=_xbrl_series(
+            [(2023, 4.0), (2024, 5.0), (2025, 6.0)]
+        ),
+        PaymentsToAcquireIntangibleAssets=_xbrl_series([(2023, 1.0), (2024, 0.0), (2025, 0.0)]),
+        ShareBasedCompensation=_xbrl_series([(2023, 1.0), (2024, 1.0), (2025, 1.0)]),
+        RevenueFromContractWithCustomerExcludingAssessedTax=_xbrl_series(
+            [(2023, 100.0), (2024, 100.0), (2025, 100.0)]
+        ),
+        NetIncomeLoss=_xbrl_series([(2023, 50.0), (2024, 50.0), (2025, 50.0)]),
+    )
+    parsed = parse_companyfacts(facts, as_of="2026-12-18")
+    assert parsed["capex"] == pytest.approx(36.0)
+    # 2025 total is real estate already in standard capex, plus royalty interests: 42, not 78.
+    latest = parsed["royalty_capex_schedule"][-1]
+    assert latest["year"] == "2025"
+    assert latest["standard_capex"] == pytest.approx(36.0)
+    assert latest["added_acquisition_capex"] == pytest.approx(6.0)
+    assert latest["capex"] == pytest.approx(42.0)
+    assert latest["lines"]["PaymentsToAcquireRealEstate"] == pytest.approx(36.0)
+    assert latest["lines"]["PaymentsToAcquireRoyaltyInterestsInMiningProperties"] == pytest.approx(6.0)
+    # 2023 adds intangible assets on top of real estate and royalty interests.
+    first = parsed["royalty_capex_schedule"][0]
+    assert first["capex"] == pytest.approx(20.0 + 4.0 + 1.0)
+    fcf_sum = sum(item["sbc_adjusted_fcf"] for item in parsed["royalty_capex_schedule"])
+    assert parsed["royalty_fcf_margin_3y"] == pytest.approx(fcf_sum / 300.0)
+    screened = run_numeric_screen(["TPL"], lambda ticker: parsed, config=_cfg(), as_of="2026-12-18")
+    assert screened.all_rows()[0].extra["sbc_adjusted_fcf_margin"] == pytest.approx(fcf_sum / 300.0)
+
+
+@pytest.mark.unit
+def test_captive_finance_partial_debt_tag_is_not_a_data_gap():
+    """PCAR matches CAT: an unseparated captive book is not debt_tag_partial data gap.
+
+    ETN is an industrial that is not on the captive list, so the same partial
+    tag stays a data gap. DE is captive and also manual coverage.
+    """
+    rules = load_sector_debt_rules()
+    assert "PCAR" in rules["industrials"]["captive_finance_tickers"]
+    assert "CAT" in rules["industrials"]["captive_finance_tickers"]
+    payload = {
+        "fcf_yield": 0.08,
+        "roic": 0.22,
+        "net_debt_to_ebitda": -1.53,
+        "sbc_adjusted_fcf": 50.0,
+        "fcf_conversion": 0.98,
+        "debt_tag_partial": True,
+        "total_debt": 0.9,
+        "financial_debt": 0.9,
+        "cash": 6307.0,
+        "net_debt": -6306.1,
+        "interest_expense": 692.8,
+        "ebitda": 4114.0,
+        "operating_income": 4000.0,
+        "annual_form": "10-K",
+    }
+    screened = run_numeric_screen(
+        ["PCAR", "CAT", "ETN", "DE"],
+        lambda ticker: dict(payload),
+        config=_cfg(),
+        as_of="2026-12-18",
+    )
+    by_ticker = {row.ticker: row for row in screened.all_rows()}
+    assert by_ticker["PCAR"].outcome == "pass"
+    assert by_ticker["PCAR"].extra["captive_finance"] is True
+    assert by_ticker["PCAR"].extra["captive_finance_debt_unseparated"] is True
+    assert "debt_tag_partial" not in by_ticker["PCAR"].reasons
+    assert by_ticker["CAT"].outcome == "pass"
+    assert "debt_tag_partial" not in by_ticker["CAT"].reasons
+    assert by_ticker["ETN"].outcome == "data_gap"
+    assert by_ticker["ETN"].reasons == ["debt_tag_partial"]
+    assert by_ticker["DE"].outcome == "manual_coverage"
+    assert "debt_tag_partial" not in by_ticker["DE"].reasons
+
+
+@pytest.mark.unit
 def test_catalysts_basket_2_are_outside_the_data_gap_gate():
     def row(ticker, outcome, **extra):
         payload = {"annual_form": "10-K", "universe_tab": "Healthcare"}

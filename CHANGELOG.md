@@ -8,6 +8,16 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Royalty capex and PCAR captive debt.** Royalty and streaming clusters
+  add mineral-rights, royalty-interest, real-estate, and intangible
+  acquisitions to PP&E. The royalty gate is the three-year sum of that
+  SBC-adjusted FCF over the sum of revenue, minimum 40%, with ND/EBITDA
+  still capped at 2.0x. `captive_finance_tickers` no longer turn an
+  unseparated captive book (`debt_tag_partial`) into a data gap. `PCAR`
+  is screened on the tagged debt stock, as `CAT` is.
+
 ### Added
 
 - **Three-tier research lane.** Tier 0 is the code screen. Tier 1 is one

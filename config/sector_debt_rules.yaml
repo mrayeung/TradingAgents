@@ -48,7 +48,9 @@ debt_free_allowlist:
   #   borrowings stock (only a $0.9m finance lease). FY2025 still shows about
   #   $3.1b of long-term debt issued, $2.8b repaid, and InterestPaid of $693m.
   #   Industrial-segment debt is not separable from the captive finance book.
-  #   It stays on captive_finance_tickers.
+  #   It stays on captive_finance_tickers. The partial debt tag is the
+  #   unseparated captive book, so it is not a data gap. Leverage uses the
+  #   tagged stock, the same way CAT is screened on the stock it files.
 
 manual_debt_override:
   NVR:

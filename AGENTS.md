@@ -120,8 +120,11 @@ Circuit breaker on repeated failures.
   income ≤0, fall back to SBC-adjusted FCF margin ≥10%.
 - **Stale sector KPIs** are informational only. They must never turn a pass
   into a data_gap.
-- **Royalty clusters** (text contains "royalt"): no capex or FCF-conversion
-  penalty.
+- **Royalty clusters** (text contains "royalt"): capex is PP&E plus
+  acquisitions of royalty, stream, mineral, real-estate, and intangible
+  interests. The gate is the 3-year sum of that SBC-adjusted FCF over the
+  sum of revenue, minimum 40%. ND/EBITDA ≤ 2.0x. No ROIC gate and no
+  FCF-conversion penalty.
 
 ## Universe conventions
 
@@ -159,9 +162,11 @@ Circuit breaker on repeated failures.
 
 - **NVR:** resolved. OperatingIncomeLoss is absent. EBIT is domestic pretax
   plus InterestPaidNet. The FY2025 manual debt override stays.
-- **PCAR:** resolved, not allowlisted. No current borrowings stock, but FY2025
-  InterestPaid is $693m and long-term debt issued/repaid is about $3b.
-  Captive-finance debt is not separable from the industrial segment.
+- **PCAR:** on `captive_finance_tickers`, not allowlisted. No current
+  borrowings stock (finance lease $0.9m) against FY2025 InterestPaid of
+  $693m and about $3b of long-term debt issued/repaid. Captive debt is not
+  separable. That partial tag is not a data gap; the name is screened on
+  the tagged stock, the same way CAT is.
 - **ALNY:** royalty liability needs a manual debt entry.
 - **Commodities and Real Estate:** 0 Tier 1 passers is suspect. Check that
   royalties are handled and that REITs are screened on FFO/AFFO.
