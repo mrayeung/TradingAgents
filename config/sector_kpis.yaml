@@ -99,6 +99,87 @@ resolution:
     Integrated majors: oil_majors
     Refiners: refiners
     Energy equipment: oilfield_services
+    Aggregates: industrials
+    Agribusiness: commodities
+    AI power: industrials
+    AI servers: semis
+    Airlines: industrials
+    Alcohol: staples
+    Aluminum: commodities
+    Automation / robotics: industrials
+    Autonomy / robotics: semis
+    Beauty: staples
+    Beverages: staples
+    Business services: industrials
+    Card lenders: banks
+    Cardiovascular: pharma_large
+    Casinos / gaming: travel_hotels
+    Chemicals: industrials
+    Coke bottlers: staples
+    Copper: commodities
+    Crypto: brokers_wealth
+    Cybersecurity: software
+    Data / observability: software
+    Data / ratings: exchanges_data
+    Data centers: reits
+    Data monopolies: software
+    Developer tools: software
+    Digital advertising: internet_platforms
+    Diversified: pharma_large
+    Diversified industrials: industrials
+    Dupixent: pharma_large
+    Enterprise software: software
+    Equipment rental: industrials
+    FDA catalyst: biotech_basket2
+    Fertilizer: commodities
+    GLP-1 / obesity: pharma_large
+    GLP-1 complement: staples
+    Gold miners: commodities
+    Grid: industrials
+    Healthcare: reits
+    HIV / infectious: pharma_large
+    Household products: staples
+    Humanoid actuators: industrials
+    Humanoid vision: industrials
+    Immunology: pharma_large
+    Industrial: reits
+    Industrial gases: industrials
+    Industrial tech: industrials
+    Life insurers: insurers
+    Liver (MASH): biotech_basket2
+    Machinery: industrials
+    Mid-cap quality: staples
+    mRNA: biotech_basket2
+    Natural gas: oil_majors
+    Net lease: reits
+    Neuro: pharma_large
+    Next-gen reactors: nuclear_rare_earth
+    Nicotine: staples
+    Nuclear fuel: nuclear_rare_earth
+    Nuclear supply chain: nuclear_rare_earth
+    Oil and gas E&P: oil_majors
+    Oncology: pharma_large
+    Packaged food: staples
+    Packaging: industrials
+    Radiopharma: biotech_basket2
+    Rare / genetic: pharma_large
+    Rare earths: nuclear_rare_earth
+    Regional banks: banks
+    Residential: reits
+    Retail: reits
+    Royalties / streams: commodities
+    Silver miners: commodities
+    Snacks: staples
+    Software: software
+    Solar / power demand: industrials
+    Specialty materials: industrials
+    Steel: commodities
+    Storage: reits
+    Towers: reits
+    Trucks: industrials
+    Uranium: commodities
+    Vaccines / respiratory: pharma_large
+    Vertical software: software
   tab_map:
     Technology: software
     Healthcare: pharma_large

@@ -98,7 +98,7 @@ class TestKpiGroupResolution:
         assert cluster.rule == "cluster_map"
         assert cluster.matched == "Large banks"
 
-        tab = resolve_kpi_group(basket="1", cluster="GLP-1 / obesity", tab=" healthcare ")
+        tab = resolve_kpi_group(basket="1", cluster="not a real cluster", tab=" healthcare ")
         assert tab.group == "pharma_large"
         assert tab.rule == "tab_map"
         assert tab.matched == "Healthcare"
@@ -121,7 +121,7 @@ class TestKpiGroupResolution:
         assert rows["JPM"].extra["kpi_group"] == "banks"
         assert rows["JPM"].extra["kpi_group_rule"] == "cluster_map"
         assert rows["LLY"].extra["kpi_group"] == "pharma_large"
-        assert rows["LLY"].extra["kpi_group_rule"] == "tab_map"
+        assert rows["LLY"].extra["kpi_group_rule"] == "cluster_map"
         assert rows["ZZZZ"].extra["kpi_group"] == "baseline"
         assert rows["ZZZZ"].extra["kpi_group_rule"] == "baseline"
 
@@ -153,13 +153,33 @@ class TestKpiGroupResolution:
 
         allowed = {"healthcare", "catalysts"}
         rows = load_universe(universe_path(_cfg()))
-        assert len(rows) == 421
+        assert len(rows) == 449
         outside = []
         for row in rows:
             resolved = resolve_kpi_group(basket=row.basket, cluster=row.cluster, tab=row.tab)
             if row.tab.strip().casefold() not in allowed and resolved.group == "biotech_basket2":
                 outside.append(row.ticker)
         assert outside == []
+
+    def test_every_universe_cluster_is_mapped(self):
+        from tradingagents.research.sector_kpis import _norm, load_sector_kpis
+        from tradingagents.research.universe import load_universe, universe_path
+
+        rows = load_universe(universe_path(_cfg()))
+        assert len(rows) == 449
+        spec = load_sector_kpis()
+        groups = set(spec["groups"])
+        mapped = {_norm(key) for key in spec["resolution"]["cluster_map"]}
+        for key in spec["resolution"]["tab_cluster_map"]:
+            _tab, cluster = str(key).split("/", 1)
+            mapped.add(_norm(cluster))
+        missing = sorted({row.cluster.strip() for row in rows if _norm(row.cluster) not in mapped})
+        assert missing == []
+        explicit = {"basket2", "tab_cluster_map", "cluster_map"}
+        for row in rows:
+            resolved = resolve_kpi_group(basket=row.basket, cluster=row.cluster, tab=row.tab)
+            assert resolved.group in groups
+            assert resolved.rule in explicit
 
 
 @pytest.mark.unit
