@@ -10,6 +10,14 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Per-input tag freshness and earnings-light FCF.** Capex, SBC, and
+  depreciation use the newest candidate tag, and FCF conversion is computed
+  only when FCF and net income share a fiscal year. When net income is at
+  or below zero, or under 2% of revenue, the gate is SBC-adjusted FCF margin
+  greater than zero. Midstream, utilities, telecom, and REITs cover interest
+  with EBITDA at 3x. A midstream self-funding deficit is review at or under
+  4.0x net debt/EBITDA and a fail above that.
+
 - **Not investable names and the midstream C-corp gate.** `ET` and `MPLX`
   are `Not investable` in the universe and stay out of pass, fail, and the
   data-gap rate. `WMB`, `KMI`, `ENB`, and `LNG` use ROIC of at least 7%,

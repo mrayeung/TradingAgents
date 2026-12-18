@@ -38,7 +38,11 @@ from tradingagents.dataflows.sec_companyfacts import (
     PROXY_SOURCE,
     apply_debt_policy,
 )
-from tradingagents.research.sector_debt import classify_debt_policy, enforce_sector_debt
+from tradingagents.research.sector_debt import (
+    classify_debt_policy,
+    enforce_sector_debt,
+    load_sector_debt_rules,
+)
 from tradingagents.research.universe import include_operating_leases_for, resolve_universe_inputs
 
 MetricProvider = Callable[[str], dict | None]
@@ -325,7 +329,19 @@ def _evaluate(
                 "after subtracting stock-based compensation"
             )
 
-    if not skipped("fcf_conversion"):
+    if not skipped("fcf_conversion") and metrics.get("fcf_quality_basis") == "sbc_adjusted_fcf_margin":
+        margin = _metric(metrics, "sbc_adjusted_fcf_margin")
+        quality = (load_sector_debt_rules().get("fcf_quality") or {})
+        floor = float(quality.get("min_sbc_adjusted_fcf_margin", cuts.get("min_sbc_adjusted_fcf_margin", 0.0)))
+        if margin is None:
+            reason = _missing("sbc_adjusted_fcf_margin", catalyst, catalyst_skip | always_skip)
+            if reason:
+                reasons.append(reason)
+        elif margin <= floor:
+            reasons.append(
+                f"sbc_adjusted_fcf_margin {margin:.4f} is not greater than {floor:.4f}"
+            )
+    elif not skipped("fcf_conversion"):
         conversion = _metric(metrics, "fcf_conversion")
         floor = float(cuts["min_fcf_conversion"])
         if conversion is None:
@@ -644,11 +660,11 @@ def run_numeric_screen(
             reasons = [fetch_error]
         else:
             reasons = _evaluate(raw, catalyst=catalyst, cuts=cuts, sector=sector)
-            reasons = list(reasons) + _stale_reasons(
-                raw,
-                _required_metrics(sector, cuts, catalyst=catalyst),
-                day,
-            )
+            required = _required_metrics(sector, cuts, catalyst=catalyst)
+            if raw.get("fcf_quality_basis") == "sbc_adjusted_fcf_margin":
+                required = [name for name in required if name != "fcf_conversion"]
+                required.append("sbc_adjusted_fcf_margin")
+            reasons = list(reasons) + _stale_reasons(raw, required, day)
             raw["ticker"] = symbol
             reasons, debt_flags = enforce_sector_debt(reasons, raw, policy, day)
             raw = dict(raw)

@@ -25,16 +25,23 @@ _OCF = ("NetCashProvidedByUsedInOperatingActivities",)
 _CAPEX = (
     "PaymentsToAcquirePropertyPlantAndEquipment",
     "PaymentsToAcquireProductiveAssets",
+    # Successor used after filers stop reporting PaymentsToAcquireProductiveAssets
+    # (VZ: the productive-assets tag ends in 2018; this one is current).
+    "PaymentsToAcquireOtherProductiveAssets",
 )
 _SBC = (
     "ShareBasedCompensation",
     "AllocatedShareBasedCompensationExpense",
     "AdjustmentsForSharebasedPayments",
+    # Current share-based expense when the aggregate ShareBasedCompensation tag stopped.
+    "EmployeeStockOwnershipPlanESOPCompensationExpense",
 )
 _OP_INCOME = ("OperatingIncomeLoss",)
 _DA = (
     "DepreciationDepletionAndAmortization",
     "DepreciationAndAmortization",
+    # Post-ASC 842 successor. WMT's older D&A tags stop in FY2019.
+    "DepreciationAmortizationAndAccretionNet",
     "Depreciation",
 )
 _TAX = ("IncomeTaxExpenseBenefit",)
@@ -104,10 +111,16 @@ _INTEREST_FALLBACK = (
 _INTEREST = _INTEREST_EXPENSE + _INTEREST_FALLBACK
 _REVENUE = (
     "RevenueFromContractWithCustomerExcludingAssessedTax",
+    "RevenueFromContractWithCustomerIncludingAssessedTax",
     "Revenues",
     "SalesRevenueNet",
     "Revenue",
 )
+
+# SBC-adjusted FCF margin replaces FCF / net income when earnings are not a
+# usable base. The screen pass line is margin > min_sbc_adjusted_fcf_margin.
+LOW_EARNINGS_REVENUE_RATIO = 0.02
+MIN_SBC_ADJUSTED_FCF_MARGIN = 0.0
 _DILUTED_SHARES = ("WeightedAverageNumberOfDilutedSharesOutstanding",)
 _EPS = ("EarningsPerShareDiluted",)
 _PPE = ("PropertyPlantAndEquipmentNet",)
@@ -919,23 +932,44 @@ def parse_companyfacts(
             period_ends[name] = end
         return value
 
-    ocf, ocf_end = take(_OCF, unit=money, flow=True)
-    capex, capex_end = take(_CAPEX, unit=money, flow=True, spend=True)
-    sbc, sbc_end = take(_SBC, unit=money, flow=True, spend=True)
+    def _by_fiscal_year(tags: tuple[str, ...], *, flow: bool) -> dict[str, tuple[str, float]]:
+        chosen: dict[str, tuple[str, float]] = {}
+        for stamp, value in _annual_points(gaap, tags, unit=money, flow=flow):
+            chosen[stamp[:4]] = (stamp, value)
+        return chosen
+
+    # Each input already uses the newest candidate tag. FCF is then the newest
+    # fiscal year that has all three inputs, so a leftover old tag cannot be
+    # divided into a newer net-income year.
+    ocf_years = _by_fiscal_year(_OCF, flow=True)
+    capex_years = _by_fiscal_year(_CAPEX, flow=True)
+    sbc_years = _by_fiscal_year(_SBC, flow=True)
+    ni_years = _by_fiscal_year(_NET_INCOME, flow=True)
+    shared_fcf_years = sorted(set(ocf_years) & set(capex_years) & set(sbc_years))
+    ocf = capex = sbc = sbc_adjusted_fcf = None
+    ocf_end = capex_end = sbc_end = None
+    net_income, ni_end = take(_NET_INCOME, unit=money, flow=True)
+    fcf_conversion = None
+    if shared_fcf_years:
+        year = shared_fcf_years[-1]
+        ocf_end, ocf = ocf_years[year]
+        capex_end, capex = capex_years[year]
+        capex = abs(capex)
+        sbc_end, sbc = sbc_years[year]
+        sbc = abs(sbc)
+        sbc_adjusted_fcf = ocf - capex - sbc
+        if year in ni_years and ni_years[year][1] not in (None, 0):
+            fcf_conversion = sbc_adjusted_fcf / ni_years[year][1]
+            ni_end = ni_years[year][0]
+            net_income = ni_years[year][1]
     ocf = keep("operating_cash_flow", ocf, ocf_end)
     capex = keep("capex", capex, capex_end)
     sbc = keep("stock_based_compensation", sbc, sbc_end)
-    sbc_adjusted_fcf = None
-    if ocf is not None and capex is not None and sbc is not None:
-        sbc_adjusted_fcf = ocf - capex - sbc
-
-    net_income, ni_end = take(_NET_INCOME, unit=money, flow=True)
     net_income = keep("net_income", net_income, ni_end)
-    fcf_conversion = None
-    if sbc_adjusted_fcf is not None and net_income not in (None, 0):
-        fcf_conversion = sbc_adjusted_fcf / net_income
-    _stamp(period_ends, "sbc_adjusted_fcf", ocf_end, capex_end, sbc_end)
-    _stamp(period_ends, "fcf_conversion", period_ends.get("sbc_adjusted_fcf"), ni_end)
+    if sbc_adjusted_fcf is not None and ocf_end and capex_end and sbc_end:
+        period_ends["sbc_adjusted_fcf"] = min(ocf_end, capex_end, sbc_end)
+    if fcf_conversion is not None and period_ends.get("sbc_adjusted_fcf") and ni_end:
+        period_ends["fcf_conversion"] = min(period_ends["sbc_adjusted_fcf"], ni_end)
 
     operating_income, oi_end = take(_OP_INCOME, unit=money, flow=True)
     depreciation, da_end = take(_DA, unit=money, flow=True)
@@ -1027,6 +1061,23 @@ def parse_companyfacts(
     dividends = keep("dividends_paid", dividends, div_end)
     revenue, revenue_end = take(_REVENUE, unit=money, flow=True)
     revenue = keep("revenue", revenue, revenue_end)
+    sbc_adjusted_fcf_margin = None
+    fcf_quality_basis = "fcf_conversion"
+    low_earnings = isinstance(net_income, (int, float)) and (
+        net_income <= 0
+        or (
+            isinstance(revenue, (int, float))
+            and revenue > 0
+            and net_income < LOW_EARNINGS_REVENUE_RATIO * revenue
+        )
+    )
+    if low_earnings and sbc_adjusted_fcf is not None and isinstance(revenue, (int, float)) and revenue > 0:
+        sbc_adjusted_fcf_margin = sbc_adjusted_fcf / revenue
+        fcf_quality_basis = "sbc_adjusted_fcf_margin"
+        fcf_conversion = None
+        period_ends.pop("fcf_conversion", None)
+        if period_ends.get("sbc_adjusted_fcf"):
+            period_ends["sbc_adjusted_fcf_margin"] = period_ends["sbc_adjusted_fcf"]
     ocf_to_dividends = None
     if ocf is not None and dividends not in (None, 0):
         ocf_to_dividends = ocf / dividends
@@ -1193,6 +1244,8 @@ def parse_companyfacts(
         "stock_based_compensation": sbc,
         "sbc_adjusted_fcf": sbc_adjusted_fcf,
         "fcf_conversion": fcf_conversion,
+        "sbc_adjusted_fcf_margin": sbc_adjusted_fcf_margin,
+        "fcf_quality_basis": fcf_quality_basis,
         "fcf_yield": fcf_yield,
         "net_income": net_income,
         "operating_income": operating_income,

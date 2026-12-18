@@ -113,6 +113,7 @@ def classify_debt_policy(
             "debt_check": True,
             "zero_debt_allowed": False,
             "interest_coverage": True,
+            "interest_basis": "ebitda",
             "min_roic": float(ccorp.get("min_roic", 0.07)),
             "max_nd_ebitda": float(ccorp.get("max_nd_ebitda", 4.5)),
             "preferred_max_nd_ebitda": float(ccorp.get("preferred_max_nd_ebitda", 4.0)),
@@ -127,6 +128,8 @@ def classify_debt_policy(
             "debt_check": True,
             "zero_debt_allowed": False,
             "keep_current_gate": bool(block.get("keep_current_gate", True)),
+            "interest_coverage": True,
+            "interest_basis": "ebitda",
         }
 
     utilities = rules.get("utilities") or {}
@@ -139,18 +142,28 @@ def classify_debt_policy(
                 "kind": "utilities_merchant",
                 "debt_check": True,
                 "zero_debt_allowed": False,
+                "interest_coverage": True,
+                "interest_basis": "ebitda",
                 "max_nd_ebitda": float(utilities.get("merchant_max_nd_ebitda", 3.0)),
             }
         return {
             "kind": "utilities_regulated",
             "debt_check": True,
             "zero_debt_allowed": False,
+            "interest_coverage": True,
+            "interest_basis": "ebitda",
             "min_ffo_to_debt": float(utilities.get("min_ffo_to_debt", 0.12)),
             "min_rate_base_growth": float(utilities.get("min_rate_base_growth", 0.05)),
         }
 
     if tab_name == "Real Estate":
-        return {"kind": "reit", "debt_check": True, "zero_debt_allowed": False}
+        return {
+            "kind": "reit",
+            "debt_check": True,
+            "zero_debt_allowed": False,
+            "interest_coverage": True,
+            "interest_basis": "ebitda",
+        }
     if _in(cluster_name, (rules.get("homebuilders") or {}).get("clusters")):
         return {"kind": "homebuilder", "debt_check": True, "zero_debt_allowed": False}
     hospitality = rules.get("hospitality") or {}
@@ -162,6 +175,7 @@ def classify_debt_policy(
             "debt_check": True,
             "zero_debt_allowed": False,
             "interest_coverage": True,
+            "interest_basis": "ebitda",
             "max_nd_ebitda": 3.0,
         }
 
@@ -416,13 +430,15 @@ def _add_memo(flags: dict[str, Any], field: str) -> None:
     flags["memo_required_fields"] = fields
 
 
-def _interest_coverage(raw: dict[str, Any], rules: dict[str, Any]) -> str | None:
+def _interest_coverage(
+    raw: dict[str, Any],
+    rules: dict[str, Any],
+    *,
+    basis: str = "ebit",
+) -> str | None:
     block = rules.get("interest_coverage") or {}
     if _is_net_cash(raw) or _low_debt(raw):
         return "N/A"
-    ebit = _num(raw.get("operating_income"))
-    if ebit is None:
-        ebit = _num(raw.get("ebit"))
     interest = _num(raw.get("interest_expense"))
     if interest is None:
         if _num(raw.get("total_debt")) not in (None, 0):
@@ -430,6 +446,18 @@ def _interest_coverage(raw: dict[str, Any], rules: dict[str, Any]) -> str | None
         return None
     if interest <= 0:
         return None
+    if basis == "ebitda":
+        ebitda = _num(raw.get("ebitda"))
+        if ebitda is None:
+            return "missing ebitda"
+        cover = ebitda / interest
+        floor = float(block.get("ebitda_min", 3.0))
+        if cover < floor:
+            return f"ebitda_interest_coverage {cover:.4f} below min {floor:.4f}"
+        return None
+    ebit = _num(raw.get("operating_income"))
+    if ebit is None:
+        ebit = _num(raw.get("ebit"))
     if ebit is None:
         return "missing interest_coverage"
     cover = ebit / interest
@@ -574,7 +602,15 @@ def _apply_midstream_ccorp(
     if funding is None:
         kept.append("missing self_funding_2y")
     elif funding < 0:
-        kept.append(f"self_funding_2y {funding:.4f} below min 0.0000")
+        leverage_now = _num(raw.get("net_debt_to_ebitda"))
+        preferred = float(policy.get("preferred_max_nd_ebitda", 4.0))
+        if leverage_now is not None and leverage_now <= preferred + 1e-12:
+            kept.append(
+                f"review self_funding_2y {funding:.4f} below min 0.0000 "
+                f"with net_debt_to_ebitda {leverage_now:.4f}"
+            )
+        else:
+            kept.append(f"self_funding_2y {funding:.4f} below min 0.0000")
     coverage = _num(raw.get("dcf_coverage"))
     memo: list[str] = []
     if coverage is None:
@@ -808,7 +844,11 @@ def enforce_sector_debt(
             updated.append(reason)
 
     if policy.get("interest_coverage"):
-        coverage = _interest_coverage(raw, rules)
+        coverage = _interest_coverage(
+            raw,
+            rules,
+            basis=str(policy.get("interest_basis") or "ebit"),
+        )
         if coverage == "N/A":
             flags["interest_coverage"] = "N/A"
         elif coverage:

@@ -1518,7 +1518,7 @@ class TestScreenOutcomesAndProxies:
 
         covered = run_numeric_screen(
             ["WMB"],
-            lambda ticker: {**_good(leverage=4.0), "self_funding_2y": -1.0},
+            lambda ticker: {**_good(leverage=4.2), "self_funding_2y": -1.0},
             sectors={"WMB": "midstream"},
             config=_cfg(),
             as_of="2026-01-01",
@@ -1987,6 +1987,7 @@ class TestDebtCet1AndProxyReview:
                     "CashAndCashEquivalentsAtCarryingValue": _xbrl_series([(2025, 5.0)], instant=True),
                     "Assets": _xbrl_series([(2025, 200.0)], instant=True),
                     "LongTermDebtNoncurrent": _xbrl_series([(2025, 20.0)], instant=True),
+                    "InterestExpense": _xbrl_series([(2025, 2.0)]),
                     "WeightedAverageNumberOfDilutedSharesOutstanding": _xbrl_series(
                         [(2022, 1.0), (2025, 1.0)], unit="shares"
                     ),
@@ -1999,7 +2000,7 @@ class TestDebtCet1AndProxyReview:
 
         def provider(ticker: str) -> dict:
             if ticker == "PLD":
-                return parsed
+                return {**parsed, "ebitda": parsed.get("ebitda") or 100.0, "interest_expense": parsed.get("interest_expense") or 10.0}
             if ticker == "NEM":
                 return _good()
             if ticker == "NEAR":
@@ -2045,7 +2046,7 @@ class TestDebtCet1AndProxyReview:
         hard_cover = run_numeric_screen(
             ["WMB"],
             lambda ticker: {
-                **_good(leverage=4.0),
+                **_good(leverage=4.2),
                 "self_funding_2y": -1.0,
             },
             sectors={"WMB": "midstream"},
@@ -2691,24 +2692,32 @@ class TestSectorDebtRules:
                     "ffo_to_debt": 0.13,
                     "net_debt_to_ebitda": 6.0,
                     "total_debt": 100.0,
+                    "ebitda": 40.0,
+                    "interest_expense": 10.0,
                 },
                 "PCG": {
                     "rate_base_growth": 0.06,
                     "eps_growth": 0.04,
                     "ffo_to_debt": 0.09,
                     "total_debt": 100.0,
+                    "ebitda": 40.0,
+                    "interest_expense": 10.0,
                 },
                 "VST": {
                     "rate_base_growth": 0.06,
                     "eps_growth": 0.05,
                     "net_debt_to_ebitda": 2.5,
                     "total_debt": 50.0,
+                    "ebitda": 30.0,
+                    "interest_expense": 5.0,
                 },
                 "CEG": {
                     "rate_base_growth": 0.06,
                     "eps_growth": 0.05,
                     "net_debt_to_ebitda": 3.4,
                     "total_debt": 50.0,
+                    "ebitda": 30.0,
+                    "interest_expense": 5.0,
                 },
                 "IMNM": {
                     **_good(sbc_fcf=-5, roic=0.01, leverage=9),
@@ -2744,6 +2753,7 @@ class TestSectorDebtRules:
                 "total_debt": 100.0,
                 "interest_expense": 2.0,
                 "operating_income": 20.0,
+                "ebitda": 40.0,
             },
             config=_cfg(),
             as_of="2026-12-18",
@@ -2898,4 +2908,146 @@ class TestSectorDebtRules:
         assert by_ticker["LNG"].outcome == "fail"
         assert any("0.0700" in reason for reason in by_ticker["LNG"].reasons)
         assert by_ticker["LNG"].extra["midstream_ccorp"] is True
+
+
+def _merge_series(base: dict, **tags) -> dict:
+    facts = {"facts": {"us-gaap": dict(base["facts"]["us-gaap"])}}
+    facts["facts"]["us-gaap"].update(tags)
+    return facts
+
+
+@pytest.mark.unit
+class TestInputPeriodsAndCoverageRules:
+    def test_newer_capex_and_sbc_tags_keep_fcf_current(self):
+        from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
+
+        facts = _healthy_facts(
+            PaymentsToAcquireProductiveAssets=_xbrl_series([(2018, 16.0)]),
+            PaymentsToAcquireOtherProductiveAssets=_xbrl_series([(2025, 17.0)]),
+            ShareBasedCompensation=_xbrl_series([(2016, 0.4)]),
+            EmployeeStockOwnershipPlanESOPCompensationExpense=_xbrl_series([(2025, 0.7)]),
+        )
+        # Drop the default current PPE and SBC tags so the retired ones are the old path.
+        facts["facts"]["us-gaap"].pop("PaymentsToAcquirePropertyPlantAndEquipment", None)
+        parsed = parse_companyfacts(facts, as_of="2026-12-18")
+        assert parsed["period_ends"]["capex"] == "2025-12-31"
+        assert parsed["capex"] == pytest.approx(17.0)
+        assert parsed["period_ends"]["stock_based_compensation"] == "2025-12-31"
+        assert parsed["stock_based_compensation"] == pytest.approx(0.7)
+        assert parsed["period_ends"]["sbc_adjusted_fcf"] == "2025-12-31"
+
+    def test_newer_depreciation_tag_does_not_leave_ebitda_in_2019(self):
+        from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
+
+        facts = _healthy_facts(
+            DepreciationDepletionAndAmortization=_xbrl_series([(2019, 10.0)]),
+            DepreciationAmortizationAndAccretionNet=_xbrl_series([(2025, 14.0)]),
+            LongTermDebtNoncurrent=_xbrl_series([(2025, 40.0)], instant=True),
+            InterestExpense=_xbrl_series([(2025, 2.0)]),
+        )
+        parsed = parse_companyfacts(facts, as_of="2026-12-18")
+        assert parsed["period_ends"]["depreciation"] == "2025-12-31"
+        assert parsed["ebitda"] == pytest.approx(94.0)
+        assert parsed["period_ends"]["ebitda"] == "2025-12-31"
+        assert parsed["period_ends"]["net_debt_to_ebitda"] == "2025-12-31"
+
+    def test_fcf_conversion_uses_the_shared_fiscal_year(self):
+        from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
+
+        facts = _healthy_facts(
+            NetCashProvidedByUsedInOperatingActivities=_xbrl_series([(2024, 80.0), (2025, 100.0)]),
+            PaymentsToAcquirePropertyPlantAndEquipment=_xbrl_series([(2024, 10.0), (2025, 20.0)]),
+            ShareBasedCompensation=_xbrl_series([(2024, 5.0), (2025, 10.0)]),
+            NetIncomeLoss=_xbrl_series([(2024, 200.0)]),
+        )
+        parsed = parse_companyfacts(facts, as_of="2026-12-18")
+        # 2025 has FCF inputs but no net income, so conversion is not 2025 FCF / 2024 NI.
+        assert parsed["period_ends"]["sbc_adjusted_fcf"] == "2025-12-31"
+        assert parsed["sbc_adjusted_fcf"] == pytest.approx(70.0)
+        assert parsed["fcf_conversion"] is None
+        assert "fcf_conversion" not in parsed["period_ends"]
+
+    def test_negative_earnings_use_fcf_margin_above_zero(self):
+        from tradingagents.dataflows.sec_companyfacts import (
+            MIN_SBC_ADJUSTED_FCF_MARGIN,
+            parse_companyfacts,
+        )
+
+        assert MIN_SBC_ADJUSTED_FCF_MARGIN == 0.0
+        facts = _healthy_facts(
+            NetIncomeLoss=_xbrl_series([(2025, -5.0)]),
+            Revenues=_xbrl_series([(2025, 100.0)]),
+            NetCashProvidedByUsedInOperatingActivities=_xbrl_series([(2025, 40.0)]),
+            PaymentsToAcquirePropertyPlantAndEquipment=_xbrl_series([(2025, 10.0)]),
+            ShareBasedCompensation=_xbrl_series([(2025, 5.0)]),
+        )
+        parsed = parse_companyfacts(facts, as_of="2026-12-18")
+        assert parsed["fcf_quality_basis"] == "sbc_adjusted_fcf_margin"
+        assert parsed["sbc_adjusted_fcf_margin"] == pytest.approx(0.25)
+        assert parsed["fcf_conversion"] is None
+        screened = run_numeric_screen(
+            ["CRWD"],
+            lambda ticker: parsed,
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        reasons = " ".join(screened.all_rows()[0].reasons)
+        assert "fcf_conversion" not in reasons
+
+    def test_ebitda_interest_and_self_funding_deficit_split(self):
+        covered = run_numeric_screen(
+            ["VZ", "FAST"],
+            lambda ticker: {
+                "VZ": {
+                    **_good(),
+                    "total_debt": 100.0,
+                    "cash": 10.0,
+                    "assets": 400.0,
+                    "ebitda": 20.0,
+                    "interest_expense": 10.0,
+                    "operating_income": 20.0,
+                },
+                "FAST": _debt_base(operating_income=20.0, interest_expense=10.0, ebitda=80.0),
+            }[ticker],
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        by_ticker = {row.ticker: row for row in covered.all_rows()}
+        assert any("ebitda_interest_coverage" in reason for reason in by_ticker["VZ"].reasons)
+        assert any("interest_coverage" in reason and "ebitda_interest" not in reason for reason in by_ticker["FAST"].reasons)
+
+        review = run_numeric_screen(
+            ["WMB"],
+            lambda ticker: {
+                **_good(leverage=3.5, roic=0.08),
+                "self_funding_2y": -1.0,
+                "total_debt": 100.0,
+                "cash": 10.0,
+                "ebitda": 40.0,
+                "interest_expense": 5.0,
+                "operating_income": 30.0,
+            },
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        assert review.review[0].outcome == "review"
+        assert review.review[0].reasons[0].startswith("review self_funding_2y")
+
+        failed = run_numeric_screen(
+            ["KMI"],
+            lambda ticker: {
+                **_good(leverage=4.2, roic=0.08),
+                "self_funding_2y": -1.0,
+                "total_debt": 100.0,
+                "cash": 10.0,
+                "ebitda": 40.0,
+                "interest_expense": 5.0,
+                "operating_income": 30.0,
+            },
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        assert failed.rejected[0].outcome == "fail"
+        assert "self_funding_2y" in failed.rejected[0].reasons[0]
+        assert not failed.rejected[0].reasons[0].startswith("review")
 
