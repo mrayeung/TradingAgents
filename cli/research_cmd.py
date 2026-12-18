@@ -17,6 +17,7 @@ from tradingagents.research.numeric_screen import (
     sector_outcome_counts,
     sector_rank_score,
 )
+from tradingagents.research.sector_kpis import format_kpi_detail
 from tradingagents.research.tiers import select_tier2, tier2_top_n
 from tradingagents.research.universe import append_universe_row, load_universe, universe_path
 
@@ -50,6 +51,9 @@ def format_dry_run(result: ScreenResult, *, source: str, timing: dict | None = N
         detail = "" if row.passed else "; ".join(row.reasons)
         if sector == "financials":
             detail = _bank_detail(row, detail)
+        kpi_detail = format_kpi_detail(row.extra)
+        if kpi_detail:
+            detail = f"{detail} {kpi_detail}".strip()
         lines.append(f"{row.ticker:<12}{sector:<14}{status:<8}{yield_text:>10}  {detail}")
     lines.append(
         f"passed {len(result.passed)}  failed {len(result.rejected)}  "
@@ -88,6 +92,16 @@ def format_dry_run(result: ScreenResult, *, source: str, timing: dict | None = N
             "tier2: "
             + ", ".join(f"{item['ticker']}[{'+'.join(item['reasons'])}]" for item in promoted)
         )
+    from collections import Counter
+
+    tier1_tabs = Counter(
+        str((row.extra or {}).get("universe_tab") or row.sector or "industrial")
+        for row in result.passed
+    )
+    tier2_tabs = Counter(str(item.get("tab") or "unset") for item in promoted)
+    lines.append("tier counts by tab:")
+    for tab in sorted(set(tier1_tabs) | set(tier2_tabs)):
+        lines.append(f"  {tab}: tier1 {tier1_tabs[tab]}  tier2 {tier2_tabs[tab]}")
     from tradingagents.dataflows.eodhd import eodhd_stats
 
     stats = eodhd_stats()

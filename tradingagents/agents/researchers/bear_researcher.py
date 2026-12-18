@@ -22,6 +22,9 @@ def create_bear_researcher(llm):
         fundamentals_report = state["fundamentals_report"]
         valuation_report = state.get("valuation_report", "")
         instrument_context = get_instrument_context_from_state(state)
+        from tradingagents.research.sector_kpis import format_sector_kpi_prompt
+
+        sector_block = format_sector_kpi_prompt(state.get("source_fundamentals"))
         asset_type = state.get("asset_type", "stock")
         target_label = "stock" if asset_type == "stock" else "asset"
         fundamentals_label = (
@@ -54,6 +57,7 @@ Conversation history of the debate: {history}
 Last bull argument: {current_response}
 Use this information to deliver a compelling bear argument, refute the bull's claims, and engage in a dynamic debate that demonstrates the risks and weaknesses of investing in the {target_label}.
 
+{sector_block}
 STRICT OUTPUT RULES: Do NOT open with filler phrases ("Certainly", "Of course", "Great question", "Sure", "Absolutely"). Begin immediately with your first substantive argument. Do NOT concede the bull's position or agree with opposing points. You are an advocate, not a mediator.
 """ + get_language_instruction()
 

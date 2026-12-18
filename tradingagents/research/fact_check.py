@@ -35,6 +35,13 @@ _LABELS: tuple[tuple[str, str], ...] = (
     ("implied odds", "implied_odds"),
     ("fair value", "fair_value"),
     ("fair-value", "fair_value"),
+    ("inventory days", "inventory_days"),
+    ("gmroi", "gmroi"),
+    ("nii/assets", "nii_to_assets"),
+    ("nii / assets", "nii_to_assets"),
+    ("rpo growth", "rpo_growth"),
+    ("capex/revenue", "capex_to_revenue"),
+    ("capex / revenue", "capex_to_revenue"),
     ("cet-1", "cet1"),
     ("cet1", "cet1"),
 )
@@ -67,16 +74,23 @@ class FactCheck:
     mismatches: list[FactMismatch] = field(default_factory=list)
     checked: list[dict[str, Any]] = field(default_factory=list)
     missing_required: list[str] = field(default_factory=list)
+    citation_failures: list[str] = field(default_factory=list)
     note: str = ""
 
     @property
     def ok(self) -> bool:
-        return not self.mismatches and not self.missing_required
+        return not self.mismatches and not self.missing_required and not self.citation_failures
 
     def as_text(self) -> str:
-        if self.note and not self.checked and not self.mismatches and not self.missing_required:
+        if (
+            self.note
+            and not self.checked
+            and not self.mismatches
+            and not self.missing_required
+            and not self.citation_failures
+        ):
             return self.note
-        if not self.mismatches and not self.missing_required:
+        if not self.mismatches and not self.missing_required and not self.citation_failures:
             return f"Fact check passed ({len(self.checked)} cited figure(s) matched source data)."
         lines = []
         if self.mismatches:
@@ -90,6 +104,10 @@ class FactCheck:
             lines.append(
                 "Fact check missing required memo fields: " + ", ".join(self.missing_required)
             )
+        if self.citation_failures:
+            lines.append(
+                "Fact check missing filing citations: " + ", ".join(self.citation_failures)
+            )
         return "\n".join(lines)
 
     def as_dict(self) -> dict[str, Any]:
@@ -98,6 +116,7 @@ class FactCheck:
             "mismatches": [item.as_dict() for item in self.mismatches],
             "checked": list(self.checked),
             "missing_required": list(self.missing_required),
+            "citation_failures": list(self.citation_failures),
             "note": self.note,
         }
 
@@ -269,6 +288,9 @@ def fact_check_memo(
                         context=context,
                     )
                 )
+    from tradingagents.research.sector_kpis import memo_citation_failures
+
+    result.citation_failures = memo_citation_failures(memo, source.get("memo_kpis") or [])
     return result
 
 

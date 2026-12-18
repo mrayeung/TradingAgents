@@ -45,6 +45,7 @@ from tradingagents.research.sector_debt import (
     enforce_sector_debt,
     load_sector_debt_rules,
 )
+from tradingagents.research.sector_kpis import attach_sector_kpis
 from tradingagents.research.universe import include_operating_leases_for, resolve_universe_inputs
 
 MetricProvider = Callable[[str], dict | None]
@@ -635,7 +636,22 @@ def _is_pre_revenue(metrics: dict[str, Any], catalyst: bool, as_of: date) -> boo
     return revenue is None or revenue <= 0
 
 
-MANUAL_COVERAGE_TICKERS = frozenset({"DE", "FWONK", "RCI", "LNVGY"})
+MANUAL_COVERAGE_TICKERS = frozenset({
+    "DE",
+    "FWONK",
+    "RCI",
+    "LNVGY",
+    "SKHY",
+    "NBIS",
+    "ECO",
+    "NOK",
+    "SAP",
+    "ONON",
+    "MFG",
+    "BBD",
+    "SBLK",
+    "ARM",
+})
 _CORPORATE_DEBT_FLAGS = (
     "debt_line_discontinued",
     "debt_tag_partial",
@@ -759,6 +775,17 @@ def run_numeric_screen(
         if meta is not None and meta.is_royalty_name() and raw.get("royalty") is not False:
             raw = dict(raw)
             raw["royalty"] = True
+        if meta is not None:
+            group_basket, group_cluster, group_tab = meta.basket, meta.cluster, meta.tab
+        else:
+            group_basket, group_cluster, group_tab = basket, None, None
+        raw = attach_sector_kpis(
+            raw,
+            basket=group_basket,
+            cluster=group_cluster,
+            tab=group_tab,
+            as_of=day,
+        )
         manual = sector_map.get(symbol)
         if manual:
             sector = _normalize_sector(manual)
@@ -856,6 +883,8 @@ def run_numeric_screen(
             outcome = "excluded"
         if outcome == "data_gap" and reasons and all(_is_price_only_reason(reason) for reason in reasons):
             extra["price_only_data_gap"] = True
+        if group_tab:
+            extra["universe_tab"] = group_tab
         row = ScreenRow(
             ticker=symbol,
             passed=outcome == "pass",

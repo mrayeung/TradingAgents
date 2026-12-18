@@ -18,7 +18,6 @@ from tradingagents.llm_clients.agent_models import load_spec, spec_path
 from tradingagents.research.numeric_screen import (
     ScreenResult,
     ScreenRow,
-    rank_passes_by_sector,
     run_numeric_screen,
     sector_rank_score,
 )
@@ -107,7 +106,7 @@ def select_tier2(
     reasons: dict[str, list[str]] = {}
     rows = {row.ticker: row for row in passed if row.outcome == "pass"}
 
-    for _sector, ordered in rank_passes_by_sector(passed):
+    for _tab, ordered in rank_passes_by_tab(passed):
         for row in ordered[:limit]:
             reasons.setdefault(row.ticker, []).append(PROMOTION_TOP_N)
 
@@ -122,11 +121,53 @@ def select_tier2(
         row = rows[ticker]
         promoted.append({
             "ticker": ticker,
+            "tab": universe_tab(row),
             "sector": row.sector or "industrial",
             "score": sector_rank_score(row),
             "reasons": list(dict.fromkeys(reasons[ticker])),
         })
     return promoted
+
+
+def universe_tab(row: ScreenRow) -> str:
+    """Universe ``tab`` when the screen stored it, otherwise the screen sector."""
+    tab = str((row.extra or {}).get("universe_tab") or "").strip()
+    return tab or (row.sector or "industrial")
+
+
+def rank_passes_by_tab(rows: list[ScreenRow]) -> list[tuple[str, list[ScreenRow]]]:
+    """Rank passing names inside each universe tab. Higher score first.
+
+    A tab whose passers are all financials ranks on the bank multiple,
+    where a lower score is cheaper.
+    """
+    groups: dict[str, list[ScreenRow]] = {}
+    for row in rows:
+        if row.outcome != "pass":
+            continue
+        groups.setdefault(universe_tab(row), []).append(row)
+    ranked = []
+    for tab in sorted(groups):
+        pool = groups[tab]
+        financials = bool(pool) and all((row.sector or "") == "financials" for row in pool)
+        if financials:
+            ordered = sorted(
+                pool,
+                key=lambda row: (
+                    sector_rank_score(row) if sector_rank_score(row) is not None else float("inf"),
+                    row.ticker,
+                ),
+            )
+        else:
+            ordered = sorted(
+                pool,
+                key=lambda row: (
+                    -(sector_rank_score(row) if sector_rank_score(row) is not None else float("-inf")),
+                    row.ticker,
+                ),
+            )
+        ranked.append((tab, ordered))
+    return ranked
 
 
 def _material_change(row: ScreenRow, previous: dict | None, block: dict) -> bool:

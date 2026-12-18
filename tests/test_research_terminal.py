@@ -70,6 +70,16 @@ def _cfg() -> dict:
     return copy.deepcopy(DEFAULT_CONFIG)
 
 
+def _disclose(text: str, *, basket: str, cluster: str, tab: str) -> str:
+    """Mark every memo-sourced KPI not disclosed so fact check can pass."""
+    from tradingagents.research.sector_kpis import memo_kpi_items, resolve_kpi_group
+
+    group = resolve_kpi_group(basket=basket, cluster=cluster, tab=tab).group
+    lines = [text]
+    lines.extend(f"{item}: not disclosed" for item in memo_kpi_items(group))
+    return "\n".join(lines)
+
+
 def _good(
     fcf=0.08,
     roic=0.18,
@@ -924,7 +934,7 @@ class TestUniverseFile:
     def test_seed_file_has_the_master_columns_and_rows(self):
         path = universe_path(_cfg())
         rows = load_universe(path)
-        assert len(rows) == 449
+        assert len(rows) == 496
         tickers = [row.ticker for row in rows]
         assert len(tickers) == len(set(tickers))
         by_ticker = {row.ticker: row for row in rows}
@@ -962,8 +972,11 @@ class TestUniverseFile:
         cfg["universe_file"] = str(path)
         cfg["batch_pm"]["speculative_sleeve_cap"] = 0.34
         memos = {
-            ticker: {"ticker": ticker, "rating": "Buy", "text": "ROIC is 18%."}
-            for ticker in ("AAA", "BBB", "CCC", "B2A", "B2B")
+            "AAA": {"ticker": "AAA", "rating": "Buy", "text": _disclose("ROIC is 18%.", basket="1", cluster="Semis", tab="Technology")},
+            "BBB": {"ticker": "BBB", "rating": "Buy", "text": _disclose("ROIC is 18%.", basket="1", cluster="Semis", tab="Technology")},
+            "CCC": {"ticker": "CCC", "rating": "Buy", "text": _disclose("ROIC is 18%.", basket="1", cluster="Semis", tab="Technology")},
+            "B2A": {"ticker": "B2A", "rating": "Buy", "text": _disclose("ROIC is 18%.", basket="2", cluster="Fuel", tab="Nuclear & Rare Earth")},
+            "B2B": {"ticker": "B2B", "rating": "Buy", "text": _disclose("ROIC is 18%.", basket="2", cluster="Materials", tab="Nuclear & Rare Earth")},
         }
         result = run_research_batch(
             None,
@@ -1000,7 +1013,15 @@ class TestUniverseFile:
                 status="Candidate",
                 basket="1",
                 metrics=_good(),
-                memo={"rating": "Buy", "text": "ROIC is 18%. FCF yield is 8%."},
+                memo={
+                    "rating": "Buy",
+                    "text": _disclose(
+                        "ROIC is 18%. FCF yield is 8%.",
+                        basket="1",
+                        cluster="Semis",
+                        tab="Technology",
+                    ),
+                },
                 append=True,
                 as_of="2026-04-01",
             )
@@ -1120,12 +1141,12 @@ class TestUniverseSectorMap:
                 "commodities",
             }
         assert counts == {
-            "industrial": 342,
-            "financials": 56,
+            "industrial": 381,
+            "financials": 62,
             "utilities": 8,
-            "reits": 10,
+            "reits": 11,
             "midstream": 5,
-            "commodities": 28,
+            "commodities": 29,
         }
         assert screen_sector_for("Energy", "Integrated majors") is None
         assert screen_sector_for("Energy", "Midstream") == "midstream"

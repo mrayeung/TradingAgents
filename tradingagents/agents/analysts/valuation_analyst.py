@@ -26,7 +26,19 @@ def create_valuation_analyst(llm):
 
         tools = [get_valuation_metrics, get_peer_comparables]
 
-        system_message = f"""You are a sell-side equity research analyst specializing in fundamental valuation.
+        from tradingagents.research.sector_kpis import format_valuation_stage
+
+        framework = format_valuation_stage(state.get("source_fundamentals"))
+        framework_prefix = ""
+        if framework:
+            framework_prefix = (
+                "The resolved sector KPI group fixes the valuation framework. "
+                "Select, execute, and write up that framework. "
+                "Do not replace it with a generic DCF when the framework says otherwise.\n\n"
+                f"{framework}\n\n"
+            )
+
+        system_message = framework_prefix + f"""You are a sell-side equity research analyst specializing in fundamental valuation.
 
 The company is {ticker}. The analysis date is {trade_date}. Treat that date as 'now'.
 Continue from the conversation in the messages, including prior tool calls and tool results.

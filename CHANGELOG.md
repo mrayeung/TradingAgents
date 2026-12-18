@@ -100,6 +100,17 @@ Breaking changes within the 0.x line are called out explicitly.
   net debt/EBITDA of at most 4.5x, and a two-year self-funding average.
   DCF coverage is memo-only. `MPC` is recorded as the C-corp proxy for `MPLX`.
 
+- **Sector KPI groups.** `config/sector_kpis.yaml` resolves each universe
+  name in order: Basket 2 to `biotech_basket2` only for Healthcare and
+  Catalysts, then `tab_cluster_map`, `cluster_map`, `tab_map`, and
+  `baseline`. The screen computes that group's EDGAR KPIs from companyfacts
+  (newest annual tag, 18-month staleness, tag / period / unit / FX
+  provenance) and the dry-run prints the group. Memo prompts carry the
+  group's KPIs, rerating drivers, red flags, and those values.
+  Memo-sourced lines must cite a filing or reconciliation table, or say
+  `not disclosed`. The valuation stage runs the group's `valuation_model`
+  instead of one hard-coded DCF.
+
 - **Sector debt rules and midstream LPs.** Thresholds live in
   `config/sector_debt_rules.yaml`. Tech may carry zero debt. Other sectors
   treat a missing debt tag as a data gap unless the filing reports zero or
