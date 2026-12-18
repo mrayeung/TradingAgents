@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 import yfinance as yf
-from langgraph.prebuilt import ToolNode
 
 # Import the abstract tool methods from agent_utils
 from tradingagents.agents.utils.agent_utils import (
@@ -36,6 +35,7 @@ from tradingagents.agents.utils.valuation_tools import (
 from tradingagents.dataflows.config import set_config
 from tradingagents.dataflows.utils import safe_ticker_component
 from tradingagents.default_config import DEFAULT_CONFIG
+from tradingagents.graph.tool_logging import LoggingToolNode
 from tradingagents.llm_clients import create_llm_client
 from tradingagents.llm_clients.agent_models import AgentLLMFactory
 from tradingagents.reporting import write_report_tree
@@ -202,9 +202,12 @@ class TradingAgentsGraph:
         self.tool_nodes = self._create_tool_nodes()
 
         # Initialize components
+        guards = self.config.get("agent_guardrails") or {}
         self.conditional_logic = ConditionalLogic(
             max_debate_rounds=self.config["max_debate_rounds"],
             max_risk_discuss_rounds=self.config["max_risk_discuss_rounds"],
+            max_tool_calls=int(guards.get("max_tool_calls", 10)),
+            max_identical_tool_calls=int(guards.get("max_identical_tool_calls", 3)),
         )
         self.graph_setup = GraphSetup(
             self.quick_thinking_llm,
@@ -309,10 +312,10 @@ class TradingAgentsGraph:
 
         return kwargs
 
-    def _create_tool_nodes(self) -> dict[str, ToolNode]:
+    def _create_tool_nodes(self) -> dict[str, LoggingToolNode]:
         """Create tool nodes for different data sources using abstract methods."""
         return {
-            "market": ToolNode(
+            "market": LoggingToolNode(
                 [
                     # Core stock data tools
                     get_stock_data,
@@ -324,7 +327,7 @@ class TradingAgentsGraph:
                     get_verified_market_snapshot,
                 ]
             ),
-            "market_technician": ToolNode(
+            "market_technician": LoggingToolNode(
                 [
                     # Same price/indicator tools; the analyst focuses on macro/
                     # breadth/intermarket/volume structure rather than the indicator sweep.
@@ -332,13 +335,13 @@ class TradingAgentsGraph:
                     get_indicators,
                 ]
             ),
-            "social": ToolNode(
+            "social": LoggingToolNode(
                 [
                     # News tools for social media analysis
                     get_news,
                 ]
             ),
-            "news": ToolNode(
+            "news": LoggingToolNode(
                 [
                     # News and insider information
                     get_news,
@@ -348,7 +351,7 @@ class TradingAgentsGraph:
                     get_prediction_markets,
                 ]
             ),
-            "fundamentals": ToolNode(
+            "fundamentals": LoggingToolNode(
                 [
                     # Fundamental analysis tools
                     get_fundamentals,
@@ -357,7 +360,7 @@ class TradingAgentsGraph:
                     get_income_statement,
                 ]
             ),
-            "valuation": ToolNode([get_valuation_metrics, get_peer_comparables]),
+            "valuation": LoggingToolNode([get_valuation_metrics, get_peer_comparables]),
         }
 
     def _resolve_benchmark(self, ticker: str) -> str:

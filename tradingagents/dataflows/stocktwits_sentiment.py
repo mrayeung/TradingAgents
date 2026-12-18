@@ -17,6 +17,8 @@ from datetime import datetime, timedelta
 
 import requests
 
+from tradingagents.runtime.retry_policy import call_with_retry, raise_if_retryable
+
 logger = logging.getLogger(__name__)
 
 _BASE_URL = "https://api.stocktwits.com/api/2/streams/symbol/{ticker}.json"
@@ -35,7 +37,12 @@ def _fetch_messages(ticker: str) -> list:
     """Fetch the latest 30 StockTwits messages for a ticker."""
     url = _BASE_URL.format(ticker=ticker)
     try:
-        resp = requests.get(url, timeout=_TIMEOUT)
+        def attempt():
+            resp = requests.get(url, timeout=_TIMEOUT)
+            raise_if_retryable(resp)
+            return resp
+
+        resp = call_with_retry(attempt)
         if resp.status_code == 429:
             raise StockTwitsUnavailableError(f"StockTwits rate limited for {ticker}")
         if resp.status_code == 404:

@@ -35,6 +35,7 @@ from tradingagents.research.flags import (
     resolve_selected_analysts,
     use_parallel_analysts,
 )
+from tradingagents.runtime.guardrails import bind_node
 
 from .analyst_execution import build_analyst_execution_plan
 from .conditional_logic import ConditionalLogic
@@ -179,8 +180,11 @@ class GraphSetup:
         # Per-ticker Quant HMM. Off in the research terminal: the batch cash
         # overlay owns the regime, and this node would otherwise gate a name
         # on READY. The node factory stays above for the per-ticker path.
+        def _node(name, fn):
+            return bind_node(name, fn, config)
+
         if quant_on:
-            workflow.add_node("Quantitative Analyst", create_quantitative_analyst())
+            workflow.add_node("Quantitative Analyst", _node("quantitative_analyst", create_quantitative_analyst()))
 
         if parallel_analysts:
             # Parallel Analyst Manager. Off unless agents.parallel_analyst_manager
@@ -190,43 +194,45 @@ class GraphSetup:
                 analyst_factories=analyst_factories,
                 tool_nodes=self.tool_nodes,
             )
-            workflow.add_node("Parallel Analysts", parallel_node)
+            workflow.add_node("Parallel Analysts", _node("parallel_analysts", parallel_node))
             analyst_head = "Parallel Analysts"
             analyst_tail = "Parallel Analysts"
         else:
             for spec in plan.specs:
-                workflow.add_node(spec.agent_node, analyst_factories[spec.key]())
+                workflow.add_node(spec.agent_node, _node(spec.key, analyst_factories[spec.key]()))
                 workflow.add_node(spec.clear_node, create_msg_delete())
-                workflow.add_node(spec.tool_node, self.tool_nodes[spec.key])
+                workflow.add_node(spec.tool_node, _node(spec.key, self.tool_nodes[spec.key]))
             analyst_head = plan.specs[0].agent_node
             analyst_tail = plan.specs[-1].clear_node
 
         if bull_on:
-            workflow.add_node("Bull Researcher", bull_researcher_node)
+            workflow.add_node("Bull Researcher", _node("bull_researcher", bull_researcher_node))
         if bear_on:
-            workflow.add_node("Bear Researcher", bear_researcher_node)
+            workflow.add_node("Bear Researcher", _node("bear_researcher", bear_researcher_node))
         if agent_enabled(config, "research_manager"):
-            workflow.add_node("Research Manager", research_manager_node)
+            workflow.add_node("Research Manager", _node("research_manager", research_manager_node))
         else:
             # Debate routing still names this node. A disabled manager passes
             # the state through; the factory above is unchanged.
             workflow.add_node("Research Manager", _bypass_node)
 
         if trader_on:
-            workflow.add_node("Trader", trader_node)
+            workflow.add_node("Trader", _node("trader", trader_node))
         if trader_on and debate_mode == "3" and neutral_on:
-            workflow.add_node("Neutral Analyst", neutral_analyst)
+            workflow.add_node("Neutral Analyst", _node("neutral_debator", neutral_analyst))
         elif trader_on and debate_mode != "3":
             if aggressive_on:
-                workflow.add_node("Aggressive Analyst", aggressive_analyst)
+                workflow.add_node("Aggressive Analyst", _node("aggressive_debator", aggressive_analyst))
             if conservative_on:
-                workflow.add_node("Conservative Analyst", conservative_analyst)
+                workflow.add_node(
+                    "Conservative Analyst", _node("conservative_debator", conservative_analyst)
+                )
             if neutral_on:
-                workflow.add_node("Neutral Analyst", neutral_analyst)
+                workflow.add_node("Neutral Analyst", _node("neutral_debator", neutral_analyst))
         if pm_on:
-            workflow.add_node("Portfolio Manager", portfolio_manager_node)
+            workflow.add_node("Portfolio Manager", _node("portfolio_manager", portfolio_manager_node))
         if check_on:
-            workflow.add_node("Fact Check", fact_check_node)
+            workflow.add_node("Fact Check", _node("fact_check", fact_check_node))
 
         if quant_on:
             workflow.add_edge(START, "Quantitative Analyst")

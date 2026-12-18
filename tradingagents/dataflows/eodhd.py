@@ -18,6 +18,8 @@ from typing import Any
 
 import requests
 
+from tradingagents.runtime.retry_policy import call_with_retry, raise_if_retryable
+
 # EODHD exchange suffixes that already appear on a symbol, or that are a
 # single letter and must not be mistaken for a US class share (BRK.B).
 _EXCHANGE_SUFFIXES = frozenset({
@@ -310,19 +312,25 @@ def fetch_eod_bar(
     _note_call("/eod/")
     if coded.endswith(".FOREX"):
         _note_call(coded, counts_as_call=False)
-    response = client.get(
-        url,
-        params={
-            "api_token": token,
-            "fmt": "json",
-            "period": "d",
-            "order": "d",
-            "from": start.isoformat(),
-            "to": end.isoformat(),
-        },
-        timeout=timeout,
-    )
-    response.raise_for_status()
+
+    def attempt():
+        response = client.get(
+            url,
+            params={
+                "api_token": token,
+                "fmt": "json",
+                "period": "d",
+                "order": "d",
+                "from": start.isoformat(),
+                "to": end.isoformat(),
+            },
+            timeout=timeout,
+        )
+        raise_if_retryable(response)
+        response.raise_for_status()
+        return response
+
+    response = call_with_retry(attempt)
     body = response.json()
     rows = [row for row in body if isinstance(row, dict) and row.get("close") is not None] if isinstance(body, list) else []
     if not rows:
@@ -373,8 +381,14 @@ def fetch_bulk_last_day(
     url = f"{base_url.rstrip('/')}/eod-bulk-last-day/{code}"
     client = session or requests
     _note_call("/eod-bulk-last-day/")
-    response = client.get(url, params={"api_token": token, "fmt": "json"}, timeout=timeout)
-    response.raise_for_status()
+
+    def attempt():
+        response = client.get(url, params={"api_token": token, "fmt": "json"}, timeout=timeout)
+        raise_if_retryable(response)
+        response.raise_for_status()
+        return response
+
+    response = call_with_retry(attempt)
     body = response.json()
     written = 0
     if not isinstance(body, list):

@@ -53,6 +53,16 @@ DESK_AGENTS: tuple[str, ...] = (
     "desk_group_chats",
 )
 
+# Research mode stores these as off (or, for the portfolio manager, on for the
+# batch ranker only). ``terminal_mode="trading_desk"`` turns them on.
+TRADING_DESK_DEFAULT_ON: frozenset[str] = frozenset({
+    "trader",
+    "aggressive_debator",
+    "conservative_debator",
+    "neutral_debator",
+    "portfolio_manager",
+})
+
 # On when the agents block is missing. Desk agents are not in this set.
 RESEARCH_DEFAULT_ON: frozenset[str] = frozenset({
     "fundamentals_analyst",
@@ -97,8 +107,14 @@ def agent_enabled(config: dict | None, name: str) -> bool:
 
     A missing ``agents`` block, or a missing key inside it, uses the
     research-terminal default: the analyst pod and managers are on, and
-    trading-desk agents are off. An explicit boolean always wins.
+    trading-desk agents are off. An explicit boolean wins in research mode.
+
+    ``TERMINAL_MODE=trading_desk`` (and ``terminal_mode="trading_desk"``)
+    turns the trader, the three risk debators, and the portfolio manager
+    on even when the research template still stores them as false.
     """
+    if name in TRADING_DESK_DEFAULT_ON and terminal_mode(config) == "trading_desk":
+        return True
     agents = _block(config, "agents")
     if agents is None or name not in agents:
         return name in RESEARCH_DEFAULT_ON

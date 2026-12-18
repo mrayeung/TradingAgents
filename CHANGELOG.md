@@ -10,6 +10,17 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Shared retry policy and agent guardrails.** LLM and data calls retry
+  only transient HTTP 429 and 500–504, timeouts, and connection errors, with
+  backoff of 1s/2s/4s/8s plus jitter, four attempts, and `Retry-After`.
+  HTTP 400, 401, 402, 403, and 404 fail on the first attempt. Five
+  consecutive transient failures open a circuit breaker. Client SDKs use
+  `llm_max_retries=0`. Each agent stops after 10 tool calls or 3 identical
+  calls, and tool name, arguments, and payload are logged. Valuation keeps
+  `state["messages"]` across tool turns. OpenRouter `reasoning_details` is
+  passed back on the next tool turn. `TERMINAL_MODE=trading_desk` turns on
+  the trader, the three risk debators, and the portfolio manager.
+
 - **Per-input tag freshness and earnings-light FCF.** Capex, SBC, and
   depreciation use the newest candidate tag, and FCF conversion is computed
   only when FCF and net income share a fiscal year. When net income is at

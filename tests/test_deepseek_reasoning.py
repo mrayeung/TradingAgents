@@ -231,9 +231,14 @@ class TestDeepSeekLiveStructuredOutput:
 @pytest.mark.unit
 class TestBaseClassIsolation:
     def test_normalized_does_not_propagate_reasoning_content(self):
-        """The general-purpose NormalizedChatOpenAI must not carry
-        DeepSeek-specific behaviour. Only the subclass does."""
-        assert not hasattr(NormalizedChatOpenAI, "_get_request_payload") or (
-            NormalizedChatOpenAI._get_request_payload
-            is NormalizedChatOpenAI.__bases__[0]._get_request_payload
+        """DeepSeek's reasoning_content stays on the subclass. The base class
+        round-trips OpenRouter reasoning_details instead."""
+        os.environ.setdefault("OPENAI_API_KEY", "placeholder")
+        client = NormalizedChatOpenAI(model="gpt-4o-mini", api_key="placeholder")
+        prior = AIMessage(
+            content="Plan",
+            additional_kwargs={"reasoning_content": "weighed bull case"},
         )
+        payload = client._get_request_payload([prior, HumanMessage(content="next")])
+        assistant = next(m for m in payload["messages"] if m.get("role") == "assistant")
+        assert "reasoning_content" not in assistant

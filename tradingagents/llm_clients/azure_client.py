@@ -3,6 +3,8 @@ from typing import Any
 
 from langchain_openai import AzureChatOpenAI
 
+from tradingagents.runtime.retry_policy import call_with_retry
+
 from .base_client import BaseLLMClient, normalize_content
 
 _PASSTHROUGH_KWARGS = (
@@ -15,7 +17,9 @@ class NormalizedAzureChatOpenAI(AzureChatOpenAI):
     """AzureChatOpenAI with normalized content output."""
 
     def invoke(self, input, config=None, **kwargs):
-        return normalize_content(super().invoke(input, config, **kwargs))
+        return normalize_content(
+            call_with_retry(lambda: super().invoke(input, config, **kwargs))
+        )
 
 
 class AzureOpenAIClient(BaseLLMClient):

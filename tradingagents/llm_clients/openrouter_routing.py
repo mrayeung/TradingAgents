@@ -282,14 +282,20 @@ Fetcher = Callable[[str], Any]
 def http_fetcher(api_key: str, timeout: float = 20.0) -> Fetcher:
     import requests
 
+    from tradingagents.runtime.retry_policy import call_with_retry, raise_if_retryable
+
     def fetch(path: str) -> Any:
-        resp = requests.get(
-            f"{API_BASE}{path}",
-            headers={"Authorization": f"Bearer {api_key}"},
-            timeout=timeout,
-        )
-        resp.raise_for_status()
-        return resp.json()
+        def attempt():
+            resp = requests.get(
+                f"{API_BASE}{path}",
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=timeout,
+            )
+            raise_if_retryable(resp)
+            resp.raise_for_status()
+            return resp
+
+        return call_with_retry(attempt).json()
 
     return fetch
 

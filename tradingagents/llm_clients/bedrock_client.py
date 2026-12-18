@@ -32,7 +32,11 @@ def _bedrock_class():
         """ChatBedrockConverse with normalized (string) content output."""
 
         def invoke(self, input, config=None, **kwargs):
-            return normalize_content(super().invoke(input, config, **kwargs))
+            from tradingagents.runtime.retry_policy import call_with_retry
+
+            return normalize_content(
+                call_with_retry(lambda: super().invoke(input, config, **kwargs))
+            )
 
     _BEDROCK_CLASS = NormalizedChatBedrockConverse
     return _BEDROCK_CLASS

@@ -6,6 +6,8 @@ from io import StringIO
 import pandas as pd
 import requests
 
+from tradingagents.runtime.retry_policy import call_with_retry, raise_if_retryable
+
 from .errors import VendorNotConfiguredError, VendorRateLimitError
 
 API_BASE_URL = "https://www.alphavantage.co/query"
@@ -83,8 +85,13 @@ def _make_api_request(function_name: str, params: dict) -> dict | str:
         # Remove entitlement if it's None or empty
         api_params.pop("entitlement", None)
 
-    response = requests.get(API_BASE_URL, params=api_params, timeout=REQUEST_TIMEOUT)
-    response.raise_for_status()
+    def attempt():
+        response = requests.get(API_BASE_URL, params=api_params, timeout=REQUEST_TIMEOUT)
+        raise_if_retryable(response)
+        response.raise_for_status()
+        return response
+
+    response = call_with_retry(attempt)
 
     response_text = response.text
 

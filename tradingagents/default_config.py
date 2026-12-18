@@ -155,10 +155,9 @@ DEFAULT_CONFIG = _apply_env_overrides({
     # variation on models that honor it; reasoning models largely ignore it
     # and no setting makes LLM output bit-identical across runs (see README).
     "temperature": None,
-    # SDK retry budget forwarded to every provider chat client. None leaves each
-    # provider/SDK at its own default (usually 2). Raise it to ride out bursty
-    # 429 throttling on rate-limited deployments instead of aborting a run (#1091).
-    "llm_max_retries": None,
+    # Client SDK retry budget. 0 so the shared retry policy is the only retry
+    # path. A non-zero value stacks a second retry loop on top of that policy.
+    "llm_max_retries": 0,
 # Maximum output tokens per LLM call. OpenRouter (and similar credit-based
     # providers) reserve credits based on max_tokens upfront — not actual usage.
     # DeepSeek V4 Pro defaults to 65,536 which burns credits 8–10× faster than
@@ -341,6 +340,16 @@ DEFAULT_CONFIG = _apply_env_overrides({
         "head_of_trader_desk": False,
         "parallel_analyst_manager": False,
         "desk_group_chats": False,
+    },
+
+    # Shared by every agent. Retries count toward the timeout and the cost
+    # budget. Identical tool calls are a logic loop and are not retried.
+    "agent_guardrails": {
+        "max_tool_calls": 10,
+        "max_identical_tool_calls": 3,
+        "timeout_s": 180,
+        "cost_budget_usd": 2.0,
+        "usd_per_attempt": 0.0,
     },
 
     # Trading-desk re-entry triggers. Not the analyst tool-call cycle.

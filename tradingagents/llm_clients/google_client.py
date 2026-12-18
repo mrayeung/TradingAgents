@@ -2,6 +2,8 @@ from typing import Any
 
 from langchain_google_genai import ChatGoogleGenerativeAI
 
+from tradingagents.runtime.retry_policy import call_with_retry
+
 from .base_client import BaseLLMClient, normalize_content
 from .validators import validate_model
 
@@ -14,7 +16,9 @@ class NormalizedChatGoogleGenerativeAI(ChatGoogleGenerativeAI):
     """
 
     def invoke(self, input, config=None, **kwargs):
-        return normalize_content(super().invoke(input, config, **kwargs))
+        return normalize_content(
+            call_with_retry(lambda: super().invoke(input, config, **kwargs))
+        )
 
 
 class GoogleClient(BaseLLMClient):

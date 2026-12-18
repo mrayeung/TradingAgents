@@ -7,6 +7,8 @@ from urllib.parse import urlparse
 from langchain_core.messages import AIMessage
 from langchain_openai import ChatOpenAI
 
+from tradingagents.runtime.retry_policy import call_with_retry
+
 from .api_key_env import get_api_key_env
 from .base_client import BaseLLMClient, normalize_content
 from .capabilities import get_capabilities
@@ -33,7 +35,39 @@ class NormalizedChatOpenAI(ChatOpenAI):
     """
 
     def invoke(self, input, config=None, **kwargs):
-        return normalize_content(super().invoke(input, config, **kwargs))
+        return normalize_content(
+            call_with_retry(lambda: super().invoke(input, config, **kwargs))
+        )
+
+    def _get_request_payload(self, input_, *, stop=None, **kwargs):
+        """Re-attach OpenRouter ``reasoning_details`` on later tool turns."""
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        outgoing = payload.get("messages", [])
+        for message_dict, message in zip(outgoing, _input_to_messages(input_), strict=False):
+            if not isinstance(message, AIMessage):
+                continue
+            details = message.additional_kwargs.get("reasoning_details")
+            if details is not None:
+                message_dict["reasoning_details"] = details
+        return payload
+
+    def _create_chat_result(self, response, generation_info=None):
+        """Keep OpenRouter ``reasoning_details`` on the assistant message."""
+        chat_result = super()._create_chat_result(response, generation_info)
+        response_dict = (
+            response
+            if isinstance(response, dict)
+            else response.model_dump(
+                exclude={"choices": {"__all__": {"message": {"parsed"}}}}
+            )
+        )
+        for generation, choice in zip(
+            chat_result.generations, response_dict.get("choices", []), strict=False
+        ):
+            details = choice.get("message", {}).get("reasoning_details")
+            if details is not None:
+                generation.message.additional_kwargs["reasoning_details"] = details
+        return chat_result
 
     def with_structured_output(self, schema, *, method=None, **kwargs):
         caps = get_capabilities(self.model_name)

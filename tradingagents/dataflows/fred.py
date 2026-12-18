@@ -15,6 +15,8 @@ from datetime import datetime, timedelta
 import pytz
 import requests
 
+from tradingagents.runtime.retry_policy import call_with_retry, raise_if_retryable
+
 from .errors import VendorNotConfiguredError
 
 logger = logging.getLogger(__name__)
@@ -135,9 +137,15 @@ def _fred_today() -> str:
 def _request(path: str, params: dict) -> dict:
     """GET a FRED endpoint, surfacing FRED's JSON error body on a bad request."""
     api_params = {**params, "api_key": get_api_key(), "file_type": "json"}
-    response = requests.get(
-        f"{FRED_API_BASE}/{path}", params=api_params, timeout=REQUEST_TIMEOUT
-    )
+
+    def attempt():
+        response = requests.get(
+            f"{FRED_API_BASE}/{path}", params=api_params, timeout=REQUEST_TIMEOUT
+        )
+        raise_if_retryable(response)
+        return response
+
+    response = call_with_retry(attempt)
     # FRED returns 400 with a JSON {"error_message": ...} for unknown series IDs
     # or malformed params; turn that into a clear, actionable error.
     if response.status_code == 400:

@@ -43,14 +43,15 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from langchain_core.messages import HumanMessage
 from langgraph.prebuilt import ToolNode
 
+from tradingagents.runtime.guardrails import activate_agent_budget, tool_loop_stop_reason
+
 from .analyst_execution import AnalystExecutionPlan
 
 logger = logging.getLogger(__name__)
 
-# Safety cap on tool-call iterations per analyst thread.
-# Analyst nodes normally finish within 3–5 tool-call rounds; 20 is a generous
-# upper bound that prevents a runaway tool loop from hanging the whole run.
-_MAX_TOOL_ITERS = 20
+# Safety cap on tool-call iterations per analyst thread. Matches the shared
+# guard of 10 tool calls. Identical repeats are stopped inside the loop.
+_MAX_TOOL_ITERS = 10
 
 # Per-analyst hard timeout in seconds passed to Future.result().
 # 10 minutes is comfortably above the worst-case single-analyst LLM latency.
@@ -93,6 +94,7 @@ def _run_single_analyst(
     # shared AgentState.messages list in the parent graph.
     local_state: dict = {**base_state, "messages": [placeholder]}
     report = ""
+    activate_agent_budget(analyst_label, base_state.get("config") if isinstance(base_state, dict) else None)
 
     for iteration in range(_MAX_TOOL_ITERS):
         # ── LLM call ────────────────────────────────────────────────────────
@@ -113,6 +115,10 @@ def _run_single_analyst(
 
         # ── Check for tool calls ─────────────────────────────────────────────
         last_msg = local_state["messages"][-1]
+        stop = tool_loop_stop_reason(local_state["messages"])
+        if stop:
+            logger.warning("[parallel] %s stopped: %s", analyst_label, stop)
+            break
         if not getattr(last_msg, "tool_calls", None):
             # No pending tool calls — analyst is done.
             logger.debug(
