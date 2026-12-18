@@ -10,6 +10,10 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Tool nodes are invoked, not called.** The per-agent budget wrapper
+  enters a LangGraph `ToolNode` through `invoke`, so `tools_fundamentals`
+  no longer raises `TypeError: LoggingToolNode object is not callable`.
+
 - **LLM invoke retry no longer calls `super()` inside a lambda.** The
   bound parent `invoke` is captured first, in all five chat clients.
   A reported `usage.cost` is added to the agent budget. When that field is

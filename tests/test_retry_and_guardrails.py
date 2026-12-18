@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import logging
 import os
+from typing import Annotated, TypedDict
 
 import httpx
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableLambda
 from langchain_core.tools import tool
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
 from langgraph.runtime import Runtime
 
 from tests.test_research_terminal import _cfg, _graph, _node_ids
@@ -22,6 +25,7 @@ from tradingagents.runtime.guardrails import (
     AgentBudget,
     BudgetExceeded,
     activate_agent_budget,
+    bind_node,
     clear_agent_budget,
 )
 from tradingagents.runtime.retry_policy import (
@@ -426,3 +430,52 @@ def test_normalized_invoke_uses_parent_method_with_http_stubbed():
     assert budget.cost_estimated is False
     assert budget.tokens_used == 4
     assert result.response_metadata["cost_estimated"] is False
+
+
+class _ToolTurn(TypedDict):
+    messages: Annotated[list, add_messages]
+
+
+@pytest.mark.unit
+def test_bind_node_runs_logging_tool_node_through_a_graph(caplog):
+    """A compiled turn must execute LoggingToolNode via invoke, not a call."""
+
+    @tool
+    def ping(q: str) -> str:
+        """Return the argument."""
+        return f"pong:{q}"
+
+    def agent(state):
+        last = state["messages"][-1]
+        if isinstance(last, ToolMessage):
+            return {"messages": [AIMessage(content=f"saw {last.content}")]}
+        return {
+            "messages": [
+                AIMessage(content="", tool_calls=[_tool_call("ping", {"q": "AAPL"}, "t1")])
+            ]
+        }
+
+    def route(state):
+        last = state["messages"][-1]
+        if getattr(last, "tool_calls", None):
+            return "tools"
+        return END
+
+    tools = bind_node(
+        "fundamentals",
+        LoggingToolNode([ping]),
+        {"agent_guardrails": {"timeout_s": 30, "cost_budget_usd": 1.0, "token_budget": 1000}},
+    )
+    graph = StateGraph(_ToolTurn)
+    graph.add_node("agent", agent)
+    graph.add_node("tools", tools)
+    graph.add_edge(START, "agent")
+    graph.add_conditional_edges("agent", route, {"tools": "tools", END: END})
+    graph.add_edge("tools", "agent")
+    with caplog.at_level(logging.INFO, logger="tradingagents.tools"):
+        result = graph.compile().invoke({"messages": [HumanMessage(content="go")]})
+    contents = [message.content for message in result["messages"]]
+    assert "pong:AAPL" in contents
+    assert "saw pong:AAPL" in contents
+    assert "tool_call name=ping" in caplog.text
+    assert "tool_result name=ping payload=pong:AAPL" in caplog.text

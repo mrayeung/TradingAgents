@@ -8,6 +8,7 @@ extra attempts charge that same budget.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import threading
@@ -121,13 +122,31 @@ def clear_agent_budget() -> None:
     _local.agent = None
 
 
+def _takes_config(node) -> bool:
+    try:
+        return "config" in inspect.signature(node).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def bind_node(name: str, node, config: dict | None):
-    """Wrap a graph node so its thread carries that agent's budget."""
+    """Wrap a graph node so its thread carries that agent's budget.
 
-    def wrapped(state, *args, **kwargs):
-        activate_agent_budget(name, config)
-        return node(state, *args, **kwargs)
+    Plain functions are called as functions. A LangGraph ``ToolNode`` is a
+    ``Runnable`` that is not callable, so it has to be entered through
+    ``invoke`` or the graph raises ``TypeError: object is not callable``.
+    The LangGraph ``config`` argument is forwarded when the node accepts it.
+    """
 
+    def wrapped(state, config=None, **kwargs):
+        activate_agent_budget(name, guard_config)
+        if not callable(node) and hasattr(node, "invoke"):
+            return node.invoke(state, config, **kwargs)
+        if _takes_config(node):
+            return node(state, config, **kwargs)
+        return node(state, **kwargs)
+
+    guard_config = config
     wrapped.__name__ = getattr(node, "__name__", name)
     return wrapped
 
