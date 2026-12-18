@@ -66,4 +66,9 @@ def research_memo_addon(state: dict | None, config: dict | None) -> str:
         required = source.get("memo_required_fields") or []
         if source.get("cet1_memo_required") or "cet1" in required:
             parts.append(_CET1_MEMO)
+        from tradingagents.research.sector_kpis import format_sector_kpi_prompt
+
+        sector = format_sector_kpi_prompt(source)
+        if sector:
+            parts.append(sector)
     return "\n\n".join(parts)

@@ -21,6 +21,9 @@ def create_bull_researcher(llm):
         news_report = state["news_report"]
         fundamentals_report = state["fundamentals_report"]
         instrument_context = get_instrument_context_from_state(state)
+        from tradingagents.research.sector_kpis import format_sector_kpi_prompt
+
+        sector_block = format_sector_kpi_prompt(state.get("source_fundamentals"))
         asset_type = state.get("asset_type", "stock")
         target_label = "stock" if asset_type == "stock" else "asset"
         fundamentals_label = (
@@ -50,6 +53,7 @@ Conversation history of the debate: {history}
 Last bear argument: {current_response}
 Use this information to deliver a compelling bull argument, refute the bear's concerns, and engage in a dynamic debate that demonstrates the strengths of the bull position.
 
+{sector_block}
 STRICT OUTPUT RULES: Do NOT open with filler phrases ("Certainly", "Of course", "Great question", "Sure", "Absolutely"). Begin immediately with your first substantive argument. Do NOT concede the bear's position or agree with opposing points. You are an advocate, not a mediator.
 """ + get_language_instruction()
 

@@ -1,7 +1,7 @@
 version: 1
 source: Sector KPIs tab of the 'Healthcare watchlist 2027' Sheet, revision 70 (2026-12-18)
 notes:
-- Spec for the sector KPI layer. Not yet read by code.
+- Spec for the sector KPI layer. Read by tradingagents.research.sector_kpis.
 - 'data_source: ''EDGAR'' items can be computed in the screen; ''memo'' items must be filled by memo agents
   with citations to company filings or reconciliation tables.'
 - Basket 2 names use biotech_basket2 regardless of cluster.

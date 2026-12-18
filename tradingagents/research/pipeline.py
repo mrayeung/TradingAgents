@@ -36,7 +36,23 @@ def _memo_record(
     # Source of truth for cited fundamentals is the screen, not the memo's
     # own echo of them. Drop memo echoes of screen fields if the caller put
     # the same number on the memo — fact check compares the prose.
-    check = fact_check_memo(text, source, config=config)
+    for key in (
+        "memo_kpis",
+        "kpi_group",
+        "kpi_group_rule",
+        "kpis",
+        "valuation_model",
+        "valuation_framework",
+    ):
+        if key in row.extra:
+            source[key] = row.extra[key]
+    for kpi in row.extra.get("kpis") or []:
+        if not isinstance(kpi, dict) or kpi.get("stale"):
+            continue
+        value = kpi.get("value")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            source.setdefault(str(kpi.get("metric")), float(value))
+    check = fact_check_memo(memo if isinstance(memo, dict) else text, source, config=config)
     return {
         "ticker": row.ticker,
         "rating": memo.get("rating"),

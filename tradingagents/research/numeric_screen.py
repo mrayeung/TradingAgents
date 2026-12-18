@@ -43,6 +43,7 @@ from tradingagents.research.sector_debt import (
     enforce_sector_debt,
     load_sector_debt_rules,
 )
+from tradingagents.research.sector_kpis import attach_sector_kpis, sector_stale_reasons
 from tradingagents.research.universe import include_operating_leases_for, resolve_universe_inputs
 
 MetricProvider = Callable[[str], dict | None]
@@ -722,6 +723,17 @@ def run_numeric_screen(
         if meta is not None and meta.is_royalty_name() and raw.get("royalty") is not False:
             raw = dict(raw)
             raw["royalty"] = True
+        if meta is not None:
+            group_basket, group_cluster, group_tab = meta.basket, meta.cluster, meta.tab
+        else:
+            group_basket, group_cluster, group_tab = basket, None, None
+        raw = attach_sector_kpis(
+            raw,
+            basket=group_basket,
+            cluster=group_cluster,
+            tab=group_tab,
+            as_of=day,
+        )
         manual = sector_map.get(symbol)
         if manual:
             sector = _normalize_sector(manual)
@@ -773,6 +785,7 @@ def run_numeric_screen(
                     raw[key] = value
             if memo_fields:
                 raw["memo_required_fields"] = memo_fields
+            reasons.extend(sector_stale_reasons(raw))
         if not raw.get("price_source"):
             raw["price_source"] = "unset"
         extra = {

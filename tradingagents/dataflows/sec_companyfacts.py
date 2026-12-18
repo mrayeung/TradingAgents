@@ -389,13 +389,21 @@ def _points_for_tag(gaap: dict, tag: str, *, unit: str, flow: bool) -> list[tupl
     return points
 
 
-def _winning_points(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool) -> list[tuple[str, float]]:
-    """Series from the candidate tag whose latest annual period is the newest.
+def annual_series(
+    gaap: dict,
+    tags: tuple[str, ...] | list[str],
+    *,
+    unit: str,
+    flow: bool,
+) -> tuple[str | None, list[tuple[str, float]]]:
+    """Winning tag and its annual points.
 
-    Preference order does not decide this. A FY2015 tag listed first loses to
-    a FY2025 tag listed later.
+    The candidate whose latest annual period is the newest wins. Listing a
+    tag first does not prefer it: a FY2015 tag loses to a FY2025 tag later
+    in the list.
     """
     best_end = ""
+    best_tag: str | None = None
     best: list[tuple[str, float]] = []
     for tag in tags:
         points = _points_for_tag(gaap, tag, unit=unit, flow=flow)
@@ -404,7 +412,40 @@ def _winning_points(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool)
         if points[-1][0] > best_end:
             best_end = points[-1][0]
             best = points
-    return best
+            best_tag = tag
+    return best_tag, best
+
+
+def annual_series_preferred(
+    gaap: dict,
+    tags: tuple[str, ...] | list[str],
+    *,
+    unit: str,
+    prefer_flow: bool,
+) -> tuple[str | None, list[tuple[str, float]]]:
+    """Newest annual series across instant and duration facts.
+
+    Balance-sheet concepts prefer instants. Income and cash-flow concepts
+    prefer durations. The other shape is used only when its latest period
+    is strictly newer.
+    """
+    flow_tag, flow_points = annual_series(gaap, tags, unit=unit, flow=True)
+    instant_tag, instant_points = annual_series(gaap, tags, unit=unit, flow=False)
+    flow_end = flow_points[-1][0] if flow_points else ""
+    instant_end = instant_points[-1][0] if instant_points else ""
+    if prefer_flow:
+        if flow_end >= instant_end and flow_points:
+            return flow_tag, flow_points
+        return instant_tag, instant_points
+    if instant_end >= flow_end and instant_points:
+        return instant_tag, instant_points
+    return flow_tag, flow_points
+
+
+def _winning_points(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool) -> list[tuple[str, float]]:
+    """Series from the candidate tag whose latest annual period is the newest."""
+    _tag, points = annual_series(gaap, tags, unit=unit, flow=flow)
+    return points
 
 
 def _preferred_points(
@@ -1305,6 +1346,10 @@ def parse_companyfacts(
             if stamp[:4] == target_year:
                 total_debt_3y_ago = value
 
+    from tradingagents.research.sector_kpis import build_edgar_library
+
+    edgar_library = build_edgar_library(gaap, money)
+
     sources: dict[str, str] = {}
     for key, value in (
         ("rate_base_growth", rate_base_growth),
@@ -1380,6 +1425,7 @@ def parse_companyfacts(
         "distribution_per_unit_history": distribution_per_unit_history,
         "unit_count_growth": unit_count_growth,
         "period_ends": period_ends,
+        "edgar_library": edgar_library,
     }
     return apply_debt_policy(record, as_of)
 

@@ -106,6 +106,20 @@ def format_verified_metrics(record: dict[str, Any]) -> str:
             "CET1 is memo-required. Cite Common Equity Tier 1 from the 10-K or "
             "FR Y-9C. XBRL did not report a current ratio."
         )
+    if record.get("kpi_group"):
+        lines.append(
+            f"kpi_group: {record.get('kpi_group')} rule={record.get('kpi_group_rule')} "
+            f"valuation={record.get('valuation_framework')}"
+        )
+    for kpi in record.get("kpis") or []:
+        if not isinstance(kpi, dict) or kpi.get("value") is None:
+            continue
+        lines.append(
+            f"{kpi.get('metric')}: {kpi.get('value')} source={kpi.get('source')} "
+            f"tag={kpi.get('tag')} period_end={kpi.get('period_end')} "
+            f"unit={kpi.get('unit')} currency={kpi.get('currency')} "
+            f"fx_applied={kpi.get('fx_applied')} fx_rate={kpi.get('fx_rate')}"
+        )
     return "\n".join(lines)
 
 
@@ -150,11 +164,13 @@ def apply_listing_fx(
     record["fx_date"] = None
     if reporting == price_currency:
         record["fx_status"] = "not_required"
+        _apply_edgar_fx(record)
         return record
     if fx_rate in (None, 0):
         record["fx_status"] = "unavailable"
         for key in _FX_RATIOS:
             record[key] = None
+        _apply_edgar_fx(record)
         return record
     record["fx_status"] = "converted"
     record["fx_rate"] = float(fx_rate)
@@ -171,6 +187,36 @@ def apply_listing_fx(
         record["price_to_tangible_book"] = market_cap / record["tangible_book"]
     if isinstance(record.get("ffo_proxy"), (int, float)) and market_cap:
         record["ffo_proxy_yield"] = record["ffo_proxy"] / market_cap
+    _apply_edgar_fx(record)
+    return record
+
+
+def _apply_edgar_fx(record: dict[str, Any]) -> None:
+    from tradingagents.research.sector_kpis import apply_fx_to_edgar_kpis
+
+    apply_fx_to_edgar_kpis(record)
+
+
+def _attach_universe_kpis(record: dict[str, Any]) -> dict[str, Any]:
+    """Bind the universe row's KPI group so memo tools read the screen record."""
+    from tradingagents.research.sector_kpis import attach_sector_kpis
+    from tradingagents.research.universe import load_universe
+
+    ticker = str(record.get("ticker") or "").upper()
+    try:
+        rows = {row.ticker: row for row in load_universe()}
+    except FileNotFoundError:
+        rows = {}
+    meta = rows.get(ticker)
+    attached = attach_sector_kpis(
+        record,
+        basket=meta.basket if meta else None,
+        cluster=meta.cluster if meta else None,
+        tab=meta.tab if meta else None,
+        as_of=date.today(),
+    )
+    record.clear()
+    record.update(attached)
     return record
 
 
@@ -258,6 +304,7 @@ def load_verified_metrics(
             pair = quoted["fx_pair"]
             fx_date = quoted["fx_date"]
     apply_listing_fx(record, fx_rate=rate, fx_pair=pair, fx_date=fx_date)
+    _attach_universe_kpis(record)
     if use_cache:
         _CACHE[key] = record
     return record

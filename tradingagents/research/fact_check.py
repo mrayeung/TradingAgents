@@ -35,6 +35,13 @@ _LABELS: tuple[tuple[str, str], ...] = (
     ("implied odds", "implied_odds"),
     ("fair value", "fair_value"),
     ("fair-value", "fair_value"),
+    ("inventory days", "inventory_days"),
+    ("gmroi", "gmroi"),
+    ("nii/assets", "nii_to_assets"),
+    ("nii / assets", "nii_to_assets"),
+    ("rpo growth", "rpo_growth"),
+    ("capex/revenue", "capex_to_revenue"),
+    ("capex / revenue", "capex_to_revenue"),
     ("cet-1", "cet1"),
     ("cet1", "cet1"),
 )
@@ -243,6 +250,26 @@ def fact_check_memo(
                     result.mismatches[-1].source_value = expected[0]
                     record["source_value"] = expected
         occupied.append((idx, end + numbers[0].end()))
+    from tradingagents.research.sector_kpis import memo_citation_failures
+
+    for item in memo_citation_failures(memo, source.get("memo_kpis") or []):
+        context = f'{item}: missing a filing citation or "not disclosed"'
+        result.checked.append(
+            {
+                "metric": "memo_kpi",
+                "memo_value": 0.0,
+                "source_value": 1.0,
+                "context": context,
+            }
+        )
+        result.mismatches.append(
+            FactMismatch(
+                metric="memo_kpi",
+                memo_value=0.0,
+                source_value=1.0,
+                context=context,
+            )
+        )
     return result
 
 
