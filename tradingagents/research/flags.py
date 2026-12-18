@@ -1,11 +1,10 @@
 """Enable/disable flags for the stock-picking research terminal.
 
 Defaults live in ``tradingagents.default_config.DEFAULT_CONFIG``. A config
-that predates these keys (no ``agents`` / ``loops`` / ``memory_feedback`` /
-``quant_hmm`` / ``fact_check`` block) keeps the previous trading-desk
-behavior so existing callers do not change until they opt into the new
-blocks. Flipping a flag back on restores that agent's graph node or loop
-body; nothing is deleted.
+that omits ``terminal_mode`` or the ``agents`` block is still research
+mode: the analyst pod stays on and trading-desk agents stay off. Turning a
+desk agent on requires ``allow_trading_agents`` or ``terminal_mode``
+``"trading_desk"``. The agent modules stay importable either way.
 
 External desk personas that have no module in this repository
 (``head_of_trader_desk``, ``desk_group_chats``) still honor the flag: the
@@ -42,6 +41,7 @@ ANALYST_TO_AGENT: dict[str, str] = {
 }
 
 # Agents the research terminal switches off. The modules stay importable.
+# Enabling any of these without an explicit opt-in raises TradingDeskOptInError.
 DESK_AGENTS: tuple[str, ...] = (
     "trader",
     "aggressive_debator",
@@ -51,6 +51,23 @@ DESK_AGENTS: tuple[str, ...] = (
     "parallel_analyst_manager",
     "desk_group_chats",
 )
+
+# On when the agents block is missing. Desk agents are not in this set.
+RESEARCH_DEFAULT_ON: frozenset[str] = frozenset({
+    "fundamentals_analyst",
+    "valuation_analyst",
+    "news_analyst",
+    "bull_researcher",
+    "bear_researcher",
+    "research_manager",
+    "quantitative_analyst",
+    "market_technician",
+    "portfolio_manager",
+})
+
+
+class TradingDeskOptInError(ValueError):
+    """A trading-desk agent is enabled without an explicit opt-in."""
 
 TRIGGER_LOOPS: tuple[str, ...] = ("outer", "middle", "inner")
 
@@ -77,16 +94,45 @@ def _block(config: dict | None, key: str) -> dict | None:
 def agent_enabled(config: dict | None, name: str) -> bool:
     """Whether ``name`` is enabled.
 
-    Missing ``agents`` block → True (legacy trading desk, every in-repo
-    agent on). An explicit block with the key missing → True, so adding a
-    new agent later does not silently disable it. An explicit False is off.
+    A missing ``agents`` block, or a missing key inside it, uses the
+    research-terminal default: the analyst pod and managers are on, and
+    trading-desk agents are off. An explicit boolean always wins.
     """
     agents = _block(config, "agents")
-    if agents is None:
-        return True
-    if name not in agents:
-        return True
+    if agents is None or name not in agents:
+        return name in RESEARCH_DEFAULT_ON
     return bool(agents[name])
+
+
+def trading_agents_opted_in(config: dict | None) -> bool:
+    """True when the caller explicitly allowed trading-desk agents.
+
+    Either ``allow_trading_agents: true`` or ``terminal_mode: "trading_desk"``
+    is enough. Omitting both keeps the research terminal.
+    """
+    if not config:
+        return False
+    if config.get("allow_trading_agents") is True:
+        return True
+    return config.get("terminal_mode") == "trading_desk"
+
+
+def assert_desk_agents_allowed(config: dict | None) -> None:
+    """Raise if a desk agent is turned on without an opt-in.
+
+    Research mode with every desk flag false (the default, including a
+    config that omits the agents block) does not raise.
+    """
+    agents = _block(config, "agents") or {}
+    enabled = [name for name in DESK_AGENTS if agents.get(name) is True]
+    if enabled and not trading_agents_opted_in(config):
+        names = ", ".join(enabled)
+        raise TradingDeskOptInError(
+            "Trading-desk agents are enabled without an explicit opt-in "
+            f"({names}). Set allow_trading_agents=true or "
+            "terminal_mode='trading_desk' before turning "
+            f"{names} on."
+        )
 
 
 def loop_enabled(config: dict | None, name: str) -> bool:
@@ -131,25 +177,25 @@ def grading_horizons(config: dict | None) -> list[int] | None:
 
 
 def fact_check_enabled(config: dict | None) -> bool:
-    """Missing block → False so legacy graphs do not grow a node."""
+    """Missing block → True. Research mode fact-checks the memo."""
     block = _block(config, "fact_check")
     if block is None:
-        return False
+        return True
     return bool(block.get("enabled", True))
 
 
 def per_ticker_quant_enabled(config: dict | None) -> bool:
     """Run the Markov node on each name.
 
-    Research default: the agent stays enabled, but ``quant_hmm.run_per_ticker``
-    is false, so the node is bypassed and the batch cash overlay runs once.
-    Missing ``quant_hmm`` block → True (legacy per-ticker node).
+    Research default, including a missing ``quant_hmm`` block: the agent
+    stays enabled, but the node is not run per ticker. The batch cash
+    overlay owns the regime. ``run_per_ticker: true`` puts the node back.
     """
     if not agent_enabled(config, "quantitative_analyst"):
         return False
     block = _block(config, "quant_hmm")
     if block is None:
-        return True
+        return False
     return bool(block.get("run_per_ticker", False))
 
 
@@ -189,14 +235,13 @@ def per_ticker_portfolio_manager_node(config: dict | None) -> bool:
 
     The research terminal keeps ``agents.portfolio_manager`` true for the
     batch ranker and does not run that LLM node once per ticker. The node
-    returns when a trading-desk upstream agent (trader or a risk debator)
-    is switched back on and the portfolio-manager flag is on. Missing
-    ``agents`` block → True (legacy graph).
+    is attached only after an explicit trading-desk opt-in and only when
+    the trader or a risk debator is on.
     """
     if not agent_enabled(config, "portfolio_manager"):
         return False
-    if _block(config, "agents") is None:
-        return True
+    if not trading_agents_opted_in(config):
+        return False
     return any(agent_enabled(config, name) for name in (
         "trader",
         "aggressive_debator",
@@ -208,9 +253,10 @@ def per_ticker_portfolio_manager_node(config: dict | None) -> bool:
 def use_parallel_analysts(config: dict | None, parallel_requested: bool) -> bool:
     """``agents.parallel_analyst_manager`` gates the parallel node.
 
-    Missing ``agents`` block honors ``parallel_requested`` (historical
-    ``parallel_analysts`` default). An explicit false flag forces the
-    sequential chain even when ``parallel_analysts`` is still true.
+    The parallel manager defaults off, including when the agents block is
+    omitted, so a research run stays sequential until that flag is opted
+    in and set true. An explicit false flag forces the sequential chain
+    even when ``parallel_analysts`` is still true.
     """
     if not agent_enabled(config, "parallel_analyst_manager"):
         return False
@@ -218,9 +264,14 @@ def use_parallel_analysts(config: dict | None, parallel_requested: bool) -> bool
 
 
 def terminal_mode(config: dict | None) -> str:
-    if not config:
-        return "legacy"
-    return str(config.get("terminal_mode", "legacy"))
+    """Research unless the caller sets another mode.
+
+    A missing config, or a config that omits ``terminal_mode``, is
+    ``"research"``. ``"trading_desk"`` is the explicit legacy opt-in.
+    """
+    if not config or not config.get("terminal_mode"):
+        return "research"
+    return str(config["terminal_mode"])
 
 
 def resolve_selected_analysts(
@@ -274,6 +325,8 @@ def dispatch_agent(
     runner: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     """Run ``runner`` only when ``name`` is enabled and implemented here."""
+    if name in DESK_AGENTS and agent_enabled(config, name):
+        assert_desk_agents_allowed(config)
     if not agent_enabled(config, name):
         return {"agent": name, "executed": False, "reason": "disabled"}
     if name in EXTERNAL_AGENTS and runner is None:

@@ -10,6 +10,15 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Research-screen gates.** SBC-adjusted FCF must be positive and FCF
+  conversion must clear a configurable floor; ROIC must be above 10%.
+  FCF yield ranks names and is not a hard cut. Financials, utilities,
+  REITs, midstream, and commodities use sector overrides. Entries are
+  tranches tied to dated catalysts. Omitted config stays in research
+  mode, and trading-desk agents require an explicit opt-in. Cash-target
+  weights are marked as proposals until backtested. The quarterly job
+  runs the first Monday on or after the 20th.
+
 - **Stock-picking research terminal.** The default graph is a one-batch
   research run: numeric SBC-adjusted FCF / ROIC / net-debt screen (Basket 2
   and FDA names skip the FCF cut), Fundamentals + Valuation + News (News

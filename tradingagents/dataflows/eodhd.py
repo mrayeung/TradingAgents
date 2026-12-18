@@ -3,9 +3,10 @@
 The screen needs three figures, all derived from the fundamentals payload
 (no LLM):
 
-* SBC-adjusted FCF yield = (free cash flow − stock-based compensation) / market cap.
-  Free cash flow adds back non-cash SBC, so subtracting it is the conservative
-  cash yield.
+* SBC-adjusted free cash flow = free cash flow − stock-based compensation.
+  Reported free cash flow adds back non-cash SBC, so the subtraction is
+  required. FCF yield (that figure / market cap) is for ranking only.
+* FCF conversion = SBC-adjusted free cash flow / net income.
 * ROIC = NOPAT / invested capital, with NOPAT = operating income × (1 − tax rate)
   and invested capital = equity + debt − cash.
 * Net debt / EBITDA from the balance sheet and income statement.
@@ -151,13 +152,21 @@ def parse_fundamentals(payload: dict | None) -> dict[str, Any]:
     if net_debt is not None and ebitda not in (None, 0):
         net_debt_to_ebitda = net_debt / ebitda
 
+    net_income = _lookup(income_row, "netIncome", "net_income")
+    # Conversion uses cash flow after SBC, not the unadjusted free-cash-flow line.
+    fcf_conversion = None
+    if sbc_adjusted_fcf is not None and net_income not in (None, 0):
+        fcf_conversion = sbc_adjusted_fcf / net_income
+
     return {
         "fcf_yield": fcf_yield,
         "roic": roic,
         "net_debt_to_ebitda": net_debt_to_ebitda,
         "sbc_adjusted_fcf": sbc_adjusted_fcf,
+        "fcf_conversion": fcf_conversion,
         "free_cash_flow": free_cash_flow,
         "stock_based_compensation": sbc,
+        "net_income": net_income,
         "market_cap": market_cap,
         "ebitda": ebitda,
         "net_debt": net_debt,

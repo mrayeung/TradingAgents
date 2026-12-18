@@ -27,6 +27,7 @@ from tradingagents.agents.utils.agent_states import AgentState
 from tradingagents.research.fact_check import fact_check_node
 from tradingagents.research.flags import (
     agent_enabled,
+    assert_desk_agents_allowed,
     fact_check_enabled,
     per_ticker_portfolio_manager_node,
     per_ticker_quant_enabled,
@@ -94,8 +95,8 @@ class GraphSetup:
         """Set up and compile the agent workflow graph.
 
         ``config`` carries the research-terminal agent flags. When it is
-        omitted, every in-repo agent stays on the historical path so callers
-        that predate the flags keep the trading-desk graph.
+        omitted, the graph is the research terminal. Trading-desk agents
+        require ``allow_trading_agents`` or ``terminal_mode="trading_desk"``.
 
         Args:
             selected_analysts (list): List of analyst types to include. Options are:
@@ -112,6 +113,7 @@ class GraphSetup:
                 OpenRouter free models, local Ollama) where simultaneous calls
                 would trigger 429 errors.
         """
+        assert_desk_agents_allowed(config)
         selected_analysts = resolve_selected_analysts(selected_analysts, config)
         parallel_analysts = use_parallel_analysts(config, parallel_analysts)
         plan = build_analyst_execution_plan(selected_analysts)

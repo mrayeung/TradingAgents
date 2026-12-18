@@ -1,9 +1,22 @@
 """Deterministic numeric screen. No LLM.
 
 Survivors are the only names that should proceed to the analyst pod. Rejected
-names carry a reason and a revisit date. Basket 2 / FDA catalyst names skip
-the FCF-yield hard cut (and only that cut, unless ``catalyst_skip_metrics``
-says otherwise). Their other configured cuts still apply.
+names carry a reason and a revisit date.
+
+Industrial quality gates (FCF yield is not one of them):
+
+* SBC-adjusted free cash flow > 0. Free cash flow here is explicit net of
+  stock-based compensation: ``free cash flow − SBC``.
+* FCF conversion (SBC-adjusted FCF / net income) at or above
+  ``min_fcf_conversion``.
+* ROIC strictly above 10% (``min_roic``).
+* Net debt / EBITDA at or under the configured cap.
+
+FCF yield is stored on the row for ranking and is never a hard cut.
+Basket 2 / FDA names skip the FCF gates (positive SBC-adjusted FCF and
+conversion) and still face ROIC and leverage. Sector overrides replace or
+relax those gates for financials, utilities, REITs, midstream, and
+commodities.
 """
 
 from __future__ import annotations
@@ -17,6 +30,65 @@ from tradingagents.dataflows.eodhd import parse_fundamentals
 
 MetricProvider = Callable[[str], dict | None]
 
+_SECTOR_ALIASES = {
+    "financial": "financials",
+    "financials": "financials",
+    "bank": "financials",
+    "banks": "financials",
+    "insurance": "financials",
+    "utility": "utilities",
+    "utilities": "utilities",
+    "reit": "reits",
+    "reits": "reits",
+    "real estate": "reits",
+    "midstream": "midstream",
+    "mlp": "midstream",
+    "commodity": "commodities",
+    "commodities": "commodities",
+}
+
+_MIN_GATES = {
+    "min_roe": "roe",
+    "min_rotce": "rotce",
+    "min_rate_base_growth": "rate_base_growth",
+    "min_eps_growth": "eps_growth",
+    "min_affo_yield": "affo_yield",
+    "min_affo_growth": "affo_growth",
+}
+_MAX_GATES = {
+    "max_price_to_tangible_book": "price_to_tangible_book",
+}
+
+
+def _default_sector_overrides() -> dict[str, dict]:
+    return {
+        "financials": {
+            # ROE, ROTCE, and price / tangible book. Not ROIC or leverage.
+            "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic", "net_debt_to_ebitda"],
+            "min_roe": 0.10,
+            "min_rotce": 0.10,
+            "max_price_to_tangible_book": 2.0,
+        },
+        "utilities": {
+            "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic"],
+            "min_rate_base_growth": 0.03,
+            "min_eps_growth": 0.03,
+            "max_net_debt_to_ebitda": 5.5,
+        },
+        "reits": {
+            "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic"],
+            "min_affo_yield": 0.04,
+            "min_affo_growth": 0.0,
+            "max_net_debt_to_ebitda": 6.0,
+        },
+        "midstream": {
+            "max_net_debt_to_ebitda": 4.5,
+        },
+        "commodities": {
+            "royalty_only": True,
+        },
+    }
+
 
 @dataclass
 class ScreenRow:
@@ -29,6 +101,7 @@ class ScreenRow:
     net_debt_to_ebitda: float | None
     catalyst: bool
     basket: str | None
+    sector: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     def source_metrics(self) -> dict[str, float]:
@@ -36,7 +109,7 @@ class ScreenRow:
         source: dict[str, float] = {}
         for key in ("fcf_yield", "roic", "net_debt_to_ebitda"):
             value = getattr(self, key)
-            if isinstance(value, (int, float)):
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
                 source[key] = float(value)
         for key, value in self.extra.items():
             if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -57,16 +130,28 @@ class ScreenResult:
 
 def _screen_config(config: dict | None) -> dict:
     base = {
-        "min_fcf_yield": 0.04,
+        # FCF yield is ranking-only. It is intentionally not a cut.
+        "min_fcf_conversion": 0.70,
         "min_roic": 0.10,
         "max_net_debt_to_ebitda": 3.0,
         "revisit_days": 90,
         "catalyst_baskets": ["basket_2", "fda"],
-        "catalyst_skip_metrics": ["fcf_yield"],
+        # Catalyst names skip the FCF quality gates, not ROIC or leverage.
+        "catalyst_skip_metrics": ["sbc_adjusted_fcf", "fcf_conversion"],
+        "sector_overrides": _default_sector_overrides(),
     }
     incoming = (config or {}).get("numeric_screen") or {}
-    base.update(incoming)
-    return base
+    merged = dict(base)
+    merged.update(incoming)
+    if "sector_overrides" in incoming and isinstance(incoming["sector_overrides"], dict):
+        sectors = {key: dict(value) for key, value in base["sector_overrides"].items()}
+        for key, value in incoming["sector_overrides"].items():
+            if isinstance(value, dict) and isinstance(sectors.get(key), dict):
+                sectors[key] = {**sectors[key], **value}
+            else:
+                sectors[key] = value
+        merged["sector_overrides"] = sectors
+    return merged
 
 
 def _as_of(value: str | date | None) -> date:
@@ -84,10 +169,24 @@ def _is_catalyst(basket: str | None, baskets: Iterable[str]) -> bool:
     return basket.strip().lower() in allowed
 
 
+def _metric(metrics: dict[str, Any], key: str) -> float | None:
+    value = metrics.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
 def coerce_metrics(payload: dict | None) -> dict[str, Any]:
     """Accept either a flat metrics dict or a raw EODHD fundamentals document."""
     payload = payload or {}
-    if any(key in payload for key in ("fcf_yield", "roic", "net_debt_to_ebitda")):
+    flat_keys = (
+        "fcf_yield",
+        "roic",
+        "net_debt_to_ebitda",
+        "sbc_adjusted_fcf",
+        "fcf_conversion",
+    )
+    if any(key in payload for key in flat_keys):
         return dict(payload)
     if "Financials" in payload or "financials" in payload or "Highlights" in payload:
         return parse_fundamentals(payload)
@@ -100,40 +199,109 @@ def _missing(metric: str, catalyst: bool, skip: set[str]) -> str | None:
     return f"missing {metric}"
 
 
-def _evaluate(metrics: dict[str, Any], *, catalyst: bool, cuts: dict) -> list[str]:
-    skip = {str(name) for name in cuts.get("catalyst_skip_metrics") or []}
+def _normalize_sector(sector: str | None) -> str | None:
+    if not sector:
+        return None
+    key = str(sector).strip().lower()
+    return _SECTOR_ALIASES.get(key, key)
+
+
+def _is_royalty(metrics: dict[str, Any]) -> bool:
+    flag = metrics.get("royalty")
+    if flag is True:
+        return True
+    if isinstance(flag, str) and flag.strip().lower() in {"true", "yes", "1", "royalty"}:
+        return True
+    model = str(metrics.get("business_model") or "").strip().lower()
+    return model == "royalty"
+
+
+def _evaluate(
+    metrics: dict[str, Any],
+    *,
+    catalyst: bool,
+    cuts: dict,
+    sector: str | None,
+) -> list[str]:
+    catalyst_skip = {str(name) for name in cuts.get("catalyst_skip_metrics") or []}
+    override = {}
+    if sector:
+        override = (cuts.get("sector_overrides") or {}).get(sector) or {}
+    always_skip = {str(name) for name in override.get("skip") or []}
+
+    def skipped(metric: str) -> bool:
+        return metric in always_skip or (catalyst and metric in catalyst_skip)
+
+    if sector == "commodities" and override.get("royalty_only", True) and not _is_royalty(metrics):
+        return ["price-taker rule: only royalty names pass in commodities"]
+
     reasons: list[str] = []
 
-    fcf = metrics.get("fcf_yield")
-    if fcf is None:
-        reason = _missing("fcf_yield", catalyst, skip)
-        if reason:
-            reasons.append(reason)
-    elif not (catalyst and "fcf_yield" in skip) and fcf < float(cuts["min_fcf_yield"]):
-        reasons.append(
-            f"fcf_yield {fcf:.4f} below min {float(cuts['min_fcf_yield']):.4f}"
-        )
+    if not skipped("sbc_adjusted_fcf"):
+        fcf = _metric(metrics, "sbc_adjusted_fcf")
+        if fcf is None:
+            reason = _missing("sbc_adjusted_fcf", catalyst, catalyst_skip | always_skip)
+            if reason:
+                reasons.append(reason)
+        elif fcf <= 0:
+            reasons.append(
+                f"sbc_adjusted_fcf {fcf:.4f} is not greater than 0 "
+                "after subtracting stock-based compensation"
+            )
 
-    roic = metrics.get("roic")
-    if roic is None:
-        reason = _missing("roic", catalyst, skip)
-        if reason:
-            reasons.append(reason)
-    elif not (catalyst and "roic" in skip) and roic < float(cuts["min_roic"]):
-        reasons.append(f"roic {roic:.4f} below min {float(cuts['min_roic']):.4f}")
+    if not skipped("fcf_conversion"):
+        conversion = _metric(metrics, "fcf_conversion")
+        floor = float(cuts["min_fcf_conversion"])
+        if conversion is None:
+            reason = _missing("fcf_conversion", catalyst, catalyst_skip | always_skip)
+            if reason:
+                reasons.append(reason)
+        elif conversion < floor:
+            reasons.append(
+                f"fcf_conversion {conversion:.4f} below min {floor:.4f}"
+            )
 
-    leverage = metrics.get("net_debt_to_ebitda")
-    if leverage is None:
-        reason = _missing("net_debt_to_ebitda", catalyst, skip)
-        if reason:
-            reasons.append(reason)
-    elif not (catalyst and "net_debt_to_ebitda" in skip) and leverage > float(
-        cuts["max_net_debt_to_ebitda"]
-    ):
-        reasons.append(
-            "net_debt_to_ebitda "
-            f"{leverage:.4f} above max {float(cuts['max_net_debt_to_ebitda']):.4f}"
-        )
+    if not skipped("roic"):
+        roic = _metric(metrics, "roic")
+        floor = float(cuts["min_roic"])
+        if roic is None:
+            reason = _missing("roic", catalyst, catalyst_skip | always_skip)
+            if reason:
+                reasons.append(reason)
+        elif roic <= floor:
+            reasons.append(f"roic {roic:.4f} is not above {floor:.4f}")
+
+    if not skipped("net_debt_to_ebitda"):
+        leverage = _metric(metrics, "net_debt_to_ebitda")
+        cap = float(override.get("max_net_debt_to_ebitda", cuts["max_net_debt_to_ebitda"]))
+        if leverage is None:
+            reason = _missing("net_debt_to_ebitda", catalyst, catalyst_skip | always_skip)
+            if reason:
+                reasons.append(reason)
+        elif leverage > cap:
+            reasons.append(f"net_debt_to_ebitda {leverage:.4f} above max {cap:.4f}")
+
+    for cfg_key, metric in _MIN_GATES.items():
+        if cfg_key not in override:
+            continue
+        value = _metric(metrics, metric)
+        floor = float(override[cfg_key])
+        if value is None:
+            reasons.append(f"missing {metric}")
+        elif value < floor:
+            reasons.append(f"{metric} {value:.4f} below min {floor:.4f}")
+
+    for cfg_key, metric in _MAX_GATES.items():
+        if cfg_key not in override:
+            continue
+        value = _metric(metrics, metric)
+        cap = float(override[cfg_key])
+        if value is None:
+            reasons.append(f"missing {metric}")
+        elif value > cap:
+            reasons.append(f"{metric} {value:.4f} above max {cap:.4f}")
+
+    # fcf_yield is intentionally unread here. Ranking consumes it later.
     return reasons
 
 
@@ -142,6 +310,7 @@ def run_numeric_screen(
     provider: MetricProvider,
     *,
     baskets: dict[str, str] | None = None,
+    sectors: dict[str, str] | None = None,
     config: dict | None = None,
     as_of: str | date | None = None,
 ) -> ScreenResult:
@@ -149,11 +318,15 @@ def run_numeric_screen(
 
     ``provider`` returns a flat metrics dict or an EODHD fundamentals payload.
     ``baskets`` maps ticker → basket id (``basket_2``, ``fda``, …).
+    ``sectors`` maps ticker → sector (``financials``, ``utilities``, ``reits``,
+    ``midstream``, ``commodities``). A ``sector`` field on the metrics dict
+    is used when the map has no entry.
     """
     cuts = _screen_config(config)
     day = _as_of(as_of)
     revisit = (day + timedelta(days=int(cuts["revisit_days"]))).isoformat()
     basket_map = {ticker.upper(): basket for ticker, basket in (baskets or {}).items()}
+    sector_map = {ticker.upper(): sector for ticker, sector in (sectors or {}).items()}
     passed: list[ScreenRow] = []
     rejected: list[ScreenRow] = []
 
@@ -169,7 +342,12 @@ def run_numeric_screen(
         else:
             fetch_error = None
 
-        reasons = [fetch_error] if fetch_error else _evaluate(raw, catalyst=catalyst, cuts=cuts)
+        sector = _normalize_sector(sector_map.get(symbol) or raw.get("sector"))
+        reasons = (
+            [fetch_error]
+            if fetch_error
+            else _evaluate(raw, catalyst=catalyst, cuts=cuts, sector=sector)
+        )
         extra = {
             key: value
             for key, value in raw.items()
@@ -180,11 +358,12 @@ def run_numeric_screen(
             passed=not reasons,
             reasons=reasons,
             revisit_date=None if not reasons else revisit,
-            fcf_yield=raw.get("fcf_yield"),
-            roic=raw.get("roic"),
-            net_debt_to_ebitda=raw.get("net_debt_to_ebitda"),
+            fcf_yield=_metric(raw, "fcf_yield"),
+            roic=_metric(raw, "roic"),
+            net_debt_to_ebitda=_metric(raw, "net_debt_to_ebitda"),
             catalyst=catalyst,
             basket=basket,
+            sector=sector,
             extra=extra,
         )
         (passed if row.passed else rejected).append(row)

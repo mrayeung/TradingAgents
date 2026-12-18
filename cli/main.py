@@ -63,13 +63,10 @@ console = Console()
 def _fixed_agent_in_run(agent: str, config: dict | None) -> bool:
     """Whether a fixed desk node is on the graph for this config.
 
-    ``None`` config keeps every fixed agent (legacy callers and tests).
-    The research terminal leaves Trader, the risk debators, and the
-    per-name Portfolio Manager off the board while their flags are off.
+    A missing config is research mode: Trader, the risk debators, and the
+    per-name Portfolio Manager stay off the board until a desk opt-in
+    turns those agents on.
     """
-    if not config or "agents" not in config:
-        return True
-
     flags = {
         "Bull Researcher": "bull_researcher",
         "Bear Researcher": "bear_researcher",

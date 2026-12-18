@@ -40,7 +40,7 @@ class _ScreenBody(BaseModel):
 class _HandoffBody(BaseModel):
     buy_list: list[dict[str, Any]]
     cash_target: float = 0.15
-    levels: dict[str, dict[str, float]] = Field(default_factory=dict)
+    catalysts: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     user_approved: bool = False
     send: bool = False
 
@@ -146,7 +146,7 @@ def research_handoff(body: _HandoffBody) -> dict:
     return run_handoff(
         body.buy_list,
         cash_target=body.cash_target,
-        levels=body.levels,
+        catalysts=body.catalysts,
         user_approved=body.user_approved,
         send=body.send,
         config=get_config(),

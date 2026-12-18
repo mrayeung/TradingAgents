@@ -4,10 +4,10 @@ Order is fixed:
 
 1. Size the book and apply pre-trade risk plus book caps (code).
 2. Stop at the user approval gate.
-3. Market Technician decides entry timing only: buy now, or wait for a level.
-   The technician *agent* stays in ``agents/analysts/market_technician.py``.
-   This step is the deterministic timing rule the handoff runs when the
-   agent flag is on. It does not call an LLM.
+3. Split each approved name into tranches. Each tranche is tied to a dated
+   catalyst from the memo. There is no price level and no "buy now vs wait"
+   trigger. The Market Technician module stays in the tree and is not called
+   from this handoff.
 4. IBKR approve-then-send. Orders are staged until a second send approval.
    This repository does not open a broker session; ``ibkr_status`` is the
    handoff record a gateway can consume.
@@ -16,8 +16,6 @@ Order is fixed:
 from __future__ import annotations
 
 from typing import Any
-
-from tradingagents.research.flags import agent_enabled
 
 
 def _execution_config(config: dict | None) -> dict:
@@ -72,6 +70,7 @@ def size_and_risk(
             "rating": row.get("rating"),
             "cluster": row.get("cluster"),
             "speculative": bool(row.get("speculative")),
+            "catalysts": list(row.get("catalysts") or []),
             "status": "blocked" if reasons else "sized",
             "risk": reasons,
         }
@@ -118,64 +117,77 @@ def apply_approval_gate(
     return {**sized, "orders": orders, "user_approved": bool(approved) or not require}
 
 
-def time_entry(price: float, entry_level: float) -> dict[str, Any]:
-    """Buy now when the market is at or through the level; otherwise wait.
+def _dated_catalysts(raw: list | None) -> list[dict[str, Any]]:
+    dated = []
+    for item in raw or []:
+        if not isinstance(item, dict):
+            continue
+        when = item.get("date") or item.get("catalyst_date")
+        if not when:
+            continue
+        dated.append({
+            "date": str(when),
+            "name": item.get("name") or item.get("catalyst") or "",
+            "share": item.get("share"),
+        })
+    return dated
 
-    The level is the technician's entry. This is timing only — it does not
-    change the research memo or the buy-list membership.
-    """
-    decision = "buy_now" if price <= entry_level else "wait_for_level"
-    return {
-        "decision": decision,
-        "price": float(price),
-        "level": float(entry_level),
-    }
 
-
-def apply_entry_timing(
+def apply_catalyst_tranches(
     gated: dict[str, Any],
-    levels: dict[str, dict[str, float]],
-    *,
-    config: dict | None = None,
+    catalysts: dict[str, list] | None = None,
 ) -> dict[str, Any]:
-    """Attach a timing decision to each user-approved order.
+    """Split each user-approved order into one tranche per dated catalyst.
 
-    ``levels`` maps ticker → ``{"price": ..., "entry_level": ...}``.
-    When ``agents.market_technician`` is off, orders are not timed and the
-    step is reported as bypassed. The technician module is not imported
-    and not deleted.
+    ``catalysts`` maps ticker → a list of ``{"date", "name", "share"}`` from
+    the memo. Shares are renormalized. Equal shares are used when a catalyst
+    has no share. An approved name with no dated catalyst is blocked. Orders
+    that are not yet approved pass through unchanged. Price levels are not
+    read.
     """
-    if not agent_enabled(config, "market_technician"):
-        return {
-            **gated,
-            "timing": [],
-            "technician": {"executed": False, "reason": "disabled"},
-        }
-    timing = []
-    orders = []
+    by_ticker = {str(key).upper(): value for key, value in (catalysts or {}).items()}
+    orders: list[dict[str, Any]] = []
+    blocked = list(gated.get("blocked") or [])
+    tranche_rows: list[dict[str, Any]] = []
+
     for order in gated.get("orders") or []:
         row = dict(order)
         if row.get("status") != "user_approved":
             orders.append(row)
             continue
-        quote = levels.get(row["ticker"]) or levels.get(row["ticker"].upper()) or {}
-        price = quote.get("price")
-        level = quote.get("entry_level", price)
-        if price is None or level is None:
-            decision = {
-                "decision": "wait_for_level",
-                "price": price,
-                "level": level,
-                "reason": "no quote",
-            }
+        ticker = str(row.get("ticker", "")).upper()
+        dated = _dated_catalysts(by_ticker.get(ticker) or row.get("catalysts"))
+        if not dated:
+            row["status"] = "blocked"
+            row["risk"] = list(row.get("risk") or []) + ["no dated catalyst for a tranche"]
+            blocked.append(row)
+            continue
+        explicit = [item["share"] for item in dated]
+        if all(isinstance(share, (int, float)) and not isinstance(share, bool) for share in explicit):
+            total = float(sum(explicit)) or 1.0
+            shares = [float(share) / total for share in explicit]
         else:
-            decision = time_entry(float(price), float(level))
-        row["timing"] = decision
-        if decision["decision"] != "buy_now":
-            row["status"] = "wait_for_level"
-        orders.append(row)
-        timing.append({"ticker": row["ticker"], **decision})
-    return {**gated, "orders": orders, "timing": timing, "technician": {"executed": True}}
+            shares = [1.0 / len(dated)] * len(dated)
+        parent_weight = float(row.get("weight") or 0.0)
+        for item, share in zip(dated, shares, strict=False):
+            tranche = dict(row)
+            weight = round(parent_weight * share, 6)
+            tranche["weight"] = weight
+            tranche["tranche"] = {
+                "catalyst_date": item["date"],
+                "catalyst": item["name"],
+                "share": round(share, 6),
+                "weight": weight,
+            }
+            orders.append(tranche)
+            tranche_rows.append({
+                "ticker": ticker,
+                "catalyst_date": item["date"],
+                "catalyst": item["name"],
+                "share": round(share, 6),
+                "weight": weight,
+            })
+    return {**gated, "orders": orders, "blocked": blocked, "tranches": tranche_rows}
 
 
 def ibkr_approve_then_send(
@@ -186,17 +198,15 @@ def ibkr_approve_then_send(
 ) -> dict[str, Any]:
     """Stage IBKR orders. Transmit only when ``send`` is true.
 
-    User approval and send approval are separate. A ``buy_now`` order that
-    the user approved stays ``staged_pending_send_approval`` until ``send``.
-    Nothing in this function contacts Interactive Brokers.
+    User approval and send approval are separate. An approved tranche stays
+    ``staged_pending_send_approval`` until ``send``. Nothing in this function
+    contacts Interactive Brokers, and nothing waits on a price level.
     """
     require_send = bool(_execution_config(config).get("ibkr_approve_then_send", True))
     orders = []
     for order in timed.get("orders") or []:
         row = dict(order)
-        ready = row.get("status") == "user_approved" and (
-            row.get("timing", {}).get("decision", "buy_now") == "buy_now"
-        )
+        ready = row.get("status") == "user_approved" and bool(row.get("tranche"))
         if not ready:
             row["ibkr_status"] = "not_sent"
             row["transmit"] = False
@@ -214,17 +224,17 @@ def run_handoff(
     buy_list: list[dict],
     *,
     cash_target: float,
-    levels: dict[str, dict[str, float]] | None = None,
+    catalysts: dict[str, list] | None = None,
     user_approved: bool = False,
     send: bool = False,
     config: dict | None = None,
 ) -> dict[str, Any]:
-    """Sizing → approval gate → technician timing → IBKR stage/send."""
+    """Sizing → approval gate → catalyst tranches → IBKR stage/send."""
     if not bool(_execution_config(config).get("enabled", True)):
         return {"executed": False, "reason": "disabled", "orders": []}
     sized = size_and_risk(buy_list, cash_target=cash_target, config=config)
     gated = apply_approval_gate(sized, approved=user_approved, config=config)
-    timed = apply_entry_timing(gated, levels or {}, config=config)
-    sent = ibkr_approve_then_send(timed, send=send, config=config)
+    tranched = apply_catalyst_tranches(gated, catalysts)
+    sent = ibkr_approve_then_send(tranched, send=send, config=config)
     sent["executed"] = True
     return sent

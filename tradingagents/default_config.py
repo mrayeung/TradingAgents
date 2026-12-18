@@ -288,6 +288,9 @@ DEFAULT_CONFIG = _apply_env_overrides({
     # (callers that predate them) is treated as the legacy desk by
     # ``tradingagents.research.flags``.
     "terminal_mode": "research",
+    # Desk agents (trader, risk debators, and the rest of DESK_AGENTS) raise
+    # unless this is true or terminal_mode is "trading_desk".
+    "allow_trading_agents": False,
     # Analyst pod for a research run when the caller passes the historical
     # (market, social, news, fundamentals) default. Sentiment and Market
     # stay in the repo; their responsibilities are folded into News.
@@ -355,6 +358,10 @@ DEFAULT_CONFIG = _apply_env_overrides({
         "run_per_ticker": False,
         "enforce_ready_gate": False,
         "per_ticker_ready_gate": False,
+        # Proposals until backtested. The overlay payload repeats
+        # cash_targets_status so a consumer cannot treat these weights as
+        # a validated cash policy.
+        "cash_targets_status": "proposal_until_backtested",
         "cash_targets": {
             "BULL": 0.05,
             "SIDEWAYS": 0.15,
@@ -363,17 +370,44 @@ DEFAULT_CONFIG = _apply_env_overrides({
         "default_cash_target": 0.15,
     },
 
-    # SBC-adjusted FCF yield, ROIC, net debt/EBITDA. No LLM.
+    # Quality gates. FCF yield is computed (net of SBC) for ranking only
+    # and is not a hard cut. No LLM.
     "numeric_screen": {
         "enabled": True,
         "vendor": "eodhd",
-        "min_fcf_yield": 0.04,
+        "min_fcf_conversion": 0.70,
         "min_roic": 0.10,
         "max_net_debt_to_ebitda": 3.0,
         "revisit_days": 90,
         "catalyst_baskets": ["basket_2", "fda"],
-        # Catalyst names skip the FCF hard cut only.
-        "catalyst_skip_metrics": ["fcf_yield"],
+        # Catalyst names skip the FCF quality gates, not ROIC or leverage.
+        "catalyst_skip_metrics": ["sbc_adjusted_fcf", "fcf_conversion"],
+        "sector_overrides": {
+            "financials": {
+                "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic", "net_debt_to_ebitda"],
+                "min_roe": 0.10,
+                "min_rotce": 0.10,
+                "max_price_to_tangible_book": 2.0,
+            },
+            "utilities": {
+                "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic"],
+                "min_rate_base_growth": 0.03,
+                "min_eps_growth": 0.03,
+                "max_net_debt_to_ebitda": 5.5,
+            },
+            "reits": {
+                "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic"],
+                "min_affo_yield": 0.04,
+                "min_affo_growth": 0.0,
+                "max_net_debt_to_ebitda": 6.0,
+            },
+            "midstream": {
+                "max_net_debt_to_ebitda": 4.5,
+            },
+            "commodities": {
+                "royalty_only": True,
+            },
+        },
     },
 
     "fact_check": {
@@ -436,13 +470,13 @@ DEFAULT_CONFIG = _apply_env_overrides({
         "quarterly_post_earnings_13f": {
             "enabled": True,
             "cadence": "quarterly",
-            "cron": "30 8 15-21 2,5,8,11 1",
+            "cron": "30 8 20-26 2,5,8,11 1",
             "timezone": "America/New_York",
             "months": [2, 5, 8, 11],
-            "day": 15,
+            "day": 20,
             "weekday": 0,
             "description": (
-                "First Monday on or after the 15th of Feb, May, Aug, and Nov, "
+                "First Monday on or after the 20th of Feb, May, Aug, and Nov, "
                 "after earnings and 13F season"
             ),
             "steps": [

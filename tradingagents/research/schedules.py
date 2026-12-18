@@ -63,13 +63,13 @@ def default_schedules() -> dict[str, dict]:
         "quarterly_post_earnings_13f": {
             "enabled": True,
             "cadence": "quarterly",
-            "cron": "30 8 15-21 2,5,8,11 1",
+            "cron": "30 8 20-26 2,5,8,11 1",
             "timezone": "America/New_York",
             "months": [2, 5, 8, 11],
-            "day": 15,
+            "day": 20,
             "weekday": 0,
             "description": (
-                "First Monday on or after the 15th of Feb, May, Aug, and Nov, "
+                "First Monday on or after the 20th of Feb, May, Aug, and Nov, "
                 "after earnings and 13F season"
             ),
             "steps": [
@@ -95,7 +95,7 @@ def _monday_on_or_after(day: date) -> date:
 def quarterly_run_dates(year: int, config: dict | None = None) -> list[date]:
     spec = _schedule_config(config).get("quarterly_post_earnings_13f") or {}
     months = spec.get("months") or [2, 5, 8, 11]
-    day = int(spec.get("day", 15))
+    day = int(spec.get("day", 20))
     dates = []
     for month in months:
         dates.append(_monday_on_or_after(date(year, int(month), day)))

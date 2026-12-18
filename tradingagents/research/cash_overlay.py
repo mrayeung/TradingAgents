@@ -22,6 +22,11 @@ import numpy as np
 from tradingagents.regime.markov2 import MarkovConfig, analyze
 from tradingagents.research.flags import overlay_ready_gate
 
+# Not a validated allocation. Downstream consumers must treat the map as a
+# proposal until it has been backtested.
+CASH_TARGETS_STATUS = "proposal_until_backtested"
+CASH_TARGETS_NOTE = "quant_hmm.cash_targets are proposals until backtested"
+
 
 def _quant_config(config: dict | None) -> dict:
     base = {
@@ -32,6 +37,7 @@ def _quant_config(config: dict | None) -> dict:
         "per_ticker_ready_gate": False,
         "run_per_ticker": False,
         "cash_targets": {"BULL": 0.05, "SIDEWAYS": 0.15, "BEAR": 0.35},
+        "cash_targets_status": CASH_TARGETS_STATUS,
         "default_cash_target": 0.15,
     }
     incoming = (config or {}).get("quant_hmm") or {}
@@ -58,6 +64,10 @@ def cash_target_for_regime(
     # ``enforce_ready_gate: true`` is the only way READY withholds a target.
     enforce = overlay_ready_gate(config)
     regime = str(regime_name or "").upper()
+    proposal = {
+        "cash_targets_status": quant.get("cash_targets_status", CASH_TARGETS_STATUS),
+        "cash_targets_note": CASH_TARGETS_NOTE,
+    }
     if enforce and not ready:
         return {
             "applied": False,
@@ -66,6 +76,7 @@ def cash_target_for_regime(
             "ready": bool(ready),
             "enforce_ready_gate": True,
             "cash_target": None,
+            **proposal,
         }
     targets = quant["cash_targets"]
     if regime not in targets:
@@ -81,6 +92,7 @@ def cash_target_for_regime(
         "ready": bool(ready),
         "enforce_ready_gate": enforce,
         "cash_target": cash,
+        **proposal,
     }
 
 

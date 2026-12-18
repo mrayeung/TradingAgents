@@ -39,6 +39,7 @@ from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.llm_clients import create_llm_client
 from tradingagents.reporting import write_report_tree
 from tradingagents.research.flags import (
+    assert_desk_agents_allowed,
     grading_enabled,
     grading_horizons,
     resolve_selected_analysts,
@@ -215,6 +216,7 @@ class TradingAgentsGraph:
         # Graph-shape-affecting run choices, kept for the checkpoint signature.
         # Research mode rewrites the historical analyst default and drops
         # agents whose flags are off. The agent modules are still imported.
+        assert_desk_agents_allowed(self.config)
         self.selected_analysts = tuple(resolve_selected_analysts(selected_analysts, self.config))
 
         # Set up the graph: keep the workflow for recompilation with a checkpointer.

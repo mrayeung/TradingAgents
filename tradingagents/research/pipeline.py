@@ -39,6 +39,7 @@ def _memo_record(row: ScreenRow, memo: dict, config: dict | None) -> dict[str, A
         "speculative": bool(memo.get("speculative")),
         "catalyst": row.catalyst,
         "basket": row.basket,
+        "fcf_yield": memo.get("fcf_yield", row.fcf_yield),
         "text": text,
         "fact_check": check.as_dict(),
         "source": source,
@@ -50,6 +51,7 @@ def run_research_batch(
     provider,
     *,
     baskets: dict[str, str] | None = None,
+    sectors: dict[str, str] | None = None,
     config: dict | None = None,
     as_of: str | None = None,
     memo_fn: MemoFn | None = None,
@@ -71,6 +73,7 @@ def run_research_batch(
         tickers,
         provider,
         baskets=baskets,
+        sectors=sectors,
         config=config,
         as_of=as_of,
     )

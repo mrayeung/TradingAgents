@@ -49,6 +49,14 @@ def memo_score(memo: dict) -> float:
     return RATING_SCORE.get(str(memo.get("rating", "")), 0.0)
 
 
+def fcf_yield_rank(memo: dict) -> float:
+    """FCF yield is a ranking key only. It never removes a name."""
+    value = memo.get("fcf_yield")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return float("-inf")
+    return float(value)
+
+
 def _correlation(matrix: dict | None, left: str, right: str) -> float:
     if not matrix:
         return 0.0
@@ -102,15 +110,20 @@ def rank_buy_list(
 ) -> dict[str, Any]:
     """Return ``buy_list`` (best first) and ``dropped`` with reasons.
 
-    Quality names are placed first. Speculative names are then considered
-    in rank order and rejected when adding one would push the speculative
-    share of the list above ``speculative_sleeve_cap``.
+    Quality names are placed first, higher SBC-adjusted FCF yield first
+    when ratings tie. Yield does not drop a name. Speculative names are
+    then considered in that order and rejected when adding one would push
+    the speculative share of the list above ``speculative_sleeve_cap``.
     """
     cuts = _pm_config(config)
     floor = _min_score(str(cuts["min_rating"]))
     ordered = sorted(
         memos,
-        key=lambda memo: (-memo_score(memo), str(memo.get("ticker", ""))),
+        key=lambda memo: (
+            -memo_score(memo),
+            -fcf_yield_rank(memo),
+            str(memo.get("ticker", "")),
+        ),
     )
 
     selected: list[dict] = []
@@ -161,6 +174,7 @@ def rank_buy_list(
             "score": row.get("score"),
             "cluster": row.get("cluster") or "unclustered",
             "speculative": bool(row.get("speculative")),
+            "fcf_yield": None if fcf_yield_rank(row) == float("-inf") else fcf_yield_rank(row),
         })
     return {
         "buy_list": buy_list,
