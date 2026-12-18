@@ -9,6 +9,9 @@ from langchain_core.runnables import Runnable
 from tests.test_research_terminal import _cfg, _healthy_facts, _xbrl_series
 from tradingagents.agents.analysts.fundamentals_analyst import create_fundamentals_analyst
 from tradingagents.agents.analysts.news_analyst import create_news_analyst
+from tradingagents.agents.managers.research_manager import create_research_manager
+from tradingagents.agents.researchers.bear_researcher import create_bear_researcher
+from tradingagents.agents.researchers.bull_researcher import create_bull_researcher
 from tradingagents.agents.utils.fundamental_data_tools import (
     get_balance_sheet,
     get_cashflow,
@@ -18,9 +21,16 @@ from tradingagents.agents.utils.fundamental_data_tools import (
 from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
 from tradingagents.dataflows.sec_edgar import sec_user_agent
 from tradingagents.research.fact_check import fact_check_memo
-from tradingagents.research.numeric_screen import apply_immaterial_sbc, run_numeric_screen
+from tradingagents.research.numeric_screen import (
+    ScreenRow,
+    apply_immaterial_sbc,
+    ranking_roic,
+    run_numeric_screen,
+    sector_rank_score,
+)
 from tradingagents.research.sector_debt import (
     apply_debt_free_allowlist,
+    apply_manual_debt_override,
     debt_free_entry,
     load_sector_debt_rules,
 )
@@ -415,7 +425,8 @@ def test_debt_free_allowlist_activates_only_dated_entries():
     assert debt_free_entry("CPRT", rules)["basis"].startswith("no debt outstanding")
     assert debt_free_entry("EME", rules)["note"] == "finance_leases_only"
     assert debt_free_entry("SFM", rules)["note"] == "lease_adjusted_still_applies"
-    assert debt_free_entry("MNST", rules) is None
+    assert debt_free_entry("MNST", rules) is not None
+    assert debt_free_entry("PEND", {"debt_free_allowlist": {"PEND": {"verified": "pending"}}}) is None
 
     discontinued = {
         "debt_line_discontinued": True,
@@ -452,9 +463,102 @@ def test_debt_free_allowlist_activates_only_dated_entries():
     assert sfm["net_debt_to_ebitda"] == pytest.approx((86_000_000 - 1_000_000_000) / 500_000_000)
     assert sfm["debt_line_discontinued"] is False
 
-    pending = apply_debt_free_allowlist(discontinued, "MNST", date(2026, 12, 18), rules)
+    pending_rules = {"debt_free_allowlist": {"PEND": {"verified": "pending", "basis": "wait"}}}
+    pending = apply_debt_free_allowlist(discontinued, "PEND", date(2026, 12, 18), pending_rules)
     assert pending["debt_line_discontinued"] is True
     assert pending.get("debt_free_allowlisted") is not True
+
+    override = apply_manual_debt_override(
+        discontinued,
+        "NVR",
+        date(2026, 12, 18),
+        {"manual_debt_override": {"NVR": {"total_debt": 910_000_000, "source": "FY2025 10-K", "verified": "2026-12-18"}}},
+    )
+    assert override["manual_debt_override"] is True
+    assert override["total_debt"] == pytest.approx(910_000_000)
+    assert override["manual_debt_source"] == "FY2025 10-K"
+    assert override["debt_line_discontinued"] is False
+
+
+@pytest.mark.unit
+def test_fact_check_binds_a_number_to_the_label_in_its_clause():
+    text = "84.5% ROIC, 163.8% ROTCE, 117.9% ROE"
+    clean = fact_check_memo(text, {"roic": 0.845, "rotce": 1.638, "roe": 1.179})
+    assert clean.mismatches == []
+    assert {item["metric"] for item in clean.checked} == {"roic", "rotce"}
+
+    before = fact_check_memo("50% ROIC", {"roic": 0.845})
+    assert before.mismatches and before.mismatches[0].metric == "roic"
+    after = fact_check_memo("ROIC: 10%", {"roic": 0.845})
+    assert after.mismatches and after.mismatches[0].memo_value == pytest.approx(0.10)
+    of_form = fact_check_memo("ROIC of 10%", {"roic": 0.845})
+    assert of_form.mismatches
+    repeated = fact_check_memo("ROIC 10%. ROIC 10%.", {"roic": 0.845})
+    assert len(repeated.mismatches) == 1
+
+
+@pytest.mark.unit
+def test_valuation_report_reaches_bull_bear_and_research_manager():
+    captured = {}
+
+    class LLM:
+        def with_structured_output(self, schema):
+            raise NotImplementedError
+
+        def invoke(self, prompt, config=None, **kwargs):
+            captured["prompt"] = prompt if isinstance(prompt, str) else str(prompt)
+            return type("Reply", (), {"content": "argument"})()
+
+    state = {
+        "company_of_interest": "AAPL",
+        "asset_type": "stock",
+        "market_report": "market",
+        "market_technician_report": "",
+        "quantitative_report": "",
+        "sentiment_report": "sentiment",
+        "news_report": "news body",
+        "fundamentals_report": "fundamentals body",
+        "valuation_report": "valuation body P/E 30.2x",
+        "investment_debate_state": {
+            "history": "",
+            "bull_history": "",
+            "bear_history": "",
+            "current_response": "",
+            "count": 0,
+        },
+    }
+    create_bull_researcher(LLM())(state)
+    assert "valuation body P/E 30.2x" in captured["prompt"]
+    assert "fundamentals body" in captured["prompt"]
+    assert "news body" in captured["prompt"]
+    create_bear_researcher(LLM())(state)
+    assert "valuation body P/E 30.2x" in captured["prompt"]
+    create_research_manager(LLM())(state)
+    assert "valuation body P/E 30.2x" in captured["prompt"]
+    assert "fundamentals body" in captured["prompt"]
+    assert "news body" in captured["prompt"]
+
+
+@pytest.mark.unit
+def test_ranking_caps_roic_at_100_percent_and_keeps_the_raw_value():
+    assert ranking_roic(8.65) == pytest.approx(1.0)
+    assert ranking_roic(0.18) == pytest.approx(0.18)
+    row = ScreenRow(
+        ticker="BKNG",
+        passed=True,
+        reasons=[],
+        revisit_date=None,
+        fcf_yield=0.04,
+        roic=8.65,
+        net_debt_to_ebitda=0.2,
+        catalyst=False,
+        basket="1",
+        sector="industrial",
+        extra={"rank_on_debt_quality": True, "debt_quality_spread": 8.50},
+        outcome="pass",
+    )
+    assert row.roic == pytest.approx(8.65)
+    assert sector_rank_score(row) == pytest.approx(8.50 - (8.65 - 1.0))
 
 
 @pytest.mark.unit

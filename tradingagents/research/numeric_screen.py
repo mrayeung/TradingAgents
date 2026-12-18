@@ -40,6 +40,7 @@ from tradingagents.dataflows.sec_companyfacts import (
 )
 from tradingagents.research.sector_debt import (
     apply_debt_free_allowlist,
+    apply_manual_debt_override,
     classify_debt_policy,
     enforce_sector_debt,
     load_sector_debt_rules,
@@ -634,7 +635,7 @@ def _is_pre_revenue(metrics: dict[str, Any], catalyst: bool, as_of: date) -> boo
     return revenue is None or revenue <= 0
 
 
-MANUAL_COVERAGE_TICKERS = frozenset({"DE", "FWONK"})
+MANUAL_COVERAGE_TICKERS = frozenset({"DE", "FWONK", "RCI", "LNVGY"})
 _CORPORATE_DEBT_FLAGS = (
     "debt_line_discontinued",
     "debt_tag_partial",
@@ -784,6 +785,7 @@ def run_numeric_screen(
             raw = flag_missing_bank_cet1(raw, sector=sector)
         raw = apply_immaterial_sbc(raw, is_tech=_is_technology_for_sbc(meta), as_of=day)
         raw = apply_debt_free_allowlist(raw, symbol, day)
+        raw = apply_manual_debt_override(raw, symbol, day)
         if raw.get("unavailable") == NO_FUNDAMENTALS_REASON:
             reasons = [NO_FUNDAMENTALS_REASON]
         elif fetch_error:
@@ -970,6 +972,13 @@ def _annotate_banks(rows: list[ScreenRow], cuts: dict) -> None:
         row.extra["fast_loan_growth"] = bool(row.extra.pop("_loan_spread_fast", False) or top_quintile)
 
 
+def ranking_roic(value: float | None) -> float | None:
+    """ROIC used for ranking. Raw ROIC above 100% is capped; the record is not."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return min(float(value), 1.0)
+
+
 def sector_rank_score(row: ScreenRow) -> float | None:
     """Sector score. Banks use valuation_ratio (lower is cheaper).
 
@@ -986,6 +995,9 @@ def sector_rank_score(row: ScreenRow) -> float | None:
     if extra.get("rank_on_debt_quality"):
         spread = extra.get("debt_quality_spread")
         if isinstance(spread, (int, float)) and not isinstance(spread, bool):
+            roic = row.roic
+            if isinstance(roic, (int, float)) and not isinstance(roic, bool) and roic > 1.0:
+                spread = float(spread) - (float(roic) - 1.0)
             bonus = extra.get("leverage_preference_bonus") or 0.0
             if isinstance(bonus, (int, float)) and not isinstance(bonus, bool):
                 return float(spread) + float(bonus)

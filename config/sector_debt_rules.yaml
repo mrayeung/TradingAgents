@@ -22,8 +22,14 @@ debt_free_allowlist:
     basis: "no borrowings under credit agreement, FY2025 10-K"
     note: lease_adjusted_still_applies
   MNST:
-    verified: pending
-    basis: "term loan repaid Apr 2025; confirm revolver undrawn at FY2025"
+    verified: 2026-12-18
+    basis: "FY2025 10-K shows the term loan repaid and no revolver balance"
+
+manual_debt_override:
+  NVR:
+    total_debt: 910000000
+    source: "FY2025 10-K"
+    verified: 2026-12-18
 
 net_cash_rank_bonus: 0.005
 debt_rising_yoy: 0.50
@@ -124,7 +130,7 @@ industrials:
     - Aerospace aftermarket
     - Commercial OEM
     - Defense primes
-  captive_finance_tickers: [CAT, DE]
+  captive_finance_tickers: [CAT, DE, PCAR]
   allowlist:
     ODFL:
       verified_date: "2026-12-18"

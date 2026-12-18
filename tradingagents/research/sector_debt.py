@@ -91,6 +91,68 @@ def _lease_stock(components: dict, cutoff: date, prefix: str) -> float:
     return (noncurrent or 0.0) + (current or 0.0)
 
 
+def apply_manual_debt_override(
+    raw: dict, ticker: str, as_of: date, rules: dict[str, Any] | None = None
+) -> dict:
+    """Replace a missing XBRL debt stock with a filing-sourced amount.
+
+    The override is recorded on the row (amount, source, verified date) and
+    clears a stale-tag review so the name is screened on that debt.
+    """
+    rules = rules if rules is not None else load_sector_debt_rules()
+    entry = (rules.get("manual_debt_override") or {}).get((ticker or "").strip().upper())
+    if not isinstance(entry, dict) or not isinstance(raw, dict) or raw.get("unavailable"):
+        return raw
+    amount = entry.get("total_debt")
+    if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+        return raw
+    updated = dict(raw)
+    total = float(amount)
+    updated["manual_debt_override"] = True
+    updated["manual_debt_amount"] = total
+    updated["manual_debt_source"] = entry.get("source")
+    updated["manual_debt_verified"] = entry.get("verified")
+    updated["funded_debt"] = total
+    updated["financial_debt"] = total
+    updated["total_debt"] = total
+    updated["debt"] = total
+    updated["debt_line_discontinued"] = False
+    updated["debt_tag_partial"] = False
+    updated["debt_unresolved"] = False
+    cash = updated.get("cash")
+    cash_value = float(cash) if isinstance(cash, (int, float)) and not isinstance(cash, bool) else 0.0
+    updated["net_debt"] = total - cash_value
+    ebitda = updated.get("ebitda")
+    if isinstance(ebitda, (int, float)) and not isinstance(ebitda, bool) and ebitda:
+        updated["net_debt_to_ebitda"] = updated["net_debt"] / float(ebitda)
+    else:
+        updated["net_debt_to_ebitda"] = None
+    equity = updated.get("equity")
+    operating_income = updated.get("operating_income")
+    tax_rate = updated.get("tax_rate")
+    if not isinstance(tax_rate, (int, float)) or isinstance(tax_rate, bool):
+        tax_rate = 0.21
+    if (
+        isinstance(operating_income, (int, float))
+        and not isinstance(operating_income, bool)
+        and isinstance(equity, (int, float))
+        and not isinstance(equity, bool)
+    ):
+        invested = float(equity) + total - cash_value
+        updated["invested_capital"] = invested or None
+        updated["roic"] = (
+            (float(operating_income) * (1.0 - float(tax_rate))) / invested if invested else None
+        )
+    ends = dict(updated.get("period_ends") or {})
+    stamp = str(entry.get("verified") or as_of.isoformat())[:10]
+    for key in ("debt", "total_debt", "net_debt", "net_debt_to_ebitda", "roic"):
+        ends[key] = stamp
+    updated["period_ends"] = ends
+    from tradingagents.dataflows.sec_companyfacts import _apply_operating_capital_roic
+
+    return _apply_operating_capital_roic(updated)
+
+
 def apply_debt_free_allowlist(raw: dict, ticker: str, as_of: date, rules: dict[str, Any] | None = None) -> dict:
     """Zero funded debt for a verified debt-free name.
 
@@ -137,15 +199,11 @@ def apply_debt_free_allowlist(raw: dict, ticker: str, as_of: date, rules: dict[s
     ebitda = updated.get("ebitda")
     if isinstance(ebitda, (int, float)) and not isinstance(ebitda, bool) and ebitda:
         updated["net_debt_to_ebitda"] = updated["net_debt"] / float(ebitda)
-    else:
-        updated["net_debt_to_ebitda"] = None
     equity = updated.get("equity")
     operating_income = updated.get("operating_income")
     tax_rate = updated.get("tax_rate")
     if not isinstance(tax_rate, (int, float)) or isinstance(tax_rate, bool):
         tax_rate = 0.21
-    invested = None
-    roic = None
     if (
         isinstance(operating_income, (int, float))
         and not isinstance(operating_income, bool)
@@ -153,10 +211,9 @@ def apply_debt_free_allowlist(raw: dict, ticker: str, as_of: date, rules: dict[s
         and not isinstance(equity, bool)
     ):
         invested = float(equity) + float(total) - cash_value
+        updated["invested_capital"] = invested or None
         if invested:
-            roic = (float(operating_income) * (1.0 - float(tax_rate))) / invested
-    updated["invested_capital"] = invested
-    updated["roic"] = roic
+            updated["roic"] = (float(operating_income) * (1.0 - float(tax_rate))) / invested
     ends = dict(updated.get("period_ends") or {})
     stamp = ends.get("ebitda") or ends.get("cash") or ends.get("equity") or as_of.isoformat()
     for key in ("debt", "total_debt", "net_debt", "net_debt_to_ebitda"):

@@ -10,6 +10,13 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Valuation report, clause-bounded fact check, and 28 names.** Bull,
+  Bear, and the Research Manager see `valuation_report`. Fact check binds
+  a number to the nearest label in the same clause. The universe adds 28
+  names (449). `PCAR` uses the captive-finance exclusion. `RCI` and
+  `LNVGY` are manual coverage. `MNST` is debt-free as of 2026-12-18.
+  `NVR` uses a $910m FY2025 10-K debt override. Ranking caps ROIC at 100%.
+
 - **High-reasoning reports and feed telemetry.** High-reasoning nodes
   get a 16384-token completion cap, and an empty `length` stop retries
   once at a lower effort. Finnhub, SEC, Yahoo, Google News, and EODHD

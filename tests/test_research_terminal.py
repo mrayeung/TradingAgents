@@ -924,7 +924,7 @@ class TestUniverseFile:
     def test_seed_file_has_the_master_columns_and_rows(self):
         path = universe_path(_cfg())
         rows = load_universe(path)
-        assert len(rows) == 421
+        assert len(rows) == 449
         tickers = [row.ticker for row in rows]
         assert len(tickers) == len(set(tickers))
         by_ticker = {row.ticker: row for row in rows}
@@ -1120,12 +1120,12 @@ class TestUniverseSectorMap:
                 "commodities",
             }
         assert counts == {
-            "industrial": 325,
-            "financials": 48,
+            "industrial": 342,
+            "financials": 56,
             "utilities": 8,
             "reits": 10,
             "midstream": 5,
-            "commodities": 25,
+            "commodities": 28,
         }
         assert screen_sector_for("Energy", "Integrated majors") is None
         assert screen_sector_for("Energy", "Midstream") == "midstream"
