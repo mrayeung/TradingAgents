@@ -118,6 +118,10 @@ def _run_single_analyst(
         stop = tool_loop_stop_reason(local_state["messages"])
         if stop:
             logger.warning("[parallel] %s stopped: %s", analyst_label, stop)
+            update = analyst_fn(local_state)
+            candidate = update.get(report_key, "")
+            if candidate:
+                report = candidate
             break
         if not getattr(last_msg, "tool_calls", None):
             # No pending tool calls — analyst is done.

@@ -10,6 +10,7 @@ Workflow:
 
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 
+from tradingagents.agents.utils.analyst_turn import invoke_analyst
 from tradingagents.agents.utils.valuation_tools import (
     get_peer_comparables,
     get_valuation_metrics,
@@ -106,8 +107,7 @@ Do NOT write generic statements like "the stock appears fairly valued." Show the
             ]
         )
         prompt = prompt.partial(system_message=system_message)
-        chain = prompt | llm.bind_tools(tools)
-        result = chain.invoke(state["messages"])
+        result = invoke_analyst(llm, prompt, state["messages"], tools)
 
         report = ""
         if not result.tool_calls:

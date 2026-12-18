@@ -998,6 +998,13 @@ def parse_companyfacts(
     # Each input already uses the newest candidate tag. FCF is then the newest
     # fiscal year that has all three inputs, so a leftover old tag cannot be
     # divided into a newer net-income year.
+    latest_ocf, latest_ocf_end = take(_OCF, unit=money, flow=True)
+    latest_capex, latest_capex_end = take(_CAPEX, unit=money, flow=True)
+    if latest_capex is not None:
+        latest_capex = abs(latest_capex)
+    latest_sbc, latest_sbc_end = take(_SBC, unit=money, flow=True)
+    if latest_sbc is not None:
+        latest_sbc = abs(latest_sbc)
     ocf_years = _by_fiscal_year(_OCF, flow=True)
     capex_years = _by_fiscal_year(_CAPEX, flow=True)
     sbc_years = _by_fiscal_year(_SBC, flow=True)
@@ -1043,6 +1050,12 @@ def parse_companyfacts(
     net_income = keep("net_income", net_income, ni_end)
     if sbc_adjusted_fcf is not None and ocf_end and capex_end and sbc_end:
         period_ends["sbc_adjusted_fcf"] = min(ocf_end, capex_end, sbc_end)
+    if latest_ocf_end:
+        period_ends["latest_operating_cash_flow"] = latest_ocf_end
+    if latest_capex_end:
+        period_ends["latest_capex"] = latest_capex_end
+    if latest_sbc_end:
+        period_ends["latest_sbc"] = latest_sbc_end
     if fcf_conversion is not None and "fcf_conversion" not in period_ends and ni_end:
         period_ends["fcf_conversion"] = ni_end
 
@@ -1312,6 +1325,9 @@ def parse_companyfacts(
         "operating_cash_flow": ocf,
         "capex": capex,
         "stock_based_compensation": sbc,
+        "latest_operating_cash_flow": latest_ocf,
+        "latest_capex": latest_capex,
+        "latest_sbc": latest_sbc,
         "sbc_adjusted_fcf": sbc_adjusted_fcf,
         "fcf_conversion": fcf_conversion,
         "fcf_conversion_years": fcf_conversion_years,

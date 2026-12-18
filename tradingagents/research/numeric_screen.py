@@ -499,6 +499,95 @@ def _required_metrics(sector: str | None, cuts: dict, *, catalyst: bool) -> list
     return keys
 
 
+def _is_technology_for_sbc(meta) -> bool:
+    """Technology names keep a reported SBC tag. Telecom filed under that tab does not."""
+    if meta is None:
+        return False
+    tab = (getattr(meta, "tab", "") or "").strip().lower()
+    cluster = (getattr(meta, "cluster", "") or "").strip().lower()
+    if tab != "technology":
+        return False
+    return not any(word in cluster for word in ("telecom", "media", "cable", "wireless", "carrier"))
+
+
+def apply_immaterial_sbc(raw: dict, *, is_tech: bool, as_of: date) -> dict:
+    """Non-tech names with no current material SBC line use SBC = 0.
+
+    A missing or stale tag counts as not separately reported when the last
+    figure is under 1% of revenue, or when no SBC line was reported at all.
+    Current operating cash flow and capex then replace the stale shared year.
+    """
+    if is_tech or not isinstance(raw, dict) or raw.get("unavailable"):
+        return raw
+    revenue = raw.get("revenue")
+    ends = dict(raw.get("period_ends") or {})
+    sbc = raw.get("latest_sbc")
+    if sbc is None:
+        sbc = raw.get("stock_based_compensation")
+    stamp = ends.get("latest_sbc") or ends.get("stock_based_compensation")
+    missing = sbc is None or not stamp
+    stale = False
+    if stamp:
+        try:
+            stale = date.fromisoformat(str(stamp)[:10]) < _subtract_months(as_of, 18)
+        except ValueError:
+            stale = True
+    if not (missing or stale):
+        return raw
+    immaterial = sbc is None or (
+        isinstance(revenue, (int, float))
+        and not isinstance(revenue, bool)
+        and revenue > 0
+        and abs(float(sbc)) < 0.01 * float(revenue)
+    )
+    if not immaterial:
+        return raw
+    updated = dict(raw)
+    updated["sbc_not_separately_reported"] = True
+    updated["stock_based_compensation"] = 0.0
+    ocf = updated.get("latest_operating_cash_flow")
+    capex = updated.get("latest_capex")
+    if isinstance(ocf, (int, float)) and isinstance(capex, (int, float)):
+        updated["operating_cash_flow"] = float(ocf)
+        updated["capex"] = abs(float(capex))
+        updated["sbc_adjusted_fcf"] = float(ocf) - abs(float(capex))
+        current = ends.get("latest_operating_cash_flow")
+        if current:
+            ends["operating_cash_flow"] = current
+            ends["capex"] = ends.get("latest_capex") or current
+            ends["sbc_adjusted_fcf"] = current
+            ends["stock_based_compensation"] = current
+        ni = updated.get("net_income")
+        low_earnings = (
+            isinstance(ni, (int, float))
+            and (
+                ni <= 0
+                or (
+                    isinstance(revenue, (int, float))
+                    and not isinstance(revenue, bool)
+                    and revenue > 0
+                    and ni < 0.02 * float(revenue)
+                )
+            )
+        )
+        if isinstance(ni, (int, float)) and ni > 0 and not low_earnings:
+            updated["fcf_conversion"] = updated["sbc_adjusted_fcf"] / float(ni)
+            updated["fcf_conversion_years"] = 1
+            updated["fcf_quality_basis"] = "fcf_conversion"
+            updated["sbc_adjusted_fcf_margin"] = None
+            if current:
+                ends["fcf_conversion"] = current
+        elif isinstance(revenue, (int, float)) and not isinstance(revenue, bool) and revenue > 0:
+            updated["sbc_adjusted_fcf_margin"] = updated["sbc_adjusted_fcf"] / float(revenue)
+            updated["fcf_quality_basis"] = "sbc_adjusted_fcf_margin"
+            updated["fcf_conversion"] = None
+            ends.pop("fcf_conversion", None)
+            if current:
+                ends["sbc_adjusted_fcf_margin"] = current
+    updated["period_ends"] = ends
+    return updated
+
+
 def _stale_reasons(metrics: dict[str, Any], keys: list[str], as_of: date) -> list[str]:
     """Required inputs older than 18 months are a data gap, not a pass or a fail."""
     ends = metrics.get("period_ends") or {}
@@ -657,6 +746,7 @@ def run_numeric_screen(
                 raw["cet1"] = None
                 ends.pop("cet1", None)
             raw = flag_missing_bank_cet1(raw, sector=sector)
+        raw = apply_immaterial_sbc(raw, is_tech=_is_technology_for_sbc(meta), as_of=day)
         if raw.get("unavailable") == NO_FUNDAMENTALS_REASON:
             reasons = [NO_FUNDAMENTALS_REASON]
         elif fetch_error:

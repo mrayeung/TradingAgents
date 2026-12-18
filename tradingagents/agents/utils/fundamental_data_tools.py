@@ -7,12 +7,21 @@ from tradingagents.dataflows.interface import route_to_vendor
 from tradingagents.research.flags import terminal_mode
 from tradingagents.research.metrics import format_verified_metrics, load_verified_metrics
 
+_COMPLETE_RECORD = (
+    "complete record — do not re-fetch balance sheet/cashflow/income statement"
+)
+
 
 def _research_fundamentals_text(ticker: str) -> str | None:
-    """Research mode reads the shared SEC + EOD record and skips yfinance."""
+    """Research mode reads the shared SEC + EOD record and skips yfinance.
+
+    All four statement tools return this same record. The marker tells the
+    analyst not to call the other three.
+    """
     if terminal_mode(get_config()) != "research":
         return None
-    return format_verified_metrics(load_verified_metrics(ticker))
+    body = format_verified_metrics(load_verified_metrics(ticker))
+    return f"{_COMPLETE_RECORD}\n{body}"
 
 
 @tool

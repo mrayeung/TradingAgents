@@ -10,6 +10,14 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Valuation units, forced analyst reports, and immaterial SBC.**
+  Dividend yield and debt/equity keep yfinance's percent units. A tool
+  cap writes the analyst report with tools unbound. `get_macro_indicators`
+  is hidden without `FRED_API_KEY`. Research fundamentals are one complete
+  SEC record. Fact check pairs a metric label with its own number. Non-tech
+  names with no current material SBC line use SBC = 0
+  (`sbc_not_separately_reported`).
+
 - **10-K screen versus manual coverage.** A filer whose latest annual
   form is a 20-F or 40-F is `manual coverage` and needs a second source.
   It is outside pass, fail, and the data-gap rate. A current 10-K stays in

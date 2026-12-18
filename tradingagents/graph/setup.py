@@ -252,7 +252,7 @@ class GraphSetup:
                 workflow.add_conditional_edges(
                     spec.agent_node,
                     getattr(self.conditional_logic, f"should_continue_{spec.key}"),
-                    [spec.tool_node, spec.clear_node],
+                    [spec.tool_node, spec.clear_node, spec.agent_node],
                 )
                 workflow.add_edge(spec.tool_node, spec.agent_node)
                 if i < len(plan.specs) - 1:

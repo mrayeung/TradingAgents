@@ -28,8 +28,10 @@ class ConditionalLogic:
         self.max_tool_calls = max_tool_calls
         self.max_identical_tool_calls = max_identical_tool_calls
 
-    def _tool_or_clear(self, state: AgentState, tool_node: str, clear_node: str) -> str:
-        """Route to tools unless the shared loop guard says to stop."""
+    def _tool_or_clear(
+        self, state: AgentState, tool_node: str, clear_node: str, agent_node: str
+    ) -> str:
+        """Route to tools, or back to the analyst for a no-tools final write."""
         messages = state["messages"]
         last_message = messages[-1]
         if not getattr(last_message, "tool_calls", None):
@@ -40,18 +42,22 @@ class ConditionalLogic:
             max_identical=self.max_identical_tool_calls,
         )
         if reason:
-            logger.warning("stopping tool loop (%s) instead of %s", reason, tool_node)
-            return clear_node
+            logger.warning(
+                "stopping tool loop (%s); %s writes the report without tools",
+                reason,
+                agent_node,
+            )
+            return agent_node
         return tool_node
 
     def should_continue_market(self, state: AgentState):
         """Determine if market analysis should continue."""
-        return self._tool_or_clear(state, "tools_market", "Msg Clear Market")
+        return self._tool_or_clear(state, "tools_market", "Msg Clear Market", "Market Analyst")
 
     def should_continue_market_technician(self, state: AgentState):
         """Determine if market-technician analysis should continue."""
         return self._tool_or_clear(
-            state, "tools_market_technician", "Msg Clear Market_technician"
+            state, "tools_market_technician", "Msg Clear Market_technician", "Market Technician"
         )
 
     def should_continue_social(self, state: AgentState):
@@ -62,19 +68,23 @@ class ConditionalLogic:
         back-compat); the returned ``clear_node`` label uses the v0.2.5
         rename so it matches the node registered by the execution plan.
         """
-        return self._tool_or_clear(state, "tools_social", "Msg Clear Sentiment")
+        return self._tool_or_clear(state, "tools_social", "Msg Clear Sentiment", "Sentiment Analyst")
 
     def should_continue_news(self, state: AgentState):
         """Determine if news analysis should continue."""
-        return self._tool_or_clear(state, "tools_news", "Msg Clear News")
+        return self._tool_or_clear(state, "tools_news", "Msg Clear News", "News Analyst")
 
     def should_continue_fundamentals(self, state: AgentState):
         """Determine if fundamentals analysis should continue."""
-        return self._tool_or_clear(state, "tools_fundamentals", "Msg Clear Fundamentals")
+        return self._tool_or_clear(
+            state, "tools_fundamentals", "Msg Clear Fundamentals", "Fundamentals Analyst"
+        )
 
     def should_continue_valuation(self, state: AgentState):
         """Determine if valuation analysis should continue."""
-        return self._tool_or_clear(state, "tools_valuation", "Msg Clear Valuation")
+        return self._tool_or_clear(
+            state, "tools_valuation", "Msg Clear Valuation", "Valuation Analyst"
+        )
 
     def should_continue_debate(self, state: AgentState) -> str:
         """Determine if debate should continue."""

@@ -46,7 +46,9 @@ class ScriptedChat(Runnable):
         self.seen.append(messages)
         text = _flatten(messages)
         self._n += 1
-        if "get_valuation_metrics" in text:
+        if "Do not call tools" in text or "Tool limit reached" in text:
+            message = _text_message("Final report from the tool outputs already gathered.")
+        elif "get_valuation_metrics" in text:
             message = _tool_message(
                 "get_valuation_metrics",
                 {"ticker": "AAPL", "trade_date": "2026-12-18"},
@@ -230,17 +232,23 @@ def _run_lane(monkeypatch, mode: str):
         config=cfg,
     )
     nodes: list[str] = []
+    reports: dict[str, str] = {}
     state = Propagator().create_initial_state("AAPL", "2026-12-18")
     for update in workflow.compile().stream(state, config={"recursion_limit": 80}, stream_mode="updates"):
         nodes.extend(update.keys())
-    return nodes, model, tool_log, budgets
+        for payload in update.values():
+            if isinstance(payload, dict):
+                for key in ("valuation_report", "news_report", "fundamentals_report"):
+                    if payload.get(key):
+                        reports[key] = payload[key]
+    return nodes, model, tool_log, budgets, reports
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("mode", ["research", "trading_desk"])
 def test_offline_graph_covers_both_lanes(monkeypatch, mode, caplog):
     with caplog.at_level("WARNING"):
-        nodes, model, tool_log, budgets = _run_lane(monkeypatch, mode)
+        nodes, model, tool_log, budgets, reports = _run_lane(monkeypatch, mode)
 
     for name in (
         "Fundamentals Analyst",
@@ -279,6 +287,7 @@ def test_offline_graph_covers_both_lanes(monkeypatch, mode, caplog):
     assert followed_up, "tool result never reached a later model turn"
     assert tool_log.count("get_valuation_metrics") == 3
     assert "identical_tool_call" in caplog.text
+    assert reports.get("valuation_report")
 
     assert sum(budget.spent_usd for budget in budgets) > 0
     assert sum(budget.tokens_used for budget in budgets) > 0

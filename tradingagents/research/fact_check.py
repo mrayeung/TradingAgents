@@ -23,7 +23,10 @@ _LABELS: tuple[tuple[str, str], ...] = (
     ("sbc adjusted fcf yield", "fcf_yield"),
     ("free cash flow yield", "fcf_yield"),
     ("fcf yield", "fcf_yield"),
+    ("return on tangible common equity", "rotce"),
     ("return on invested capital", "roic"),
+    ("eps growth", "eps_growth"),
+    ("rotce", "rotce"),
     ("roic", "roic"),
     ("net debt/ebitda", "net_debt_to_ebitda"),
     ("net debt to ebitda", "net_debt_to_ebitda"),
@@ -197,54 +200,74 @@ def fact_check_memo(
 
     result = FactCheck(missing_required=missing)
     lowered = text.lower()
+    label_hits = _label_hits(lowered)
     occupied: list[tuple[int, int]] = []
 
+    for index, (idx, end, metric) in enumerate(label_hits):
+        if any(not (end <= lo or idx >= hi) for lo, hi in occupied):
+            continue
+        next_label = label_hits[index + 1][0] if index + 1 < len(label_hits) else end + 64
+        window_end = min(next_label, end + 64)
+        window = text[end:window_end]
+        numbers = list(_NUMBER.finditer(window))
+        if not numbers:
+            continue
+        expected = _source_for(metric, source)
+        if not expected:
+            continue
+        # The number has to belong to this label. The next metric's number
+        # is outside the window, so ROTCE is not read as ROIC.
+        for match in numbers[: 2 if metric == "fair_value" else 1]:
+            raw = float(match.group(1))
+            unit = (match.group(2) or "").lower() or None
+            cited = _scale(raw, unit, expected[0])
+            matched = any(_close(cited, target, relative, absolute) for target in expected)
+            context = text[idx : end + match.end()].replace("\n", " ")
+            record = {
+                "metric": metric,
+                "memo_value": cited,
+                "source_value": expected[0] if len(expected) == 1 else expected,
+                "context": context,
+            }
+            result.checked.append(record)
+            if not matched:
+                result.mismatches.append(
+                    FactMismatch(
+                        metric=metric,
+                        memo_value=cited,
+                        source_value=float(expected[0]) if len(expected) == 1 else cited,
+                        context=context,
+                    )
+                )
+                if len(expected) > 1:
+                    result.mismatches[-1].source_value = expected[0]
+                    record["source_value"] = expected
+        occupied.append((idx, end + numbers[0].end()))
+    return result
+
+
+def _label_hits(lowered: str) -> list[tuple[int, int, str]]:
+    """Label spans that are not inside a longer token, longest label first."""
+    hits: list[tuple[int, int, str]] = []
+    taken: list[tuple[int, int]] = []
     for label, metric in _LABELS:
         start = 0
         while True:
             idx = lowered.find(label, start)
             if idx < 0:
                 break
-            start = idx + len(label)
-            if any(not (idx + len(label) <= lo or idx >= hi) for lo, hi in occupied):
+            end = idx + len(label)
+            start = end
+            before = lowered[idx - 1] if idx else ""
+            after = lowered[end] if end < len(lowered) else ""
+            if before.isalnum() or after.isalnum():
                 continue
-            window = text[idx + len(label) : idx + len(label) + 64]
-            numbers = list(_NUMBER.finditer(window))
-            if not numbers:
+            if any(not (end <= lo or idx >= hi) for lo, hi in taken):
                 continue
-            expected = _source_for(metric, source)
-            if not expected:
-                continue
-            # One cited number must match the source. A fair-value label may
-            # cite the low and the high; each cited number must match one bound.
-            for match in numbers[: 2 if metric == "fair_value" else 1]:
-                raw = float(match.group(1))
-                unit = (match.group(2) or "").lower() or None
-                cited = _scale(raw, unit, expected[0])
-                matched = any(_close(cited, target, relative, absolute) for target in expected)
-                context = text[idx : idx + len(label) + match.end()].replace("\n", " ")
-                record = {
-                    "metric": metric,
-                    "memo_value": cited,
-                    "source_value": expected[0] if len(expected) == 1 else expected,
-                    "context": context,
-                }
-                result.checked.append(record)
-                if not matched:
-                    result.mismatches.append(
-                        FactMismatch(
-                            metric=metric,
-                            memo_value=cited,
-                            source_value=float(expected[0]) if len(expected) == 1 else cited,
-                            context=context,
-                        )
-                    )
-                    if len(expected) > 1:
-                        # Store the bounds that were actually compared.
-                        result.mismatches[-1].source_value = expected[0]
-                        record["source_value"] = expected
-            occupied.append((idx, idx + len(label) + numbers[0].end()))
-    return result
+            hits.append((idx, end, metric))
+            taken.append((idx, end))
+    hits.sort(key=lambda item: item[0])
+    return hits
 
 
 def fact_check_node(state: dict) -> dict:

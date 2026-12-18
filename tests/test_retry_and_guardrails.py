@@ -199,11 +199,11 @@ def test_valuation_uses_state_messages_and_shared_loop_guard():
     assert logic.should_continue_valuation(third) == "tools_valuation"
 
     fourth = {"messages": history + [_ai("get_valuation_metrics", same, "h2"), _ai("get_valuation_metrics", same, "h3")]}
-    assert logic.should_continue_valuation(fourth) == "Msg Clear Valuation"
+    assert logic.should_continue_valuation(fourth) == "Valuation Analyst"
 
     many = [_ai("get_peer_comparables", {"peers": str(i)}, f"p{i}") for i in range(10)]
     eleventh = {"messages": many + [_ai("get_peer_comparables", {"peers": "x"}, "px")]}
-    assert logic.should_continue_valuation(eleventh) == "Msg Clear Valuation"
+    assert logic.should_continue_valuation(eleventh) == "Valuation Analyst"
     tenth = {"messages": many[:9] + [_ai("get_peer_comparables", {"peers": "x"}, "px")]}
     assert logic.should_continue_valuation(tenth) == "tools_valuation"
 
