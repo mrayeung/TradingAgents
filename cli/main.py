@@ -43,11 +43,6 @@ from cli.utils import (
     select_shallow_thinking_agent,
 )
 from tradingagents.default_config import DEFAULT_CONFIG
-from tradingagents.research.flags import (
-    agent_enabled,
-    per_ticker_portfolio_manager_node,
-    resolve_selected_analysts,
-)
 from tradingagents.graph.analyst_execution import (
     AnalystWallTimeTracker,
     build_analyst_execution_plan,
@@ -56,6 +51,11 @@ from tradingagents.graph.analyst_execution import (
 )
 from tradingagents.graph.trading_graph import TradingAgentsGraph
 from tradingagents.reporting import write_report_tree
+from tradingagents.research.flags import (
+    agent_enabled,
+    per_ticker_portfolio_manager_node,
+    resolve_selected_analysts,
+)
 
 console = Console()
 
