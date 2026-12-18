@@ -10,6 +10,15 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Universe sector map, EODHD symbols, and a screen dry-run.** The numeric
+  screen reads `tab` and `cluster` from `config/universe.csv` and applies
+  the financials, utilities, REIT, midstream, and commodities overrides
+  without a manual sector tag. Royalty clusters pass the commodities
+  price-taker rule. EODHD symbols gain `.US` when they have no exchange,
+  and `BRK.B` becomes `BRK-B.US`. `tradingagents research --dry-run` screens
+  without an LLM. `TERMINAL_MODE=desk` (or `OASIS_TERMINAL_MODE`) pins the
+  process to the trading desk.
+
 - **Master universe and research cadence.** `config/universe.csv`
   (`ticker,tab,cluster,status,basket`) is the default list for the numeric
   screen and the batch portfolio manager. `POST /research/one-off` screens

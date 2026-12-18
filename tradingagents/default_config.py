@@ -3,6 +3,14 @@ import os
 _TRADINGAGENTS_HOME = os.path.join(os.path.expanduser("~"), "tradingagents")
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
+
+def _process_terminal_mode() -> str:
+    """Code default, replaced when the process is pinned to the trading desk."""
+    from tradingagents.research.flags import env_terminal_mode
+
+    return env_terminal_mode() or "research"
+
+
 # Single source of truth for env-var → config-key overrides. To expose
 # a new config key for environment-based override, add a row here — no
 # entry-point script changes required. Coercion is driven by the type
@@ -285,10 +293,10 @@ DEFAULT_CONFIG = _apply_env_overrides({
     # -----------------------------------------------------------------------
     # ``terminal_mode`` "research" is the product default. "trading_desk"
     # keeps the historical per-name graph shape when the agent flags below
-    # are also flipped back on. A config that omits these blocks entirely
-    # (callers that predate them) is treated as the legacy desk by
-    # ``tradingagents.research.flags``.
-    "terminal_mode": "research",
+    # are also flipped back on. A config that omits the key is still
+    # research unless TERMINAL_MODE or OASIS_TERMINAL_MODE pins the process.
+    # "desk" is the alias for "trading_desk" (the live Render desk).
+    "terminal_mode": _process_terminal_mode(),
     # Desk agents (trader, risk debators, and the rest of DESK_AGENTS) raise
     # unless this is true or terminal_mode is "trading_desk".
     "allow_trading_agents": False,

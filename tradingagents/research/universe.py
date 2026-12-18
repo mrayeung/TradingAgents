@@ -18,6 +18,34 @@ COLUMNS = ("ticker", "tab", "cluster", "status", "basket")
 
 _BASKET_2 = {"2", "basket 2", "basket_2"}
 
+# Universe tab → numeric_screen.sector_overrides key. Tabs that are not
+# listed keep the industrial / technology gates (screen_sector is None).
+_TAB_TO_SECTOR = {
+    "financials": "financials",
+    "utilities": "utilities",
+    "real estate": "reits",
+    "commodities": "commodities",
+}
+
+
+def screen_sector_for(tab: str, cluster: str) -> str | None:
+    """Map a universe tab and cluster onto a sector override.
+
+    Energy is industrial except the Midstream cluster, which uses the
+    midstream leverage cap. Every other tab is either one override or the
+    default industrial gates.
+    """
+    tab_key = (tab or "").strip().lower()
+    cluster_key = (cluster or "").strip().lower()
+    if cluster_key == "midstream" or tab_key == "midstream":
+        return "midstream"
+    return _TAB_TO_SECTOR.get(tab_key)
+
+
+def is_royalty_cluster(cluster: str) -> bool:
+    text = (cluster or "").strip().lower()
+    return "royalt" in text or text.startswith("stream")
+
 
 def _repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
@@ -48,6 +76,20 @@ class UniverseRow:
         if self.is_speculative():
             return "basket_2"
         return None
+
+    def screen_sector(self) -> str | None:
+        """Sector override for the numeric screen, or None for the industrial gates.
+
+        ``None`` is the default path (technology, industrials, healthcare,
+        staples, discretionary, catalysts, nuclear, and energy outside
+        midstream). Those names keep the SBC-adjusted FCF, conversion, ROIC,
+        and net-debt gates.
+        """
+        return screen_sector_for(self.tab, self.cluster)
+
+    def is_royalty_name(self) -> bool:
+        """Commodities royalty / stream clusters pass the price-taker rule."""
+        return is_royalty_cluster(self.cluster)
 
     def as_dict(self) -> dict[str, str]:
         return {

@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from tradingagents.dataflows.config import get_config
 from tradingagents.research.cadence import daily_code_reprice
 from tradingagents.research.execution import run_handoff
+from tradingagents.research.flags import terminal_mode
 from tradingagents.research.pipeline import run_research_batch
 from tradingagents.research.schedules import (
     due_schedules,
@@ -97,7 +98,7 @@ def research_flags() -> dict:
     """Agent, loop, and Quant HMM switches the server is running with."""
     config = get_config()
     return {
-        "terminal_mode": config.get("terminal_mode"),
+        "terminal_mode": terminal_mode(config),
         "agents": config.get("agents", {}),
         "loops": config.get("loops", {}),
         "memory_feedback": config.get("memory_feedback", {}),

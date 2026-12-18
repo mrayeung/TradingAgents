@@ -15,6 +15,7 @@ runtime to attach.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -104,17 +105,42 @@ def agent_enabled(config: dict | None, name: str) -> bool:
     return bool(agents[name])
 
 
+def normalize_terminal_mode(value: str | None) -> str | None:
+    """Fold the ``desk`` alias onto ``trading_desk``. Empty values are absent."""
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    if text in {"desk", "trading_desk"}:
+        return "trading_desk"
+    return text
+
+
+def env_terminal_mode() -> str | None:
+    """Process pin from ``TERMINAL_MODE`` or ``OASIS_TERMINAL_MODE``.
+
+    ``desk`` and ``trading_desk`` both return ``trading_desk``. An unset or
+    blank variable returns None so the code default stays research.
+    """
+    raw = os.environ.get("TERMINAL_MODE")
+    if raw is None or not str(raw).strip():
+        raw = os.environ.get("OASIS_TERMINAL_MODE")
+    if raw is None or not str(raw).strip():
+        return None
+    return normalize_terminal_mode(str(raw))
+
+
 def trading_agents_opted_in(config: dict | None) -> bool:
     """True when the caller explicitly allowed trading-desk agents.
 
-    Either ``allow_trading_agents: true`` or ``terminal_mode: "trading_desk"``
-    is enough. Omitting both keeps the research terminal.
+    ``allow_trading_agents: true``, ``terminal_mode`` ``trading_desk`` (or
+    the ``desk`` alias), or a process pin of ``TERMINAL_MODE=desk`` when
+    the config does not set a mode, is enough.
     """
-    if not config:
-        return False
-    if config.get("allow_trading_agents") is True:
+    if config and config.get("allow_trading_agents") is True:
         return True
-    return config.get("terminal_mode") == "trading_desk"
+    return terminal_mode(config) == "trading_desk"
 
 
 def assert_desk_agents_allowed(config: dict | None) -> None:
@@ -264,14 +290,36 @@ def use_parallel_analysts(config: dict | None, parallel_requested: bool) -> bool
 
 
 def terminal_mode(config: dict | None) -> str:
-    """Research unless the caller sets another mode.
+    """Research unless the caller or the process pin says otherwise.
 
-    A missing config, or a config that omits ``terminal_mode``, is
-    ``"research"``. ``"trading_desk"`` is the explicit legacy opt-in.
+    An explicit ``terminal_mode`` on ``config`` wins, and ``desk`` is the
+    ``trading_desk`` alias. When the key is missing, ``TERMINAL_MODE`` or
+    ``OASIS_TERMINAL_MODE`` is the process pin. Otherwise the mode is
+    ``research``.
     """
-    if not config or not config.get("terminal_mode"):
-        return "research"
-    return str(config["terminal_mode"])
+    if config and "terminal_mode" in config:
+        explicit = normalize_terminal_mode(config.get("terminal_mode"))
+        if explicit:
+            return explicit
+    return env_terminal_mode() or "research"
+
+
+def apply_process_terminal_mode() -> str | None:
+    """Write the env pin onto the live config when one is set.
+
+    The research default is replaced so ``TERMINAL_MODE=desk`` keeps a
+    Render trading desk on. A config that already selected a mode other
+    than ``research`` is left alone.
+    """
+    pinned = env_terminal_mode()
+    if not pinned:
+        return None
+    from tradingagents.dataflows.config import get_config, set_config
+
+    current = normalize_terminal_mode(get_config().get("terminal_mode"))
+    if current in (None, "research"):
+        set_config({"terminal_mode": pinned})
+    return pinned
 
 
 def resolve_selected_analysts(

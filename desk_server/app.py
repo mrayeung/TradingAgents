@@ -47,9 +47,13 @@ from desk_adapter.protocol import SCHEMA_VERSION
 from desk_server.events import sse_format
 from desk_server.research_routes import router as research_router
 from desk_server.runner import RunHandle, run_blocking
+from tradingagents.research.flags import apply_process_terminal_mode
 
 app = FastAPI(title="TradingDesk engine", version="0.0.1")
 app.include_router(research_router)
+# TERMINAL_MODE=desk (or OASIS_TERMINAL_MODE) pins this process to the
+# trading desk. The research default stays in place when the variable is unset.
+apply_process_terminal_mode()
 
 # Allow the local Next.js dev server (port 3000) and any production origin
 # to reach the API.  Credentials are not sent, so allow_credentials=False is fine.

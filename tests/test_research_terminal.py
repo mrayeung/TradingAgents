@@ -25,7 +25,7 @@ from tradingagents.agents.schemas import PortfolioRating, ResearchPlan, render_r
 from tradingagents.agents.trader.trader import create_trader
 from tradingagents.agents.utils.regime_tools import _reco_bias
 from tradingagents.dataflows.config import get_config, set_config
-from tradingagents.dataflows.eodhd import parse_fundamentals
+from tradingagents.dataflows.eodhd import normalize_eodhd_symbol, parse_fundamentals
 from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.graph.conditional_logic import ConditionalLogic
 from tradingagents.graph.setup import GraphSetup
@@ -37,10 +37,14 @@ from tradingagents.research.execution import run_handoff
 from tradingagents.research.fact_check import fact_check_memo
 from tradingagents.research.flags import (
     TradingDeskOptInError,
+    apply_process_terminal_mode,
+    assert_desk_agents_allowed,
     dispatch_agent,
+    env_terminal_mode,
     grading_enabled,
     run_trigger_loop,
     terminal_mode,
+    trading_agents_opted_in,
 )
 from tradingagents.research.loops import inner_trigger, middle_trigger, outer_trigger
 from tradingagents.research.numeric_screen import run_numeric_screen
@@ -54,7 +58,12 @@ from tradingagents.research.schedules import (
     schedule_definitions,
 )
 from tradingagents.research.thesis import ThesisBook, criterion_triggered
-from tradingagents.research.universe import UniverseRow, load_universe, universe_path
+from tradingagents.research.universe import (
+    UniverseRow,
+    load_universe,
+    screen_sector_for,
+    universe_path,
+)
 
 
 def _cfg() -> dict:
@@ -1090,3 +1099,183 @@ class TestResearchCadence:
         assert is_due("trading_desk_twice_daily", off_slot, desk_cfg) is False
         weekend = datetime(2026, 12, 12, 5, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
         assert is_due("trading_desk_twice_daily", weekend, desk_cfg) is False
+
+
+@pytest.mark.unit
+class TestUniverseSectorMap:
+    def test_every_tab_maps_onto_an_override_or_the_industrial_default(self):
+        rows = load_universe(universe_path(_cfg()))
+        counts: dict[str, int] = {}
+        for row in rows:
+            sector = row.screen_sector() or "industrial"
+            counts[sector] = counts.get(sector, 0) + 1
+            assert sector in {
+                "industrial",
+                "financials",
+                "utilities",
+                "reits",
+                "midstream",
+                "commodities",
+            }
+        assert counts == {
+            "industrial": 325,
+            "financials": 48,
+            "utilities": 8,
+            "reits": 10,
+            "midstream": 5,
+            "commodities": 25,
+        }
+        assert screen_sector_for("Energy", "Integrated majors") is None
+        assert screen_sector_for("Energy", "Midstream") == "midstream"
+        assert screen_sector_for("Technology", "Semi equipment") is None
+        assert screen_sector_for("Catalysts", "FDA catalyst") is None
+        royalties = [row.ticker for row in rows if row.is_royalty_name()]
+        assert royalties == ["FNV", "WPM", "RGLD"]
+
+    def test_screen_applies_the_universe_sector_without_a_manual_tag(self):
+        def provider(ticker: str) -> dict:
+            if ticker == "JPM":
+                return {"roe": 0.15, "rotce": 0.18, "price_to_tangible_book": 1.4}
+            if ticker == "NEE":
+                return {"rate_base_growth": 0.04, "eps_growth": 0.05, "net_debt_to_ebitda": 5.0}
+            if ticker == "PLD":
+                return {"affo_yield": 0.05, "affo_growth": 0.02, "net_debt_to_ebitda": 5.4}
+            if ticker == "WMB":
+                return _good(leverage=4.0)
+            return _good()
+
+        result = run_numeric_screen(
+            ["ASML", "JPM", "NEE", "PLD", "WMB", "FNV", "NEM"],
+            provider,
+            config=_cfg(),
+            as_of="2026-06-01",
+        )
+        by_ticker = {row.ticker: row for row in result.passed + result.rejected}
+        assert by_ticker["ASML"].sector is None and by_ticker["ASML"].passed
+        assert by_ticker["JPM"].sector == "financials" and by_ticker["JPM"].passed
+        assert by_ticker["NEE"].sector == "utilities" and by_ticker["NEE"].passed
+        assert by_ticker["PLD"].sector == "reits" and by_ticker["PLD"].passed
+        assert by_ticker["WMB"].sector == "midstream" and by_ticker["WMB"].passed
+        assert by_ticker["FNV"].sector == "commodities" and by_ticker["FNV"].passed
+        assert by_ticker["FNV"].extra["royalty"] is True
+        assert by_ticker["NEM"].passed is False
+        assert by_ticker["NEM"].reasons[0].startswith("price-taker rule")
+
+
+@pytest.mark.unit
+class TestEodhdSymbols:
+    def test_universe_tickers_normalize_to_eodhd_symbols(self):
+        expected = {
+            "BRK.B": "BRK-B.US",
+            "SHA0.DE": "SHA0.DE",
+            "2050.HK": "2050.HK",
+            "601689.SS": "601689.SS",
+            "6324.T": "6324.T",
+            "600699.SS": "600699.SS",
+            "CSU.TO": "CSU.TO",
+            "AC.MX": "AC.MX",
+            "ASML": "ASML.US",
+        }
+        for raw, symbol in expected.items():
+            assert normalize_eodhd_symbol(raw) == symbol
+        for row in load_universe(universe_path(_cfg())):
+            symbol = normalize_eodhd_symbol(row.ticker)
+            assert symbol.count(".") == 1
+            assert not symbol.endswith(".B.US")
+
+    def test_fetch_requests_the_normalized_symbol(self, monkeypatch):
+        from tradingagents.dataflows.eodhd import fetch_fundamentals
+
+        monkeypatch.setenv("EODHD_API_KEY", "test-token")
+
+        class _Response:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"Highlights": {}}
+
+        class _Session:
+            def __init__(self):
+                self.urls: list[str] = []
+
+            def get(self, url, params=None, timeout=None):
+                self.urls.append(url)
+                return _Response()
+
+        session = _Session()
+        fetch_fundamentals("BRK.B", session=session)
+        fetch_fundamentals("ASML", session=session)
+        fetch_fundamentals("6324.T", session=session)
+        assert session.urls == [
+            "https://eodhd.com/api/fundamentals/BRK-B.US",
+            "https://eodhd.com/api/fundamentals/ASML.US",
+            "https://eodhd.com/api/fundamentals/6324.T",
+        ]
+
+
+@pytest.mark.unit
+class TestResearchDryRunCli:
+    def test_dry_run_screens_named_tickers_without_an_llm(self, monkeypatch):
+        from typer.testing import CliRunner
+
+        import cli.main as cli_main
+
+        calls = {"n": 0}
+
+        def fake_fetch(ticker, *args, **kwargs):
+            calls["n"] += 1
+            if ticker == "JPM":
+                return {"roe": 0.2, "rotce": 0.2, "price_to_tangible_book": 1.1}
+            if ticker == "NEM":
+                return _good()
+            return _good(fcf=0.09 if ticker == "ASML" else 0.04)
+
+        monkeypatch.setattr("tradingagents.dataflows.eodhd.fetch_fundamentals", fake_fetch)
+        result = CliRunner().invoke(
+            cli_main.app,
+            ["research", "--dry-run", "--tickers", "ASML,JPM,NEM"],
+        )
+        assert result.exit_code == 0, result.output
+        assert "use_llm=false" in result.output
+        assert "ASML" in result.output and "industrial" in result.output
+        assert "financials" in result.output
+        assert "commodities" in result.output
+        assert "price-taker rule" in result.output
+        assert "fcf_yield rank: ASML 0.0900" in result.output
+        assert calls["n"] == 3
+
+
+@pytest.mark.unit
+class TestTerminalModePin:
+    def test_desk_alias_and_env_pin(self, monkeypatch):
+        monkeypatch.delenv("TERMINAL_MODE", raising=False)
+        monkeypatch.delenv("OASIS_TERMINAL_MODE", raising=False)
+        assert env_terminal_mode() is None
+        assert terminal_mode(None) == "research"
+        assert terminal_mode({}) == "research"
+        assert trading_agents_opted_in({}) is False
+
+        monkeypatch.setenv("TERMINAL_MODE", "desk")
+        assert terminal_mode(None) == "trading_desk"
+        assert terminal_mode({}) == "trading_desk"
+        assert trading_agents_opted_in({}) is True
+        assert terminal_mode({"terminal_mode": "research"}) == "research"
+        with pytest.raises(TradingDeskOptInError):
+            assert_desk_agents_allowed({"terminal_mode": "research", "agents": {"trader": True}})
+        assert_desk_agents_allowed({"agents": {"trader": True}})
+
+        monkeypatch.delenv("TERMINAL_MODE")
+        monkeypatch.setenv("OASIS_TERMINAL_MODE", "trading_desk")
+        assert terminal_mode({}) == "trading_desk"
+        assert terminal_mode({"terminal_mode": "desk"}) == "trading_desk"
+
+    def test_apply_process_pin_replaces_the_research_default(self, monkeypatch):
+        previous = get_config()
+        monkeypatch.setenv("TERMINAL_MODE", "desk")
+        try:
+            set_config({"terminal_mode": "research"})
+            assert apply_process_terminal_mode() == "trading_desk"
+            assert get_config()["terminal_mode"] == "trading_desk"
+        finally:
+            set_config({"terminal_mode": previous.get("terminal_mode", "research")})

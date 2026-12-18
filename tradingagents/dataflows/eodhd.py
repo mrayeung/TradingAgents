@@ -18,9 +18,41 @@ is the HTTP client and is not used unless a provider asks for the network.
 from __future__ import annotations
 
 import os
+import re
 from typing import Any
 
 import requests
+
+# EODHD exchange suffixes that already appear on a symbol, or that are a
+# single letter and must not be mistaken for a US class share (BRK.B).
+_EXCHANGE_SUFFIXES = frozenset({
+    "US", "TO", "V", "L", "DE", "F", "HK", "SS", "SZ", "T", "MX", "PA",
+    "AS", "SW", "MI", "MC", "BR", "SA", "AX", "NZ", "KS", "KQ", "TW",
+    "TWO", "SI", "BK", "JK", "NS", "BO", "OL", "ST", "HE", "CO", "VI",
+    "IR", "IS", "TA", "WAR", "PR", "BA", "SN", "JO", "MU", "HM", "DU",
+    "BE", "LS", "AT",
+})
+
+
+def normalize_eodhd_symbol(ticker: str) -> str:
+    """Turn a universe ticker into the symbol EODHD expects.
+
+    A bare US listing becomes ``AAPL.US``. A class share such as ``BRK.B``
+    becomes ``BRK-B.US``. A symbol that already names an exchange
+    (``CSU.TO``, ``2050.HK``, ``6324.T``, ``SHA0.DE``, ``AC.MX``,
+    ``601689.SS``) is left unchanged.
+    """
+    symbol = (ticker or "").strip().upper()
+    if not symbol:
+        return symbol
+    if "." in symbol:
+        head, _, tail = symbol.rpartition(".")
+        if tail in _EXCHANGE_SUFFIXES:
+            return symbol
+        if re.fullmatch(r"[A-Z0-9]+", head) and re.fullmatch(r"[A-Z]", tail):
+            return f"{head}-{tail}.US"
+        return symbol
+    return f"{symbol}.US"
 
 
 def _num(value: Any) -> float | None:
@@ -183,11 +215,11 @@ def fetch_fundamentals(
     timeout: float = 30.0,
     session: requests.Session | None = None,
 ) -> dict:
-    """GET ``/fundamentals/{SYMBOL}``. US tickers without an exchange become ``.US``."""
+    """GET ``/fundamentals/{SYMBOL}``. See ``normalize_eodhd_symbol``."""
     token = api_token or os.environ.get("EODHD_API_KEY") or ""
     if not token:
         raise RuntimeError("EODHD_API_KEY is not set")
-    symbol = ticker if "." in ticker else f"{ticker}.US"
+    symbol = normalize_eodhd_symbol(ticker)
     url = f"{base_url.rstrip('/')}/fundamentals/{symbol}"
     client = session or requests
     response = client.get(url, params={"api_token": token, "fmt": "json"}, timeout=timeout)

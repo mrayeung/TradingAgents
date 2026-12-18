@@ -320,9 +320,10 @@ def run_numeric_screen(
     ``provider`` returns a flat metrics dict or an EODHD fundamentals payload.
     ``baskets`` maps ticker → basket id (``basket_2``, ``fda``, …).
     ``sectors`` maps ticker → sector (``financials``, ``utilities``, ``reits``,
-    ``midstream``, ``commodities``). A ``sector`` field on the metrics dict
-    is used when the map has no entry. An empty ticker list reads
-    ``config/universe.csv``.
+    ``midstream``, ``commodities``) and wins over the universe. With no manual
+    tag, ``tab`` and ``cluster`` from ``config/universe.csv`` select the
+    override. A ``sector`` field on the metrics dict is the last fallback.
+    An empty ticker list reads ``config/universe.csv``.
     """
     tickers, baskets, _meta = resolve_universe_inputs(list(tickers) if tickers else None, baskets, config)
     cuts = _screen_config(config)
@@ -345,7 +346,17 @@ def run_numeric_screen(
         else:
             fetch_error = None
 
-        sector = _normalize_sector(sector_map.get(symbol) or raw.get("sector"))
+        meta = _meta.get(symbol)
+        if meta is not None and meta.is_royalty_name() and raw.get("royalty") is not False:
+            raw = dict(raw)
+            raw["royalty"] = True
+        manual = sector_map.get(symbol)
+        if manual:
+            sector = _normalize_sector(manual)
+        elif meta is not None and meta.screen_sector():
+            sector = meta.screen_sector()
+        else:
+            sector = _normalize_sector(raw.get("sector") if isinstance(raw.get("sector"), str) else None)
         reasons = (
             [fetch_error]
             if fetch_error
