@@ -291,6 +291,72 @@ def _normalize_sector(sector: str | None) -> str | None:
     return _SECTOR_ALIASES.get(key, key)
 
 
+ROYALTY_MIN_FCF_MARGIN = 0.40
+ROYALTY_MAX_NET_DEBT_TO_EBITDA = 2.0
+
+
+def _royalty_fcf_margin(metrics: dict[str, Any]) -> float | None:
+    """SBC-adjusted FCF / revenue. Conversion is not the royalty gate."""
+    fcf = _metric(metrics, "sbc_adjusted_fcf")
+    revenue = _metric(metrics, "revenue")
+    if fcf is not None and revenue:
+        return fcf / revenue
+    return _metric(metrics, "sbc_adjusted_fcf_margin")
+
+
+def _royalty_reasons(metrics: dict[str, Any]) -> list[str]:
+    """Royalty and streaming names: FCF margin and 2.0x net debt, no ROIC, no conversion penalty.
+
+    Without revenue the margin cannot be formed, so the positive-FCF check
+    stays in place and this list is empty.
+    """
+    margin = _royalty_fcf_margin(metrics)
+    if margin is None and _metric(metrics, "revenue") is None:
+        return []
+    if margin is None:
+        return ["missing sbc_adjusted_fcf_margin"]
+    if margin < ROYALTY_MIN_FCF_MARGIN:
+        return [
+            f"sbc_adjusted_fcf_margin {margin:.4f} is below min {ROYALTY_MIN_FCF_MARGIN:.4f}"
+        ]
+    return []
+
+
+def _fill_unreported_royalty_capex(raw: dict[str, Any]) -> dict[str, Any]:
+    """A royalty filer with no capex tag has no sustaining PP&E spend to subtract.
+
+    Stream and royalty acquisitions stay out of capex. They are not the
+    PaymentsToAcquirePropertyPlantAndEquipment line.
+    """
+    if not _is_royalty(raw) or _metric(raw, "sbc_adjusted_fcf") is not None:
+        return raw
+    if raw.get("capex") is not None or raw.get("latest_capex") is not None:
+        return raw
+    ocf = raw.get("latest_operating_cash_flow")
+    if not isinstance(ocf, (int, float)) or isinstance(ocf, bool):
+        return raw
+    sbc = raw.get("latest_sbc")
+    if sbc is None:
+        sbc = raw.get("stock_based_compensation") or 0.0
+    if not isinstance(sbc, (int, float)) or isinstance(sbc, bool):
+        sbc = 0.0
+    updated = dict(raw)
+    updated["capex"] = 0.0
+    updated["royalty_capex_not_reported"] = True
+    updated["sbc_adjusted_fcf"] = float(ocf) - abs(float(sbc))
+    ends = dict(updated.get("period_ends") or {})
+    stamp = ends.get("latest_operating_cash_flow") or ends.get("operating_cash_flow")
+    if stamp:
+        ends["capex"] = stamp
+        ends["sbc_adjusted_fcf"] = stamp
+        ends["sbc_adjusted_fcf_margin"] = stamp
+    revenue = _metric(updated, "revenue")
+    if revenue:
+        updated["sbc_adjusted_fcf_margin"] = updated["sbc_adjusted_fcf"] / revenue
+    updated["period_ends"] = ends
+    return updated
+
+
 def _is_royalty(metrics: dict[str, Any]) -> bool:
     flag = metrics.get("royalty")
     if flag is True:
@@ -317,12 +383,18 @@ def _evaluate(
     def skipped(metric: str) -> bool:
         return metric in always_skip or (catalyst and metric in catalyst_skip)
 
-    if sector == "commodities" and override.get("royalty_only", True) and not _is_royalty(metrics):
+    royalty = _is_royalty(metrics)
+    if sector == "commodities" and override.get("royalty_only", True) and not royalty:
         return ["price-taker rule: only royalty names pass in commodities"]
 
     reasons: list[str] = []
 
-    if not skipped("sbc_adjusted_fcf"):
+    royalty_margin_known = royalty and (
+        _metric(metrics, "revenue") is not None or _royalty_fcf_margin(metrics) is not None
+    )
+    if royalty:
+        reasons.extend(_royalty_reasons(metrics))
+    if not royalty_margin_known and not skipped("sbc_adjusted_fcf"):
         fcf = _metric(metrics, "sbc_adjusted_fcf")
         if fcf is None:
             reason = _missing("sbc_adjusted_fcf", catalyst, catalyst_skip | always_skip)
@@ -334,7 +406,9 @@ def _evaluate(
                 "after subtracting stock-based compensation"
             )
 
-    if not skipped("fcf_conversion") and metrics.get("fcf_quality_basis") == "sbc_adjusted_fcf_margin":
+    if royalty:
+        pass
+    elif not skipped("fcf_conversion") and metrics.get("fcf_quality_basis") == "sbc_adjusted_fcf_margin":
         margin = _metric(metrics, "sbc_adjusted_fcf_margin")
         quality = (load_sector_debt_rules().get("fcf_quality") or {})
         floor = float(quality.get("min_sbc_adjusted_fcf_margin", cuts.get("min_sbc_adjusted_fcf_margin", 0.0)))
@@ -358,7 +432,7 @@ def _evaluate(
                 f"fcf_conversion {conversion:.4f} below min {floor:.4f}"
             )
 
-    if not skipped("roic"):
+    if not royalty and not skipped("roic"):
         roic = _metric(metrics, "roic")
         floor = float(cuts["min_roic"])
         if roic is None:
@@ -370,7 +444,11 @@ def _evaluate(
 
     if not skipped("net_debt_to_ebitda"):
         leverage = _metric(metrics, "net_debt_to_ebitda")
-        cap = float(override.get("max_net_debt_to_ebitda", cuts["max_net_debt_to_ebitda"]))
+        cap = (
+            ROYALTY_MAX_NET_DEBT_TO_EBITDA
+            if royalty
+            else float(override.get("max_net_debt_to_ebitda", cuts["max_net_debt_to_ebitda"]))
+        )
         if leverage is None:
             reason = _missing("net_debt_to_ebitda", catalyst, catalyst_skip | always_skip)
             if reason:
@@ -775,6 +853,8 @@ def run_numeric_screen(
         if meta is not None and meta.is_royalty_name() and raw.get("royalty") is not False:
             raw = dict(raw)
             raw["royalty"] = True
+        if raw.get("royalty"):
+            raw = _fill_unreported_royalty_capex(raw)
         if meta is not None:
             group_basket, group_cluster, group_tab = meta.basket, meta.cluster, meta.tab
         else:
@@ -800,6 +880,14 @@ def run_numeric_screen(
             # override. Debt policy follows the universe tab otherwise.
             if forced is None or forced == meta.screen_sector():
                 policy = classify_debt_policy(symbol, meta.tab, meta.cluster, meta.basket)
+        if raw.get("royalty") and isinstance(policy, dict):
+            policy = dict(policy)
+            current_cap = policy.get("max_nd_ebitda")
+            policy["max_nd_ebitda"] = (
+                ROYALTY_MAX_NET_DEBT_TO_EBITDA
+                if current_cap is None
+                else min(float(current_cap), ROYALTY_MAX_NET_DEBT_TO_EBITDA)
+            )
         if policy is not None and policy.get("kind") == "payments":
             # V, MA, and PYPL stay on the corporate leverage check.
             sector = None
@@ -823,6 +911,22 @@ def run_numeric_screen(
             if raw.get("fcf_quality_basis") == "sbc_adjusted_fcf_margin":
                 required = [name for name in required if name != "fcf_conversion"]
                 required.append("sbc_adjusted_fcf_margin")
+            if raw.get("royalty"):
+                required = [
+                    name for name in required if name not in {"roic", "fcf_conversion"}
+                ]
+                margin = _royalty_fcf_margin(raw)
+                if _metric(raw, "revenue") is not None or margin is not None:
+                    if "sbc_adjusted_fcf_margin" not in required:
+                        required.append("sbc_adjusted_fcf_margin")
+                    required = [name for name in required if name != "sbc_adjusted_fcf"]
+                if margin is not None:
+                    raw = dict(raw)
+                    raw["sbc_adjusted_fcf_margin"] = margin
+                    ends = dict(raw.get("period_ends") or {})
+                    if ends.get("sbc_adjusted_fcf") and "sbc_adjusted_fcf_margin" not in ends:
+                        ends["sbc_adjusted_fcf_margin"] = ends["sbc_adjusted_fcf"]
+                        raw["period_ends"] = ends
             reasons = list(reasons) + _stale_reasons(raw, required, day)
             raw["ticker"] = symbol
             reasons, debt_flags = enforce_sector_debt(reasons, raw, policy, day)
@@ -837,7 +941,12 @@ def run_numeric_screen(
                     and not reason.startswith("stale roic")
                     and not reason.startswith("stale debt")
                 ]
-                if "review debt_line_discontinued" not in reasons:
+                tech_retired = (
+                    isinstance(policy, dict)
+                    and policy.get("kind") == "tech"
+                    and raw.get("retired_borrowings_zeroed")
+                )
+                if not tech_retired and "review debt_line_discontinued" not in reasons:
                     reasons.append("review debt_line_discontinued")
             raw = dict(raw)
             memo_fields = [str(item) for item in (raw.get("memo_required_fields") or [])]
@@ -927,6 +1036,47 @@ def run_numeric_screen(
     _annotate_banks(screened.all_rows(), cuts)
     _annotate_midstream_lps(screened.all_rows())
     return screened
+
+
+def screen_eligible_for_data_gap_gate(row: ScreenRow) -> bool:
+    """10-K filers in the screen. Catalysts (Basket 2) are outside the <15% gate.
+
+    20-F and 40-F filers are manual coverage. Not-investable names and names
+    with no companyfacts are not screen-eligible. A Catalysts tab row or a
+    basket-2 / FDA row is excluded even when it files a 10-K.
+    """
+    if row.outcome in {"excluded", "not_investable", "manual_coverage"}:
+        return False
+    if row.catalyst:
+        return False
+    extra = row.extra or {}
+    tab = str(extra.get("universe_tab") or "").strip().lower()
+    if tab == "catalysts":
+        return False
+    basket = str(row.basket or extra.get("universe_basket") or "").strip().lower()
+    if basket in {"2", "basket_2", "basket 2", "fda"}:
+        return False
+    return extra.get("annual_form") == "10-K"
+
+
+def ten_k_data_gap_rate(rows: Iterable[ScreenRow]) -> dict[str, float | int]:
+    """Fundamentals data-gap rate for the 10-K screen gate.
+
+    Price-only gaps stay in the denominator and out of the numerator. The
+    gate is the share of eligible 10-K filers whose gap is not a missing price.
+    """
+    eligible = [row for row in rows if screen_eligible_for_data_gap_gate(row)]
+    gaps = [
+        row
+        for row in eligible
+        if row.outcome == "data_gap" and not (row.extra or {}).get("price_only_data_gap")
+    ]
+    count = len(eligible)
+    return {
+        "eligible": count,
+        "data_gap": len(gaps),
+        "rate": (len(gaps) / count) if count else 0.0,
+    }
 
 
 def justified_ptbv(rotce: float | None, *, coe: float = 0.11, growth: float = 0.04) -> float | None:

@@ -157,8 +157,11 @@ Circuit breaker on repeated failures.
 
 ## Open follow-ups
 
-- **NVR:** EBIT fallback is not firing.
-- **PCAR:** verify zero debt in the industrial segment before allowlisting.
+- **NVR:** resolved. OperatingIncomeLoss is absent. EBIT is domestic pretax
+  plus InterestPaidNet. The FY2025 manual debt override stays.
+- **PCAR:** resolved, not allowlisted. No current borrowings stock, but FY2025
+  InterestPaid is $693m and long-term debt issued/repaid is about $3b.
+  Captive-finance debt is not separable from the industrial segment.
 - **ALNY:** royalty liability needs a manual debt entry.
 - **Commodities and Real Estate:** 0 Tier 1 passers is suspect. Check that
   royalties are handled and that REITs are screened on FFO/AFFO.

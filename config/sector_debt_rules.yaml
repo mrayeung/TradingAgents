@@ -42,7 +42,13 @@ debt_free_allowlist:
   # Checked, NOT allowlisted:
   # GGG: notes payable to banks $23m + current LTD $1.6m at FY2025 and new
   #   long-term debt in 2026. Net cash, so the normal debt test passes it.
+  #   The screen sums ShortTermBankLoansAndNotesPayable with the long-term split.
   # ERIE: Financials tab, which has no corporate leverage test. Not needed.
+  # PCAR checked 2026-12-18, NOT allowlisted. Companyfacts have no current
+  #   borrowings stock (only a $0.9m finance lease). FY2025 still shows about
+  #   $3.1b of long-term debt issued, $2.8b repaid, and InterestPaid of $693m.
+  #   Industrial-segment debt is not separable from the captive finance book.
+  #   It stays on captive_finance_tickers.
 
 manual_debt_override:
   NVR:
