@@ -1,0 +1,189 @@
+"""EODHD fundamentals for the numeric screen.
+
+The screen needs three figures, all derived from the fundamentals payload
+(no LLM):
+
+* SBC-adjusted FCF yield = (free cash flow − stock-based compensation) / market cap.
+  Free cash flow adds back non-cash SBC, so subtracting it is the conservative
+  cash yield.
+* ROIC = NOPAT / invested capital, with NOPAT = operating income × (1 − tax rate)
+  and invested capital = equity + debt − cash.
+* Net debt / EBITDA from the balance sheet and income statement.
+
+``parse_fundamentals`` is pure and is what the tests call. ``fetch_fundamentals``
+is the HTTP client and is not used unless a provider asks for the network.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+import requests
+
+
+def _num(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        text = value.strip().replace(",", "")
+        if not text or text.lower() in {"none", "null", "nm", "n/a", "na"}:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            return None
+    return None
+
+
+def _lookup(row: dict | None, *names: str) -> float | None:
+    if not isinstance(row, dict):
+        return None
+    folded = {str(key).lower(): val for key, val in row.items()}
+    for name in names:
+        if name.lower() in folded:
+            parsed = _num(folded[name.lower()])
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _latest_row(statement: dict | None) -> dict:
+    """Newest yearly column. EODHD keys yearly rows by ISO date."""
+    if not isinstance(statement, dict):
+        return {}
+    yearly = statement.get("yearly")
+    if isinstance(yearly, dict) and yearly:
+        key = sorted(yearly.keys())[-1]
+        row = yearly[key]
+        if isinstance(row, dict):
+            out = dict(row)
+            out.setdefault("date", key)
+            return out
+        return {}
+    if isinstance(yearly, list) and yearly:
+        rows = [r for r in yearly if isinstance(r, dict)]
+        if not rows:
+            return {}
+        return sorted(rows, key=lambda r: str(r.get("date", "")))[-1]
+    return {}
+
+
+def parse_fundamentals(payload: dict | None) -> dict[str, Any]:
+    """Extract screen metrics from an EODHD fundamentals document.
+
+    Returns a dict with ``fcf_yield``, ``roic``, ``net_debt_to_ebitda``, and
+    the components used to compute them. Missing inputs stay ``None``; the
+    screen decides whether that is a rejection.
+    """
+    payload = payload or {}
+    financials = payload.get("Financials") or payload.get("financials") or {}
+    highlights = payload.get("Highlights") or payload.get("highlights") or {}
+
+    cash_row = _latest_row(financials.get("Cash_Flow") or financials.get("cash_flow") or {})
+    income_row = _latest_row(
+        financials.get("Income_Statement") or financials.get("income_statement") or {}
+    )
+    balance_row = _latest_row(
+        financials.get("Balance_Sheet") or financials.get("balance_sheet") or {}
+    )
+
+    market_cap = _lookup(
+        highlights,
+        "MarketCapitalization",
+        "marketCapitalization",
+        "market_cap",
+    )
+    free_cash_flow = _lookup(cash_row, "freeCashFlow", "freeCashflow", "free_cash_flow")
+    sbc = _lookup(
+        cash_row,
+        "stockBasedCompensation",
+        "stockbasedcompensation",
+        "shareBasedCompensation",
+    )
+    sbc = 0.0 if sbc is None and free_cash_flow is not None else sbc
+
+    fcf_yield = None
+    sbc_adjusted_fcf = None
+    if free_cash_flow is not None and sbc is not None and market_cap not in (None, 0):
+        sbc_adjusted_fcf = free_cash_flow - sbc
+        fcf_yield = sbc_adjusted_fcf / market_cap
+
+    ebit = _lookup(income_row, "operatingIncome", "ebit", "operating_income")
+    tax = _lookup(income_row, "incomeTaxExpense", "taxProvision", "income_tax_expense")
+    pretax = _lookup(income_row, "incomeBeforeTax", "income_before_tax")
+    if tax is not None and pretax not in (None, 0):
+        tax_rate = min(max(tax / pretax, 0.0), 0.5)
+    else:
+        tax_rate = 0.21
+
+    equity = _lookup(balance_row, "totalStockholderEquity", "totalStockholdersEquity")
+    debt = _lookup(
+        balance_row,
+        "shortLongTermDebtTotal",
+        "shortLongTermDebt",
+        "totalDebt",
+    )
+    if debt is None:
+        short_debt = _lookup(balance_row, "shortTermDebt") or 0.0
+        long_debt = _lookup(balance_row, "longTermDebt") or 0.0
+        if _lookup(balance_row, "shortTermDebt") is not None or _lookup(balance_row, "longTermDebt") is not None:
+            debt = short_debt + long_debt
+    cash = _lookup(balance_row, "cash", "cashAndEquivalents", "cashAndShortTermInvestments")
+    if cash is None:
+        cash = 0.0
+
+    roic = None
+    invested_capital = None
+    if ebit is not None and equity is not None and debt is not None:
+        invested_capital = equity + debt - cash
+        if invested_capital:
+            roic = (ebit * (1.0 - tax_rate)) / invested_capital
+
+    ebitda = _lookup(income_row, "ebitda", "EBITDA")
+    net_debt = _lookup(balance_row, "netDebt", "net_debt")
+    if net_debt is None and debt is not None:
+        net_debt = debt - cash
+
+    net_debt_to_ebitda = None
+    if net_debt is not None and ebitda not in (None, 0):
+        net_debt_to_ebitda = net_debt / ebitda
+
+    return {
+        "fcf_yield": fcf_yield,
+        "roic": roic,
+        "net_debt_to_ebitda": net_debt_to_ebitda,
+        "sbc_adjusted_fcf": sbc_adjusted_fcf,
+        "free_cash_flow": free_cash_flow,
+        "stock_based_compensation": sbc,
+        "market_cap": market_cap,
+        "ebitda": ebitda,
+        "net_debt": net_debt,
+        "invested_capital": invested_capital,
+        "period": cash_row.get("date") or income_row.get("date"),
+    }
+
+
+def fetch_fundamentals(
+    ticker: str,
+    api_token: str | None = None,
+    *,
+    base_url: str = "https://eodhd.com/api",
+    timeout: float = 30.0,
+    session: requests.Session | None = None,
+) -> dict:
+    """GET ``/fundamentals/{SYMBOL}``. US tickers without an exchange become ``.US``."""
+    token = api_token or os.environ.get("EODHD_API_KEY") or ""
+    if not token:
+        raise RuntimeError("EODHD_API_KEY is not set")
+    symbol = ticker if "." in ticker else f"{ticker}.US"
+    url = f"{base_url.rstrip('/')}/fundamentals/{symbol}"
+    client = session or requests
+    response = client.get(url, params={"api_token": token, "fmt": "json"}, timeout=timeout)
+    response.raise_for_status()
+    body = response.json()
+    if not isinstance(body, dict):
+        raise RuntimeError(f"EODHD returned a non-object payload for {symbol}")
+    return body

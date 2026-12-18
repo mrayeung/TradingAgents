@@ -1,0 +1,205 @@
+"""Research-terminal endpoints.
+
+These sit next to the existing desk routes. They call the deterministic
+research modules (screen, batch rank, handoff, schedules, rejected-names
+log). They do not start a background thread and they do not call an LLM.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from tradingagents.dataflows.config import get_config
+from tradingagents.research.execution import run_handoff
+from tradingagents.research.pipeline import run_research_batch
+from tradingagents.research.schedules import (
+    due_schedules,
+    run_quarterly,
+    run_weekly,
+    schedule_definitions,
+)
+from tradingagents.research.thesis import ThesisBook
+
+router = APIRouter(tags=["research"])
+
+
+class _ScreenBody(BaseModel):
+    tickers: list[str]
+    baskets: dict[str, str] = Field(default_factory=dict)
+    metrics: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    memos: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    correlation: dict[str, Any] | None = None
+    as_of: str | None = None
+    benchmark_prices: list[float] | None = None
+    benchmark: str | None = None
+
+
+class _HandoffBody(BaseModel):
+    buy_list: list[dict[str, Any]]
+    cash_target: float = 0.15
+    levels: dict[str, dict[str, float]] = Field(default_factory=dict)
+    user_approved: bool = False
+    send: bool = False
+
+
+class _WeeklyBody(BaseModel):
+    as_of: str
+    positions: list[dict[str, Any]] = Field(default_factory=list)
+    metrics: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    catalysts: list[dict[str, Any]] = Field(default_factory=list)
+    theses: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class _QuarterlyBody(BaseModel):
+    tickers: list[str]
+    metrics: dict[str, dict[str, Any]]
+    existing_candidates: list[str] = Field(default_factory=list)
+    baskets: dict[str, str] = Field(default_factory=dict)
+    as_of: str | None = None
+
+
+def _provider_from(metrics: dict[str, dict[str, Any]]):
+    folded = {key.upper(): value for key, value in metrics.items()}
+
+    def provider(ticker: str) -> dict:
+        if ticker.upper() not in folded:
+            raise KeyError(ticker)
+        return folded[ticker.upper()]
+
+    return provider
+
+
+@router.get("/research/flags")
+def research_flags() -> dict:
+    """Agent, loop, and Quant HMM switches the server is running with."""
+    config = get_config()
+    return {
+        "terminal_mode": config.get("terminal_mode"),
+        "agents": config.get("agents", {}),
+        "loops": config.get("loops", {}),
+        "memory_feedback": config.get("memory_feedback", {}),
+        "quant_hmm": config.get("quant_hmm", {}),
+        "news_fold_in": config.get("news_fold_in", {}),
+    }
+
+
+@router.get("/research/schedules")
+def research_schedules() -> dict:
+    config = get_config()
+    return {"schedules": schedule_definitions(config)}
+
+
+@router.get("/research/schedules/due")
+def research_schedules_due(on: str) -> dict:
+    """``on`` is YYYY-MM-DD. On-demand is not clock-due."""
+    config = get_config()
+    try:
+        from datetime import datetime
+
+        day = datetime.strptime(on, "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="on must be YYYY-MM-DD") from exc
+    return {"on": on, "due": due_schedules(day, config)}
+
+
+@router.post("/research/screen")
+def research_screen(body: _ScreenBody) -> dict:
+    """Numeric screen only. Metrics are the caller's EODHD (or fixture) rows."""
+    if not body.metrics:
+        raise HTTPException(status_code=400, detail="metrics are required; the screen does not fetch inside the request")
+    result = run_research_batch(
+        body.tickers,
+        _provider_from(body.metrics),
+        baskets=body.baskets,
+        config=get_config(),
+        as_of=body.as_of,
+        memos={},
+        benchmark_prices=body.benchmark_prices,
+        benchmark=body.benchmark,
+    )
+    return {"as_of": result["as_of"], "screen": result["screen"], "cash_overlay": result["cash_overlay"]}
+
+
+@router.post("/research/batch")
+def research_batch(body: _ScreenBody) -> dict:
+    """Screen, fact-check supplied memos, and rank one batch."""
+    if not body.metrics:
+        raise HTTPException(status_code=400, detail="metrics are required")
+    return run_research_batch(
+        body.tickers,
+        _provider_from(body.metrics),
+        baskets=body.baskets,
+        config=get_config(),
+        as_of=body.as_of,
+        memos=body.memos,
+        correlation=body.correlation,
+        benchmark_prices=body.benchmark_prices,
+        benchmark=body.benchmark,
+    )
+
+
+@router.post("/research/handoff")
+def research_handoff(body: _HandoffBody) -> dict:
+    return run_handoff(
+        body.buy_list,
+        cash_target=body.cash_target,
+        levels=body.levels,
+        user_approved=body.user_approved,
+        send=body.send,
+        config=get_config(),
+    )
+
+
+@router.post("/research/schedules/weekly")
+def research_weekly(body: _WeeklyBody) -> dict:
+    book = ThesisBook()
+    for thesis in body.theses:
+        book.open_thesis(
+            thesis["ticker"],
+            thesis.get("kill_criteria") or [],
+            thesis.get("opened_on") or body.as_of,
+            review_after_days=int(thesis.get("review_after_days", 365)),
+        )
+    return run_weekly(
+        positions=body.positions,
+        provider=_provider_from(body.metrics),
+        book=book,
+        metrics_by_ticker=body.metrics,
+        catalysts=body.catalysts,
+        as_of=body.as_of,
+    )
+
+
+@router.post("/research/schedules/quarterly")
+def research_quarterly(body: _QuarterlyBody) -> dict:
+    result = run_quarterly(
+        body.tickers,
+        _provider_from(body.metrics),
+        existing_candidates=body.existing_candidates,
+        baskets=body.baskets,
+        config=get_config(),
+        as_of=body.as_of,
+    )
+    screen = result["screen"]
+    return {
+        "schedule": result["schedule"],
+        "as_of": result["as_of"],
+        "new_candidates": result["new_candidates"],
+        "passed": [row.ticker for row in screen.passed],
+        "rejected": [
+            {"ticker": row.ticker, "reason": "; ".join(row.reasons), "revisit_date": row.revisit_date}
+            for row in screen.rejected
+        ],
+    }
+
+
+@router.get("/research/thesis/rejected")
+def research_rejected() -> dict:
+    """Rejected-names log: ticker, reason, revisit date."""
+    config = get_config()
+    path = (config.get("thesis_tracker") or {}).get("rejected_log_path")
+    book = ThesisBook(path)
+    return {"rejections": book.rejections}

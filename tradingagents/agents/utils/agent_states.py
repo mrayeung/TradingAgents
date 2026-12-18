@@ -62,6 +62,8 @@ class AgentState(MessagesState):
     ]
     fundamentals_report: Annotated[str, "Report from the Fundamentals Researcher"]
     valuation_report: Annotated[str, "Report from the Valuation Analyst"]
+    fact_check_report: Annotated[str, "Deterministic fact check of the research memo"]
+    source_fundamentals: Annotated[dict, "Screen or EODHD figures bound to this name"]
 
     # researcher team discussion step
     investment_debate_state: Annotated[

@@ -28,16 +28,22 @@ from tradingagents.agents.utils.agent_utils import (
     get_verified_market_snapshot,
     resolve_instrument_identity,
 )
+from tradingagents.agents.utils.memory import TradingMemoryLog
 from tradingagents.agents.utils.valuation_tools import (
     get_peer_comparables,
     get_valuation_metrics,
 )
-from tradingagents.agents.utils.memory import TradingMemoryLog
 from tradingagents.dataflows.config import set_config
 from tradingagents.dataflows.utils import safe_ticker_component
 from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.llm_clients import create_llm_client
 from tradingagents.reporting import write_report_tree
+from tradingagents.research.flags import (
+    grading_enabled,
+    grading_horizons,
+    resolve_selected_analysts,
+    use_parallel_analysts,
+)
 
 from .checkpointer import checkpoint_step, clear_checkpoint, get_checkpointer, thread_id
 from .conditional_logic import ConditionalLogic
@@ -47,6 +53,33 @@ from .setup import GraphSetup
 from .signal_processing import SignalProcessor
 
 logger = logging.getLogger(__name__)
+
+
+def _config_of(graph) -> dict | None:
+    """The graph's config dict, or None for legacy callers and spec-mocks.
+
+    Tests invoke ``_resolve_pending_entries`` on ``MagicMock(spec=TradingAgentsGraph)``.
+    That spec has no ``config`` attribute, and a spec mock raises rather than
+    inventing one. No config means the historical grading path.
+    """
+    try:
+        config = object.__getattribute__(graph, "config")
+    except AttributeError:
+        return None
+    return config if isinstance(config, dict) else None
+
+
+def _publish_research_decision(final_state: dict) -> None:
+    """Surface the research memo as the decision when the desk PM did not run.
+
+    The per-name Portfolio Manager is off in the research terminal, so
+    ``final_trade_decision`` would otherwise stay empty. Downstream readers
+    (signal processor, desk adapter, saved state) keep using that field.
+    """
+    if not isinstance(final_state, dict):
+        return
+    if not final_state.get("final_trade_decision"):
+        final_state["final_trade_decision"] = final_state.get("investment_plan", "") or ""
 
 
 def _coerce_max_retries(value):
@@ -180,15 +213,20 @@ class TradingAgentsGraph:
         self.log_states_dict = {}  # date to full state dict
 
         # Graph-shape-affecting run choices, kept for the checkpoint signature.
-        self.selected_analysts = tuple(selected_analysts)
+        # Research mode rewrites the historical analyst default and drops
+        # agents whose flags are off. The agent modules are still imported.
+        self.selected_analysts = tuple(resolve_selected_analysts(selected_analysts, self.config))
 
         # Set up the graph: keep the workflow for recompilation with a checkpointer.
         debate_mode = str(self.config.get("debate_mode", "5"))
-        parallel_analysts = bool(self.config.get("parallel_analysts", True))
+        parallel_analysts = use_parallel_analysts(
+            self.config, bool(self.config.get("parallel_analysts", True))
+        )
         self.workflow = self.graph_setup.setup_graph(
-            selected_analysts,
+            self.selected_analysts,
             debate_mode=debate_mode,
             parallel_analysts=parallel_analysts,
+            config=self.config,
         )
         self.graph = self.workflow.compile()
         self._checkpointer_ctx = None
@@ -366,6 +404,12 @@ class TradingAgentsGraph:
     def _resolve_pending_entries(self, ticker: str) -> None:
         """Resolve pending log entries for ticker at the start of a new run.
 
+        Returns immediately when T+5 / T+20 grading is disabled. The fetch
+        and reflection code below is unchanged for the legacy single-horizon
+        path. With ``grading_horizons`` set (the research-terminal opt-in),
+        both windows are written into the one reflection so the pending
+        entry is still consumed once.
+
         Fetches returns for each same-ticker pending entry, generates reflections,
         then writes all updates in a single atomic batch write to avoid redundant I/O.
         Skips entries whose price data is not yet available (too recent or delisted).
@@ -373,6 +417,10 @@ class TradingAgentsGraph:
         Trade-off: only same-ticker entries are resolved per run.  Entries for
         other tickers accumulate until that ticker is run again.
         """
+        horizons = grading_horizons(_config_of(self))
+        if horizons is not None and not horizons:
+            return
+
         pending = [e for e in self.memory_log.get_pending_entries() if e["ticker"] == ticker]
         if not pending:
             return
@@ -380,17 +428,41 @@ class TradingAgentsGraph:
         benchmark = self._resolve_benchmark(ticker)
         updates = []
         for entry in pending:
-            raw, alpha, days, resolution_date = self._fetch_returns(
-                ticker, entry["date"], benchmark=benchmark,
-            )
-            if raw is None:
-                continue  # price not available yet — try again next run
-            reflection = self.reflector.reflect_on_final_decision(
-                final_decision=entry.get("decision", ""),
-                raw_return=raw,
-                alpha_return=alpha,
-                benchmark_name=benchmark,
-            )
+            if horizons is None:
+                raw, alpha, days, resolution_date = self._fetch_returns(
+                    ticker, entry["date"], benchmark=benchmark,
+                )
+                if raw is None:
+                    continue  # price not available yet — try again next run
+                reflection = self.reflector.reflect_on_final_decision(
+                    final_decision=entry.get("decision", ""),
+                    raw_return=raw,
+                    alpha_return=alpha,
+                    benchmark_name=benchmark,
+                )
+            else:
+                legs = []
+                primary = None
+                for horizon in horizons:
+                    raw, alpha, days, resolution_date = self._fetch_returns(
+                        ticker, entry["date"], holding_days=horizon, benchmark=benchmark,
+                    )
+                    if raw is None:
+                        legs.append(f"T+{horizon}: outcome not yet knowable")
+                        continue
+                    legs.append(f"T+{horizon}: raw {raw:+.1%}, alpha {alpha:+.1%}")
+                    if primary is None:
+                        primary = (raw, alpha, days, resolution_date)
+                if primary is None:
+                    continue
+                raw, alpha, days, resolution_date = primary
+                reflection = self.reflector.reflect_on_final_decision(
+                    final_decision=entry.get("decision", ""),
+                    raw_return=raw,
+                    alpha_return=alpha,
+                    benchmark_name=benchmark,
+                )
+                reflection = reflection.rstrip() + "\n" + "\n".join(legs)
             updates.append({
                 "ticker": ticker,
                 "trade_date": entry["date"],
@@ -411,8 +483,15 @@ class TradingAgentsGraph:
         memory-log entries on ``ticker`` without running a full analysis. Hosts
         (e.g. a UI's periodic "refresh outcomes" action) call this on a schedule
         so decisions that were too recent to score at analysis time get resolved
-        later. Thin wrapper over :meth:`_resolve_pending_entries`.
+        later. Thin wrapper over :meth:`_resolve_pending_entries`. A disabled
+        T+5 / T+20 flag returns without reading or writing the log.
         """
+        if not grading_enabled(_config_of(self)):
+            logger.info(
+                "T+5/T+20 grading is disabled; not writing TradingMemoryLog outcomes for %s",
+                ticker,
+            )
+            return
         self._resolve_pending_entries(ticker)
 
     def resolve_all_pending(self) -> list[str]:
@@ -421,7 +500,11 @@ class TradingAgentsGraph:
         Returns the sorted list of tickers that were successfully resolved. One
         ticker's failure (e.g. a transient LLM error) does not abort the batch —
         the rest are still processed and the failed ticker is retried next run.
+        Returns an empty list while T+5 / T+20 grading is disabled.
         """
+        if not grading_enabled(_config_of(self)):
+            logger.info("T+5/T+20 grading is disabled; skipping TradingMemoryLog outcome sweep")
+            return []
         tickers = sorted({e["ticker"] for e in self.memory_log.get_pending_entries()})
         resolved = []
         for ticker in tickers:
@@ -468,6 +551,7 @@ class TradingAgentsGraph:
             f"risk={self.config['max_risk_discuss_rounds']}",
             f"advocate_mode={self.config.get('debate_mode', '5')}",
             f"parallel_analysts={str(self.config.get('parallel_analysts', True)).lower()}",
+            f"terminal={self.config.get('terminal_mode', 'legacy')}",
             f"asset={asset_type}",
         ])
 
@@ -489,8 +573,10 @@ class TradingAgentsGraph:
         """
         self.ticker = company_name
 
-        # Resolve any pending memory-log entries for this ticker before the pipeline runs.
-        self._resolve_pending_entries(company_name)
+        # T+5 / T+20 grading. Off in the research terminal; the method is the
+        # same one the desk used, and it runs again when the flag is on.
+        if grading_enabled(_config_of(self)):
+            self._resolve_pending_entries(company_name)
 
         with self.checkpoint_scope(company_name, trade_date, asset_type) as thread_id_value:
             return self._run_graph(
@@ -593,7 +679,8 @@ class TradingAgentsGraph:
         self.ticker = company_name
 
         # Realize prior pending outcomes first (parity with propagate()).
-        self._resolve_pending_entries(company_name)
+        if grading_enabled(_config_of(self)):
+            self._resolve_pending_entries(company_name)
 
         # Point-in-time memory gate (parity with _run_graph / #1251).
         past_context = self.memory_log.get_past_context(
@@ -618,14 +705,16 @@ class TradingAgentsGraph:
             yield chunk
 
         self.curr_state = final_state
+        _publish_research_decision(final_state)
 
         # Side effects the raw stream path would otherwise skip (see _run_graph).
         self._log_state(trade_date, final_state)
-        self.memory_log.store_decision(
-            ticker=company_name,
-            trade_date=trade_date,
-            final_trade_decision=final_state["final_trade_decision"],
-        )
+        if grading_enabled(_config_of(self)):
+            self.memory_log.store_decision(
+                ticker=company_name,
+                trade_date=trade_date,
+                final_trade_decision=final_state.get("final_trade_decision", ""),
+            )
 
     def _run_graph(self, company_name, trade_date, asset_type: str = "stock",
                    checkpoint_thread_id: str | None = None):
@@ -678,21 +767,23 @@ class TradingAgentsGraph:
 
         # Store current state for reflection.
         self.curr_state = final_state
+        _publish_research_decision(final_state)
 
         # Log state to disk.
         self._log_state(trade_date, final_state)
 
-        # Store decision for deferred reflection on the next same-ticker run.
-        self.memory_log.store_decision(
-            ticker=company_name,
-            trade_date=trade_date,
-            final_trade_decision=final_state["final_trade_decision"],
-        )
+        # T+5 / T+20 grading into TradingMemoryLog. Skipped while the flag is off.
+        if grading_enabled(_config_of(self)):
+            self.memory_log.store_decision(
+                ticker=company_name,
+                trade_date=trade_date,
+                final_trade_decision=final_state.get("final_trade_decision", ""),
+            )
 
         # Clear checkpoint on successful completion to avoid stale state.
         self.clear_checkpoint_on_success(company_name, trade_date, asset_type)
 
-        return final_state, self.process_signal(final_state["final_trade_decision"])
+        return final_state, self.process_signal(final_state.get("final_trade_decision", ""))
 
     def _log_state(self, trade_date, final_state):
         """Log the final state to a JSON file."""
@@ -714,7 +805,8 @@ class TradingAgentsGraph:
                     "judge_decision"
                 ],
             },
-            "trader_investment_decision": final_state["trader_investment_plan"],
+            "trader_investment_decision": final_state.get("trader_investment_plan", ""),
+            "fact_check_report": final_state.get("fact_check_report", ""),
             "risk_debate_state": {
                 "aggressive_history": final_state["risk_debate_state"]["aggressive_history"],
                 "conservative_history": final_state["risk_debate_state"]["conservative_history"],
@@ -723,7 +815,7 @@ class TradingAgentsGraph:
                 "judge_decision": final_state["risk_debate_state"]["judge_decision"],
             },
             "investment_plan": final_state["investment_plan"],
-            "final_trade_decision": final_state["final_trade_decision"],
+            "final_trade_decision": final_state.get("final_trade_decision", ""),
         }
 
         # Save to file. Reject ticker values that would escape the

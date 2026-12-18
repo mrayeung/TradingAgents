@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Breaking changes within the 0.x line are called out explicitly.
 
+## [Unreleased]
+
+### Added
+
+- **Stock-picking research terminal.** The default graph is a one-batch
+  research run: numeric SBC-adjusted FCF / ROIC / net-debt screen (Basket 2
+  and FDA names skip the FCF cut), Fundamentals + Valuation + News (News
+  absorbs the Sentiment and Market briefs), bull/bear memo, deterministic
+  fact check, and a batch portfolio manager. Quant HMM sets a portfolio
+  cash target from the index regime and does not apply the READY gate.
+  Per-agent and per-loop flags default the trading-desk agents, trigger
+  loops, and T+5 / T+20 memory grading to off without removing their code.
+
 ## [0.4.0] — 2026-08-31
 
 Look-ahead and point-in-time fixes across the data and memory layers, clearer

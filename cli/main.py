@@ -43,6 +43,11 @@ from cli.utils import (
     select_shallow_thinking_agent,
 )
 from tradingagents.default_config import DEFAULT_CONFIG
+from tradingagents.research.flags import (
+    agent_enabled,
+    per_ticker_portfolio_manager_node,
+    resolve_selected_analysts,
+)
 from tradingagents.graph.analyst_execution import (
     AnalystWallTimeTracker,
     build_analyst_execution_plan,
@@ -53,6 +58,33 @@ from tradingagents.graph.trading_graph import TradingAgentsGraph
 from tradingagents.reporting import write_report_tree
 
 console = Console()
+
+
+def _fixed_agent_in_run(agent: str, config: dict | None) -> bool:
+    """Whether a fixed desk node is on the graph for this config.
+
+    ``None`` config keeps every fixed agent (legacy callers and tests).
+    The research terminal leaves Trader, the risk debators, and the
+    per-name Portfolio Manager off the board while their flags are off.
+    """
+    if not config or "agents" not in config:
+        return True
+
+    flags = {
+        "Bull Researcher": "bull_researcher",
+        "Bear Researcher": "bear_researcher",
+        "Research Manager": "research_manager",
+        "Trader": "trader",
+        "Aggressive Analyst": "aggressive_debator",
+        "Conservative Analyst": "conservative_debator",
+        "Neutral Analyst": "neutral_debator",
+    }
+    if agent == "Portfolio Manager":
+        return per_ticker_portfolio_manager_node(config)
+    flag = flags.get(agent)
+    if flag is None:
+        return True
+    return agent_enabled(config, flag)
 
 # prompt_toolkit's win32 output module is importable only on Windows (it asserts
 # the platform at import time), so gate on the platform rather than catching the
@@ -119,11 +151,14 @@ class MessageBuffer:
         self.selected_analysts = []
         self._processed_message_ids = set()
 
-    def init_for_analysis(self, selected_analysts):
+    def init_for_analysis(self, selected_analysts, config=None):
         """Initialize agent status and report sections based on selected analysts.
 
         Args:
             selected_analysts: List of analyst type strings (e.g., ["market", "news"])
+            config: Optional engine config. Agent flags drop disabled desk
+                nodes from the status board. The ``FIXED_AGENTS`` map itself
+                stays, so turning a flag back on shows that node again.
         """
         self.selected_analysts = [a.lower() for a in selected_analysts]
 
@@ -135,10 +170,11 @@ class MessageBuffer:
             if analyst_key in self.ANALYST_MAPPING:
                 self.agent_status[self.ANALYST_MAPPING[analyst_key]] = "pending"
 
-        # Add fixed teams
+        # Add fixed teams that this run will actually enter.
         for team_agents in self.FIXED_AGENTS.values():
             for agent in team_agents:
-                self.agent_status[agent] = "pending"
+                if _fixed_agent_in_run(agent, config):
+                    self.agent_status[agent] = "pending"
 
         # Build report_sections dynamically
         self.report_sections = {}
@@ -1021,7 +1057,15 @@ def run_analysis(checkpoint: bool | None = None):
 
     # Normalize analyst selection to predefined order (selection is a 'set', order is fixed)
     selected_set = {analyst.value for analyst in selections["analysts"]}
-    selected_analyst_keys = [a for a in ANALYST_ORDER if a in selected_set]
+
+    try:
+        selected_analyst_keys = resolve_selected_analysts(
+            [a for a in ANALYST_ORDER if a in selected_set],
+            config,
+        )
+    except ValueError as exc:
+        console.print(f"\n[red]{exc}[/red]")
+        return
     analyst_execution_plan = build_analyst_execution_plan(selected_analyst_keys)
     analyst_wall_time_tracker = AnalystWallTimeTracker(analyst_execution_plan)
 
@@ -1034,7 +1078,7 @@ def run_analysis(checkpoint: bool | None = None):
     )
 
     # Initialize message buffer with selected analysts
-    message_buffer.init_for_analysis(selected_analyst_keys)
+    message_buffer.init_for_analysis(selected_analyst_keys, config)
 
     # Track start time for elapsed display
     start_time = time.time()

@@ -1,0 +1,225 @@
+"""Deterministic fact check of a research memo against source figures.
+
+Every number that the memo attaches to a known metric is compared with the
+source value (EODHD / the numeric-screen row). A citation that disagrees by
+more than the configured tolerance is a mismatch. Numbers that are not tied
+to a known metric are left unchecked — there is nothing to verify them
+against. The function never calls a model.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+# Label in the memo → source key. Order matters: longer labels first so
+# "net debt/ebitda" wins over a bare "ebitda" substring.
+_LABELS: tuple[tuple[str, str], ...] = (
+    ("sbc-adjusted fcf yield", "fcf_yield"),
+    ("sbc adjusted fcf yield", "fcf_yield"),
+    ("free cash flow yield", "fcf_yield"),
+    ("fcf yield", "fcf_yield"),
+    ("return on invested capital", "roic"),
+    ("roic", "roic"),
+    ("net debt/ebitda", "net_debt_to_ebitda"),
+    ("net debt to ebitda", "net_debt_to_ebitda"),
+    ("nd/ebitda", "net_debt_to_ebitda"),
+    ("cash runway", "cash_runway"),
+    ("implied odds", "implied_odds"),
+    ("fair value", "fair_value"),
+    ("fair-value", "fair_value"),
+)
+
+_NUMBER = re.compile(r"(-?\d+(?:\.\d+)?)\s*(%|x)?", re.IGNORECASE)
+
+
+@dataclass
+class FactMismatch:
+    metric: str
+    memo_value: float
+    source_value: float
+    context: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "metric": self.metric,
+            "memo_value": self.memo_value,
+            "source_value": self.source_value,
+            "context": self.context,
+        }
+
+
+@dataclass
+class FactCheck:
+    mismatches: list[FactMismatch] = field(default_factory=list)
+    checked: list[dict[str, Any]] = field(default_factory=list)
+    note: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return not self.mismatches
+
+    def as_text(self) -> str:
+        if self.note and not self.checked and not self.mismatches:
+            return self.note
+        if self.ok:
+            return f"Fact check passed ({len(self.checked)} cited figure(s) matched source data)."
+        lines = ["Fact check flagged mismatches:"]
+        for item in self.mismatches:
+            lines.append(
+                f"- {item.metric}: memo {item.memo_value} vs source {item.source_value} "
+                f"({item.context!r})"
+            )
+        return "\n".join(lines)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "mismatches": [item.as_dict() for item in self.mismatches],
+            "checked": list(self.checked),
+            "note": self.note,
+        }
+
+
+def _tolerances(config: dict | None) -> tuple[float, float]:
+    block = (config or {}).get("fact_check") or {}
+    return (
+        float(block.get("relative_tolerance", 0.05)),
+        float(block.get("absolute_tolerance", 0.005)),
+    )
+
+
+def memo_to_text(memo: Any) -> str:
+    if memo is None:
+        return ""
+    if isinstance(memo, str):
+        return memo
+    if isinstance(memo, dict):
+        parts: list[str] = []
+        text = memo.get("text")
+        if isinstance(text, str):
+            parts.append(text)
+        for key, value in memo.items():
+            if key in {"ticker", "rating", "cluster", "speculative", "text", "score"}:
+                continue
+            if isinstance(value, (list, tuple)):
+                parts.append(f"{key}: {'; '.join(str(item) for item in value)}")
+            elif value is not None:
+                parts.append(f"{key}: {value}")
+        return "\n".join(parts)
+    return str(memo)
+
+
+def _scale(raw: float, unit: str | None, source: float) -> float:
+    """Treat a percent sign as a fraction when the source looks like a ratio."""
+    if unit == "%" or (unit is None and abs(source) <= 1.5 and abs(raw) > 1.5):
+        return raw / 100.0
+    return raw
+
+
+def _close(cited: float, source: float, relative: float, absolute: float) -> bool:
+    span = max(absolute, abs(source) * relative)
+    return abs(cited - source) <= span
+
+
+def _source_for(metric: str, source: dict[str, Any]) -> list[float]:
+    if metric == "fair_value":
+        values = []
+        for key in ("fair_value", "fair_value_low", "fair_value_high"):
+            if isinstance(source.get(key), (int, float)):
+                values.append(float(source[key]))
+        return values
+    value = source.get(metric)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return [float(value)]
+    return []
+
+
+def fact_check_memo(
+    memo: Any,
+    source: dict[str, Any] | None,
+    *,
+    config: dict | None = None,
+    relative_tolerance: float | None = None,
+    absolute_tolerance: float | None = None,
+) -> FactCheck:
+    """Compare cited figures in ``memo`` with ``source``.
+
+    ``source`` keys are the screen / EODHD names (``fcf_yield``, ``roic``,
+    ``net_debt_to_ebitda``, optional ``fair_value_low`` / ``fair_value_high``).
+    """
+    relative, absolute = _tolerances(config)
+    if relative_tolerance is not None:
+        relative = relative_tolerance
+    if absolute_tolerance is not None:
+        absolute = absolute_tolerance
+
+    text = memo_to_text(memo)
+    source = source or {}
+    if not text.strip():
+        return FactCheck(note="Fact check skipped: memo is empty.")
+    if not source:
+        return FactCheck(note="Fact check skipped: no source metrics bound.")
+
+    result = FactCheck()
+    lowered = text.lower()
+    occupied: list[tuple[int, int]] = []
+
+    for label, metric in _LABELS:
+        start = 0
+        while True:
+            idx = lowered.find(label, start)
+            if idx < 0:
+                break
+            start = idx + len(label)
+            if any(not (idx + len(label) <= lo or idx >= hi) for lo, hi in occupied):
+                continue
+            window = text[idx + len(label) : idx + len(label) + 64]
+            numbers = list(_NUMBER.finditer(window))
+            if not numbers:
+                continue
+            expected = _source_for(metric, source)
+            if not expected:
+                continue
+            # One cited number must match the source. A fair-value label may
+            # cite the low and the high; each cited number must match one bound.
+            for match in numbers[: 2 if metric == "fair_value" else 1]:
+                raw = float(match.group(1))
+                unit = (match.group(2) or "").lower() or None
+                cited = _scale(raw, unit, expected[0])
+                matched = any(_close(cited, target, relative, absolute) for target in expected)
+                context = text[idx : idx + len(label) + match.end()].replace("\n", " ")
+                record = {
+                    "metric": metric,
+                    "memo_value": cited,
+                    "source_value": expected[0] if len(expected) == 1 else expected,
+                    "context": context,
+                }
+                result.checked.append(record)
+                if not matched:
+                    result.mismatches.append(
+                        FactMismatch(
+                            metric=metric,
+                            memo_value=cited,
+                            source_value=float(expected[0]) if len(expected) == 1 else cited,
+                            context=context,
+                        )
+                    )
+                    if len(expected) > 1:
+                        # Store the bounds that were actually compared.
+                        result.mismatches[-1].source_value = expected[0]
+                        record["source_value"] = expected
+            occupied.append((idx, idx + len(label) + numbers[0].end()))
+    return result
+
+
+def fact_check_node(state: dict) -> dict:
+    """Graph node. Reads ``investment_plan`` and ``source_fundamentals``."""
+    from tradingagents.dataflows.config import get_config
+
+    source = state.get("source_fundamentals") or {}
+    if not isinstance(source, dict):
+        source = {}
+    report = fact_check_memo(state.get("investment_plan", ""), source, config=get_config())
+    return {"fact_check_report": report.as_text(), "fact_check": report.as_dict()}

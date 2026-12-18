@@ -278,4 +278,177 @@ DEFAULT_CONFIG = _apply_env_overrides({
         ".SZ":  "399001.SZ",   # Shenzhen (SZSE Component)
         "":     "SPY",         # default for US-listed tickers (no suffix)
     },
+
+    # -----------------------------------------------------------------------
+    # Stock-picking research terminal
+    # -----------------------------------------------------------------------
+    # ``terminal_mode`` "research" is the product default. "trading_desk"
+    # keeps the historical per-name graph shape when the agent flags below
+    # are also flipped back on. A config that omits these blocks entirely
+    # (callers that predate them) is treated as the legacy desk by
+    # ``tradingagents.research.flags``.
+    "terminal_mode": "research",
+    # Analyst pod for a research run when the caller passes the historical
+    # (market, social, news, fundamentals) default. Sentiment and Market
+    # stay in the repo; their responsibilities are folded into News.
+    "research_analysts": ["fundamentals", "valuation", "news"],
+
+    # One boolean per agent. False skips that node's graph path (or, for
+    # agents with no in-repo runtime, the dispatcher). The modules stay.
+    "agents": {
+        # Research pod and the batch decision path — on.
+        "fundamentals_analyst": True,
+        "valuation_analyst": True,
+        "news_analyst": True,
+        "bull_researcher": True,
+        "bear_researcher": True,
+        "research_manager": True,
+        # Quant HMM stays available, but only as the batch cash overlay.
+        # ``quant_hmm.run_per_ticker`` keeps it off the per-name graph.
+        "quantitative_analyst": True,
+        # Entry timing in the execution handoff, not the research pod.
+        "market_technician": True,
+        # Batch portfolio manager. The per-name LLM node is attached only
+        # when a trading-desk upstream agent is switched back on.
+        "portfolio_manager": True,
+        # Folded into News. Standalone modules remain.
+        "sentiment_analyst": False,
+        "market_analyst": False,
+        # Trading desk — off. Flip to true to put the node back on the graph.
+        "trader": False,
+        "aggressive_debator": False,
+        "conservative_debator": False,
+        "neutral_debator": False,
+        "head_of_trader_desk": False,
+        "parallel_analyst_manager": False,
+        "desk_group_chats": False,
+    },
+
+    # Trading-desk re-entry triggers. Not the analyst tool-call cycle.
+    "loops": {
+        "outer": False,
+        "middle": False,
+        "inner": False,
+    },
+
+    # T+5 / T+20 outcome grading into TradingMemoryLog.
+    "memory_feedback": {
+        "t5_t20_grading": False,
+        "grading_horizons": [5, 20],
+    },
+
+    # News absorbs the standalone Sentiment and Market analyst briefs.
+    "news_fold_in": {
+        "absorb_sentiment": True,
+        "absorb_market": True,
+    },
+
+    # Batch cash overlay. ``enforce_ready_gate`` is the overlay's own READY
+    # switch and defaults off: SPY/QQQ stay NOT READY under the stride floor
+    # because most strides are SIDEWAYS. ``per_ticker_ready_gate`` is the
+    # individual-name switch and also defaults off; the check itself stays
+    # in ``regime_tools._reco_bias``.
+    "quant_hmm": {
+        "mode": "cash_overlay",
+        "benchmark": "SPY",
+        "benchmarks": ["SPY", "QQQ"],
+        "run_per_ticker": False,
+        "enforce_ready_gate": False,
+        "per_ticker_ready_gate": False,
+        "cash_targets": {
+            "BULL": 0.05,
+            "SIDEWAYS": 0.15,
+            "BEAR": 0.35,
+        },
+        "default_cash_target": 0.15,
+    },
+
+    # SBC-adjusted FCF yield, ROIC, net debt/EBITDA. No LLM.
+    "numeric_screen": {
+        "enabled": True,
+        "vendor": "eodhd",
+        "min_fcf_yield": 0.04,
+        "min_roic": 0.10,
+        "max_net_debt_to_ebitda": 3.0,
+        "revisit_days": 90,
+        "catalyst_baskets": ["basket_2", "fda"],
+        # Catalyst names skip the FCF hard cut only.
+        "catalyst_skip_metrics": ["fcf_yield"],
+    },
+
+    "fact_check": {
+        "enabled": True,
+        "relative_tolerance": 0.05,
+        "absolute_tolerance": 0.005,
+        "block_on_mismatch": True,
+    },
+
+    "batch_pm": {
+        "enabled": True,
+        "max_names_per_cluster": 2,
+        "correlation_cap": 0.8,
+        "speculative_sleeve_cap": 0.25,
+        "min_rating": "Overweight",
+    },
+
+    "execution": {
+        "enabled": True,
+        "require_user_approval": True,
+        "ibkr_approve_then_send": True,
+        "max_name_weight": 0.08,
+        "max_names": 15,
+        # Technician is the handoff timing step, not a research-pod analyst.
+        "include_technician_in_research_graph": False,
+    },
+
+    "thesis_tracker": {
+        "enabled": True,
+        "quarterly_kill_check": True,
+        "review_after_days": 365,
+        "rejected_log_path": os.path.join(_TRADINGAGENTS_HOME, "memory", "rejected_names.jsonl"),
+    },
+
+    "schedules": {
+        "on_demand": {
+            "enabled": True,
+            "cadence": "on_demand",
+            "cron": None,
+            "timezone": "America/New_York",
+            "steps": [
+                "numeric_screen",
+                "analyst_memos",
+                "fact_check",
+                "batch_pm_ranked_buy_list",
+            ],
+        },
+        "weekly_monday_preopen": {
+            "enabled": True,
+            "cadence": "weekly",
+            "cron": "30 8 * * 1",
+            "timezone": "America/New_York",
+            "description": "Monday 08:30 America/New_York, before the 09:30 open",
+            "steps": [
+                "reprice_fcf_yields",
+                "flag_triggered_kill_criteria",
+                "refresh_catalysts_30d",
+            ],
+        },
+        "quarterly_post_earnings_13f": {
+            "enabled": True,
+            "cadence": "quarterly",
+            "cron": "30 8 15-21 2,5,8,11 1",
+            "timezone": "America/New_York",
+            "months": [2, 5, 8, 11],
+            "day": 15,
+            "weekday": 0,
+            "description": (
+                "First Monday on or after the 15th of Feb, May, Aug, and Nov, "
+                "after earnings and 13F season"
+            ),
+            "steps": [
+                "full_rescreen",
+                "memos_for_new_candidates",
+            ],
+        },
+    },
 })

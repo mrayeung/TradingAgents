@@ -12,6 +12,8 @@ from tradingagents.agents.utils.structured import (
     bind_structured,
     invoke_structured_or_freetext,
 )
+from tradingagents.dataflows.config import get_config
+from tradingagents.research.memo import research_memo_addon
 
 
 def create_research_manager(llm):
@@ -22,6 +24,7 @@ def create_research_manager(llm):
         history = state["investment_debate_state"].get("history", "")
 
         investment_debate_state = state["investment_debate_state"]
+        memo_addon = research_memo_addon(state, get_config())
 
         prompt = f"""As the Research Manager and debate facilitator, your role is to critically evaluate this round of debate and deliver a clear, actionable investment plan for the trader.
 
@@ -43,6 +46,7 @@ Commit to a directional stance only when the debate's strongest arguments clearl
 **Debate History:**
 {history}
 
+{memo_addon}
 {NO_EXTERNAL_TOOLS}""" + get_language_instruction()
 
         investment_plan = invoke_structured_or_freetext(

@@ -1,0 +1,741 @@
+"""Research-terminal flags, screen, fact check, batch PM, cash overlay, thesis, schedules.
+
+The trading-desk agents, trigger loops, and T+5 / T+20 grading stay importable.
+Defaults turn them off. Flipping a flag puts the node or the loop body back.
+"""
+
+from __future__ import annotations
+
+import copy
+from datetime import date, datetime
+from types import SimpleNamespace
+from unittest import mock
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pytest
+from langgraph.graph import START
+
+from tradingagents.agents.analysts.quantitative_analyst import create_quantitative_analyst
+from tradingagents.agents.managers.research_manager import create_research_manager
+from tradingagents.agents.risk_mgmt.aggressive_debator import create_aggressive_debator
+from tradingagents.agents.risk_mgmt.conservative_debator import create_conservative_debator
+from tradingagents.agents.risk_mgmt.neutral_debator import create_neutral_debator
+from tradingagents.agents.schemas import PortfolioRating, ResearchPlan, render_research_plan
+from tradingagents.agents.trader.trader import create_trader
+from tradingagents.agents.utils.regime_tools import _reco_bias
+from tradingagents.dataflows.config import get_config, set_config
+from tradingagents.dataflows.eodhd import parse_fundamentals
+from tradingagents.default_config import DEFAULT_CONFIG
+from tradingagents.graph.conditional_logic import ConditionalLogic
+from tradingagents.graph.setup import GraphSetup
+from tradingagents.graph.trading_graph import TradingAgentsGraph
+from tradingagents.research.batch_pm import rank_buy_list
+from tradingagents.research.cash_overlay import cash_overlay_from_prices
+from tradingagents.research.execution import run_handoff
+from tradingagents.research.fact_check import fact_check_memo
+from tradingagents.research.flags import (
+    dispatch_agent,
+    grading_enabled,
+    run_trigger_loop,
+)
+from tradingagents.research.loops import inner_trigger, middle_trigger, outer_trigger
+from tradingagents.research.numeric_screen import run_numeric_screen
+from tradingagents.research.pipeline import run_research_batch
+from tradingagents.research.schedules import (
+    is_due,
+    next_preopen,
+    quarterly_run_dates,
+    run_quarterly,
+    run_weekly,
+    schedule_definitions,
+)
+from tradingagents.research.thesis import ThesisBook, criterion_triggered
+
+
+def _cfg() -> dict:
+    return copy.deepcopy(DEFAULT_CONFIG)
+
+
+def _good(fcf=0.08, roic=0.18, leverage=0.6) -> dict:
+    return {"fcf_yield": fcf, "roic": roic, "net_debt_to_ebitda": leverage}
+
+
+def _graph(config, selected=("market", "social", "news", "fundamentals"), parallel=True):
+    tools = {
+        key: (lambda state: {})
+        for key in (
+            "market",
+            "social",
+            "news",
+            "fundamentals",
+            "valuation",
+            "market_technician",
+        )
+    }
+    setup = GraphSetup(
+        quick_thinking_llm=mock.MagicMock(),
+        deep_thinking_llm=mock.MagicMock(),
+        debate_llm=mock.MagicMock(),
+        tool_nodes=tools,
+        conditional_logic=ConditionalLogic(),
+    )
+    workflow = setup.setup_graph(
+        selected,
+        debate_mode="5",
+        parallel_analysts=parallel,
+        config=config,
+    )
+    return workflow.compile()
+
+
+def _node_ids(graph) -> set[str]:
+    return set(graph.get_graph().nodes)
+
+
+# ---------------------------------------------------------------------------
+# Flags
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestConfigFlags:
+    def test_research_defaults(self):
+        agents = DEFAULT_CONFIG["agents"]
+        assert DEFAULT_CONFIG["terminal_mode"] == "research"
+        assert agents["fundamentals_analyst"] is True
+        assert agents["valuation_analyst"] is True
+        assert agents["news_analyst"] is True
+        assert agents["bull_researcher"] is True
+        assert agents["bear_researcher"] is True
+        assert agents["research_manager"] is True
+        assert agents["quantitative_analyst"] is True
+        assert agents["market_technician"] is True
+        assert agents["portfolio_manager"] is True
+        for name in (
+            "sentiment_analyst",
+            "market_analyst",
+            "trader",
+            "aggressive_debator",
+            "conservative_debator",
+            "neutral_debator",
+            "head_of_trader_desk",
+            "parallel_analyst_manager",
+            "desk_group_chats",
+        ):
+            assert agents[name] is False, name
+        assert DEFAULT_CONFIG["loops"] == {"outer": False, "middle": False, "inner": False}
+        assert DEFAULT_CONFIG["memory_feedback"]["t5_t20_grading"] is False
+        assert DEFAULT_CONFIG["memory_feedback"]["grading_horizons"] == [5, 20]
+        quant = DEFAULT_CONFIG["quant_hmm"]
+        assert quant["mode"] == "cash_overlay"
+        assert quant["run_per_ticker"] is False
+        assert quant["enforce_ready_gate"] is False
+        assert quant["per_ticker_ready_gate"] is False
+        assert quant["benchmark"] == "SPY"
+        assert set(quant["cash_targets"]) == {"BULL", "SIDEWAYS", "BEAR"}
+        assert DEFAULT_CONFIG["news_fold_in"]["absorb_sentiment"] is True
+        assert DEFAULT_CONFIG["news_fold_in"]["absorb_market"] is True
+        assert DEFAULT_CONFIG["numeric_screen"]["catalyst_skip_metrics"] == ["fcf_yield"]
+        assert DEFAULT_CONFIG["batch_pm"]["max_names_per_cluster"] == 2
+        assert DEFAULT_CONFIG["batch_pm"]["correlation_cap"] == 0.8
+
+    def test_desk_modules_still_import(self):
+        assert callable(create_trader)
+        assert callable(create_aggressive_debator)
+        assert callable(create_conservative_debator)
+        assert callable(create_neutral_debator)
+        assert callable(outer_trigger)
+        assert callable(middle_trigger)
+        assert callable(inner_trigger)
+
+    def test_disabled_loops_do_not_call_the_body(self):
+        called = []
+
+        def _body(name, sink):
+            def run():
+                sink.append(name)
+            return run
+
+        for name in ("outer", "middle", "inner"):
+            result = run_trigger_loop(name, _cfg(), body=_body(name, called))
+            assert result["executed"] is False
+            assert result["reason"] == "disabled"
+        assert called == []
+
+    def test_enabled_loop_runs_the_body(self):
+        cfg = _cfg()
+        cfg["loops"]["inner"] = True
+        result = run_trigger_loop("inner", cfg, body=lambda: {"trigger": "inner", "ok": True})
+        assert result["executed"] is True
+        assert result["result"]["ok"] is True
+
+    def test_external_desk_personas_have_flags_and_no_runtime(self):
+        disabled = dispatch_agent("head_of_trader_desk", _cfg())
+        assert disabled["executed"] is False
+        assert disabled["reason"] == "disabled"
+        cfg = _cfg()
+        cfg["agents"]["desk_group_chats"] = True
+        enabled = dispatch_agent("desk_group_chats", cfg)
+        assert enabled["executed"] is False
+        assert enabled["reason"] == "not_in_repo"
+
+    def test_research_graph_bypasses_desk_nodes(self):
+        nodes = _node_ids(_graph(_cfg()))
+        assert "Trader" not in nodes
+        assert "Aggressive Analyst" not in nodes
+        assert "Conservative Analyst" not in nodes
+        assert "Neutral Analyst" not in nodes
+        assert "Portfolio Manager" not in nodes
+        assert "Parallel Analysts" not in nodes
+        assert "Quantitative Analyst" not in nodes
+        assert "Market Analyst" not in nodes
+        assert "Sentiment Analyst" not in nodes
+        for kept in (
+            "Fundamentals Analyst",
+            "Valuation Analyst",
+            "News Analyst",
+            "Bull Researcher",
+            "Bear Researcher",
+            "Research Manager",
+            "Fact Check",
+        ):
+            assert kept in nodes
+
+    def test_flipping_flags_restores_the_desk_path(self):
+        cfg = _cfg()
+        cfg["terminal_mode"] = "trading_desk"
+        for name in (
+            "trader",
+            "aggressive_debator",
+            "conservative_debator",
+            "neutral_debator",
+            "parallel_analyst_manager",
+            "market_analyst",
+            "sentiment_analyst",
+        ):
+            cfg["agents"][name] = True
+        cfg["quant_hmm"]["run_per_ticker"] = True
+        cfg["fact_check"]["enabled"] = False
+        nodes = _node_ids(_graph(cfg, parallel=True))
+        for kept in (
+            "Quantitative Analyst",
+            "Parallel Analysts",
+            "Trader",
+            "Aggressive Analyst",
+            "Conservative Analyst",
+            "Neutral Analyst",
+            "Portfolio Manager",
+        ):
+            assert kept in nodes
+        assert "Fact Check" not in nodes
+
+    def test_legacy_config_without_flags_keeps_the_desk_graph(self):
+        nodes = _node_ids(_graph(None, parallel=False))
+        assert "Quantitative Analyst" in nodes
+        assert "Trader" in nodes
+        assert "Portfolio Manager" in nodes
+        assert "Fact Check" not in nodes
+        # The historical chain is still wired from the start.
+        drawing = _graph(None, parallel=False).get_graph()
+        starts = [edge.target for edge in drawing.edges if edge.source == START]
+        assert starts == ["Quantitative Analyst"]
+
+
+@pytest.mark.unit
+class TestGradingFlag:
+    def test_default_skips_memory_grading(self):
+        graph = object.__new__(TradingAgentsGraph)
+        graph.config = _cfg()
+        graph.memory_log = mock.Mock()
+        graph.reflector = mock.Mock()
+        assert grading_enabled(graph.config) is False
+        graph._resolve_pending_entries("AAPL")
+        graph.memory_log.get_pending_entries.assert_not_called()
+        graph.reflector.reflect_on_final_decision.assert_not_called()
+        assert graph.resolve_all_pending() == []
+
+    def test_legacy_config_still_grades(self):
+        assert grading_enabled({}) is True
+        assert grading_enabled({"memory_feedback": {"t5_t20_grading": True}}) is True
+
+
+# ---------------------------------------------------------------------------
+# Numeric screen + EODHD parse
+# ---------------------------------------------------------------------------
+
+
+def _eodhd_payload():
+    return {
+        "Highlights": {"MarketCapitalization": 1_000_000_000},
+        "Financials": {
+            "Cash_Flow": {
+                "yearly": {
+                    "2023-12-31": {"freeCashFlow": 40_000_000, "stockBasedCompensation": 5_000_000},
+                    "2024-12-31": {"freeCashFlow": 80_000_000, "stockBasedCompensation": 10_000_000},
+                }
+            },
+            "Income_Statement": {
+                "yearly": {
+                    "2024-12-31": {
+                        "ebitda": 120_000_000,
+                        "operatingIncome": 100_000_000,
+                        "incomeBeforeTax": 90_000_000,
+                        "incomeTaxExpense": 18_000_000,
+                    }
+                }
+            },
+            "Balance_Sheet": {
+                "yearly": {
+                    "2024-12-31": {
+                        "netDebt": 60_000_000,
+                        "totalStockholderEquity": 400_000_000,
+                        "shortLongTermDebtTotal": 100_000_000,
+                        "cash": 40_000_000,
+                    }
+                }
+            },
+        },
+    }
+
+
+@pytest.mark.unit
+class TestNumericScreen:
+    def test_eodhd_sbc_adjusted_yield_roic_and_leverage(self):
+        parsed = parse_fundamentals(_eodhd_payload())
+        assert parsed["fcf_yield"] == pytest.approx(0.07)  # (80 - 10) / 1000
+        assert parsed["roic"] == pytest.approx(80_000_000 / 460_000_000)
+        assert parsed["net_debt_to_ebitda"] == pytest.approx(0.5)
+        assert parsed["period"] == "2024-12-31"
+
+    def test_hard_cuts_and_revisit_date(self):
+        def provider(ticker):
+            return {
+                "AAA": _good(),
+                "BBB": _good(fcf=0.01),
+                "CCC": _good(roic=0.02),
+                "DDD": _good(leverage=6),
+            }[ticker]
+
+        result = run_numeric_screen(
+            ["AAA", "BBB", "CCC", "DDD"],
+            provider,
+            config=_cfg(),
+            as_of="2026-01-01",
+        )
+        assert result.survivors == ["AAA"]
+        reasons = {row.ticker: row.reasons[0] for row in result.rejected}
+        assert "fcf_yield" in reasons["BBB"]
+        assert "roic" in reasons["CCC"]
+        assert "net_debt_to_ebitda" in reasons["DDD"]
+        assert {row.revisit_date for row in result.rejected} == {"2026-04-01"}
+
+    def test_fda_and_basket_2_skip_only_the_fcf_cut(self):
+        def provider(ticker):
+            # BASK fails only the FCF cut and is a catalyst, so it survives.
+            # XBI is a catalyst too, but it also fails the ROIC cut.
+            if ticker == "XBI":
+                return _good(fcf=-0.20, roic=0.01)
+            if ticker == "BASK":
+                return _good(fcf=0.0)
+            return _good()
+
+        result = run_numeric_screen(
+            ["AAA", "XBI", "BASK"],
+            provider,
+            baskets={"XBI": "fda", "BASK": "basket_2"},
+            config=_cfg(),
+            as_of="2026-06-01",
+        )
+        assert "AAA" in result.survivors
+        assert "BASK" in result.survivors
+        assert "XBI" not in result.survivors
+        xbi = next(row for row in result.rejected if row.ticker == "XBI")
+        assert xbi.catalyst is True
+        assert any("roic" in reason for reason in xbi.reasons)
+        assert not any("fcf_yield" in reason for reason in xbi.reasons)
+
+
+# ---------------------------------------------------------------------------
+# Fact check, memo, batch PM
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestFactCheckAndBatch:
+    def test_mismatch_is_flagged_and_a_match_is_not(self):
+        memo = "ROIC is 18%. FCF yield is 9%. Net debt/EBITDA is 0.6x."
+        report = fact_check_memo(memo, _good(fcf=0.04, roic=0.18, leverage=0.6), config=_cfg())
+        assert report.ok is False
+        flagged = {item.metric for item in report.mismatches}
+        assert flagged == {"fcf_yield"}
+        assert any(row["metric"] == "roic" for row in report.checked)
+
+    def test_research_plan_renders_the_one_page_memo(self):
+        plan = ResearchPlan(
+            recommendation=PortfolioRating.BUY,
+            rationale="The bull's evidence on returns held.",
+            strategic_actions="Start a position.",
+            moat_call="wide — switching costs",
+            fair_value_low=80,
+            fair_value_high=120,
+            key_debate="Whether ROIC stays above 15%.",
+            kill_criteria=["ROIC falls below 10%", "Net debt/EBITDA rises above 3"],
+            cash_runway="18 months",
+            event_date="2026-09-01",
+            implied_odds="35%",
+        )
+        text = render_research_plan(plan)
+        assert "**Moat call**: wide" in text
+        assert "**Fair-value range**: 80" in text
+        assert "**Key debate**:" in text
+        assert "ROIC falls below 10%" in text
+        assert "event 2026-09-01" in text
+        # The original three sections are still there.
+        assert "**Recommendation**: Buy" in text
+
+    def test_batch_pm_cluster_correlation_and_speculative_caps(self):
+        memos = [
+            {"ticker": "AAA", "rating": "Buy", "cluster": "software", "speculative": False},
+            {"ticker": "BBB", "rating": "Buy", "cluster": "software", "speculative": False},
+            {"ticker": "CCC", "rating": "Buy", "cluster": "software", "speculative": False},
+            {"ticker": "GGG", "rating": "Buy", "cluster": "software", "speculative": False},
+            {"ticker": "DDD", "rating": "Overweight", "cluster": "semis", "speculative": False},
+            {"ticker": "EEE", "rating": "Buy", "cluster": "biotech", "speculative": True},
+            {"ticker": "FFF", "rating": "Buy", "cluster": "biotech", "speculative": True},
+            {"ticker": "HHH", "rating": "Hold", "cluster": "software", "speculative": False},
+        ]
+        # BBB is correlated with AAA, so it drops before the cluster fills.
+        # GGG is the third software name and hits the cluster cap of 2.
+        correlation = {
+            "AAA": {"BBB": 0.91, "CCC": 0.2, "DDD": 0.1, "GGG": 0.1},
+            "BBB": {"AAA": 0.91},
+            "CCC": {"AAA": 0.2, "GGG": 0.1},
+            "DDD": {"AAA": 0.1},
+            "GGG": {"AAA": 0.1, "CCC": 0.1},
+        }
+        cfg = _cfg()
+        cfg["batch_pm"]["speculative_sleeve_cap"] = 0.25
+        ranked = rank_buy_list(memos, correlation=correlation, config=cfg)
+        tickers = [row["ticker"] for row in ranked["buy_list"]]
+        assert "BBB" not in tickers
+        assert "GGG" not in tickers
+        assert "AAA" in tickers and "CCC" in tickers
+        assert "HHH" not in tickers
+        assert "EEE" in tickers
+        assert "FFF" not in tickers
+        reasons = {row["ticker"]: row["drop_reason"] for row in ranked["dropped"]}
+        assert "correlation" in reasons["BBB"]
+        assert "cluster" in reasons["GGG"]
+        assert "speculative sleeve" in reasons["FFF"]
+
+    def test_pipeline_blocks_a_mismatched_memo_and_overlays_cash_once(self):
+        calls = {"n": 0}
+
+        def provider(ticker):
+            calls["n"] += 1
+            return _good() if ticker != "BAD" else _good(fcf=0.01)
+
+        memos = {
+            "AAA": {
+                "ticker": "AAA",
+                "rating": "Buy",
+                "cluster": "software",
+                "text": "ROIC is 18%. FCF yield is 8%. Net debt/EBITDA is 0.6x.",
+            },
+            "CCC": {
+                "ticker": "CCC",
+                "rating": "Buy",
+                "cluster": "software",
+                "text": "ROIC is 18%. FCF yield is 20%. Net debt/EBITDA is 0.6x.",
+            },
+        }
+        # BAD fails the screen. CCC survives the screen but the memo misstates FCF.
+        result = run_research_batch(
+            ["AAA", "BAD", "CCC"],
+            provider,
+            config=_cfg(),
+            as_of="2026-03-02",
+            memos=memos,
+            benchmark_prices=[100.0] * 5,
+        )
+        assert result["screen"]["passed"] == ["AAA", "CCC"]
+        assert result["screen"]["rejected"][0]["ticker"] == "BAD"
+        assert "fcf_yield" in result["screen"]["rejected"][0]["reason"]
+        assert result["screen"]["rejected"][0]["revisit_date"]
+        assert [row["ticker"] for row in result["buy_list"]] == ["AAA"]
+        assert result["fact_flagged"][0]["ticker"] == "CCC"
+        assert result["fact_flagged"][0]["fact_check"]["ok"] is False
+
+
+# ---------------------------------------------------------------------------
+# Quant HMM cash overlay
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestCashOverlay:
+    def test_sideways_index_is_not_ready_but_overlay_still_maps_regime(self):
+        # 1% drift across the whole sample. Every 20-day stride is SIDEWAYS,
+        # so BULL and BEAR never collect the 30-sample READY floor.
+        close = np.linspace(100, 101, 800)
+        decision = cash_overlay_from_prices(close, _cfg(), benchmark="SPY")
+        assert decision["ready"] is False
+        assert decision["applied"] is True
+        assert decision["regime_name"] == "SIDEWAYS"
+        assert decision["cash_target"] == DEFAULT_CONFIG["quant_hmm"]["cash_targets"]["SIDEWAYS"]
+        assert decision["enforce_ready_gate"] is False
+        assert decision["benchmark"] == "SPY"
+
+    def test_bull_regime_maps_without_the_ready_gate(self):
+        close = 100 * np.cumprod(np.full(500, 1.004))
+        decision = cash_overlay_from_prices(close, _cfg(), benchmark="QQQ")
+        assert decision["ready"] is False
+        assert decision["regime_name"] == "BULL"
+        assert decision["cash_target"] == DEFAULT_CONFIG["quant_hmm"]["cash_targets"]["BULL"]
+
+    def test_ready_gate_can_be_turned_back_on(self):
+        cfg = _cfg()
+        cfg["quant_hmm"]["enforce_ready_gate"] = True
+        close = np.linspace(100, 101, 800)
+        decision = cash_overlay_from_prices(close, cfg)
+        assert decision["applied"] is False
+        assert decision["reason"] == "ready_gate"
+        assert decision["cash_target"] is None
+        assert decision["regime_name"] == "SIDEWAYS"
+
+    def test_per_ticker_ready_gate_code_remains(self):
+        unread = SimpleNamespace(ready=False, has_edge=True, position=1.0)
+        blocked = _reco_bias(unread, enforce_ready_gate=True)
+        assert "not ready" in blocked.lower()
+        opened = _reco_bias(unread, enforce_ready_gate=False)
+        assert "not ready" not in opened.lower()
+        assert "OVERWEIGHT" in opened
+
+    def test_per_ticker_node_is_bypassed_until_the_flag_is_on(self):
+        previous = get_config()
+        try:
+            set_config(_cfg())
+            node = create_quantitative_analyst()
+            with mock.patch(
+                "tradingagents.agents.analysts.quantitative_analyst.compute_regime_report",
+                side_effect=AssertionError("per-ticker HMM should not run"),
+            ):
+                out = node({"company_of_interest": "AAPL", "trade_date": "2026-12-14"})
+            assert "cash overlay" in out["quantitative_report"]
+
+            cfg = _cfg()
+            cfg["quant_hmm"]["run_per_ticker"] = True
+            set_config(cfg)
+            with mock.patch(
+                "tradingagents.agents.analysts.quantitative_analyst.compute_regime_report",
+                return_value="per-ticker report",
+            ) as compute:
+                out = node({"company_of_interest": "AAPL", "trade_date": "2026-12-14"})
+            compute.assert_called_once()
+            assert out["quantitative_report"] == "per-ticker report"
+        finally:
+            set_config(previous)
+
+
+# ---------------------------------------------------------------------------
+# Thesis tracker, handoff, schedules
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestThesisAndHandoff:
+    def test_kill_check_annual_review_and_rejected_log(self, tmp_path):
+        book = ThesisBook(tmp_path / "rejected.jsonl")
+        book.open_thesis(
+            "AAA",
+            [{"metric": "roic", "op": "<", "value": 0.10, "label": "ROIC < 10%"}],
+            opened_on="2025-01-15",
+        )
+        book.open_thesis(
+            "BBB",
+            [{"metric": "fcf_yield", "op": "<", "value": 0.03}],
+            opened_on="2026-06-01",
+        )
+        flagged = book.quarterly_kill_check({"AAA": {"roic": 0.08}, "BBB": {"fcf_yield": 0.05}})
+        assert [row["ticker"] for row in flagged] == ["AAA"]
+        assert criterion_triggered({"metric": "roic", "op": "<", "value": 0.10}, {"roic": 0.08})
+        due = book.annual_reviews_due("2026-01-15")
+        assert [row["ticker"] for row in due] == ["AAA"]
+        assert book.annual_reviews_due("2026-01-14") == []
+
+        screen = run_numeric_screen(
+            ["ZZZ"],
+            lambda ticker: _good(fcf=0.01),
+            config=_cfg(),
+            as_of="2026-01-01",
+        )
+        book.log_screen_rejections(screen.rejected, as_of=screen.as_of)
+        reloaded = ThesisBook(tmp_path / "rejected.jsonl")
+        assert reloaded.rejections[0]["ticker"] == "ZZZ"
+        assert "fcf_yield" in reloaded.rejections[0]["reason"]
+        assert reloaded.rejections[0]["revisit_date"] == "2026-04-01"
+
+    def test_handoff_approval_timing_and_ibkr_send(self):
+        buy_list = [
+            {"rank": 1, "ticker": "AAA", "rating": "Buy", "cluster": "software"},
+            {"rank": 2, "ticker": "BBB", "rating": "Overweight", "cluster": "semis"},
+        ]
+        held = run_handoff(
+            buy_list,
+            cash_target=0.15,
+            levels={"AAA": {"price": 110, "entry_level": 100}, "BBB": {"price": 90, "entry_level": 100}},
+            user_approved=False,
+            send=True,
+            config=_cfg(),
+        )
+        assert all(row["status"] == "pending_user_approval" for row in held["orders"])
+        assert all(row["ibkr_status"] == "not_sent" for row in held["orders"])
+
+        timed = run_handoff(
+            buy_list,
+            cash_target=0.15,
+            levels={"AAA": {"price": 110, "entry_level": 100}, "BBB": {"price": 90, "entry_level": 100}},
+            user_approved=True,
+            send=False,
+            config=_cfg(),
+        )
+        by_ticker = {row["ticker"]: row for row in timed["orders"]}
+        assert by_ticker["AAA"]["timing"]["decision"] == "wait_for_level"
+        assert by_ticker["AAA"]["ibkr_status"] == "not_sent"
+        assert by_ticker["BBB"]["timing"]["decision"] == "buy_now"
+        assert by_ticker["BBB"]["ibkr_status"] == "staged_pending_send_approval"
+        assert by_ticker["BBB"]["weight"] <= DEFAULT_CONFIG["execution"]["max_name_weight"]
+        assert timed["cash_target"] == pytest.approx(0.15)
+
+        sent = run_handoff(
+            [buy_list[1]],
+            cash_target=0.15,
+            levels={"BBB": {"price": 90, "entry_level": 100}},
+            user_approved=True,
+            send=True,
+            config=_cfg(),
+        )
+        assert sent["orders"][0]["ibkr_status"] == "sent"
+        assert sent["orders"][0]["transmit"] is True
+
+    def test_schedule_definitions_and_due_dates(self):
+        rows = {row["id"]: row for row in schedule_definitions(_cfg())}
+        assert rows["on_demand"]["steps"] == [
+            "numeric_screen",
+            "analyst_memos",
+            "fact_check",
+            "batch_pm_ranked_buy_list",
+        ]
+        assert rows["weekly_monday_preopen"]["cron"] == "30 8 * * 1"
+        assert rows["weekly_monday_preopen"]["timezone"] == "America/New_York"
+        assert "reprice_fcf_yields" in rows["weekly_monday_preopen"]["steps"]
+        assert "flag_triggered_kill_criteria" in rows["weekly_monday_preopen"]["steps"]
+        assert "refresh_catalysts_30d" in rows["weekly_monday_preopen"]["steps"]
+        quarterly = rows["quarterly_post_earnings_13f"]
+        assert quarterly["months"] == [2, 5, 8, 11]
+        assert "full_rescreen" in quarterly["steps"]
+        assert "memos_for_new_candidates" in quarterly["steps"]
+
+        assert is_due("weekly_monday_preopen", date(2026, 12, 14), _cfg()) is True
+        assert is_due("weekly_monday_preopen", date(2026, 12, 18), _cfg()) is False
+        qdates = quarterly_run_dates(2026, _cfg())
+        assert [day.month for day in qdates] == [2, 5, 8, 11]
+        assert all(day.weekday() == 0 and day.day >= 15 for day in qdates)
+        assert is_due("quarterly_post_earnings_13f", qdates[0], _cfg()) is True
+        assert is_due("on_demand", qdates[0], _cfg()) is False
+
+        nxt = next_preopen(
+            datetime(2026, 12, 18, 12, 0, tzinfo=ZoneInfo("America/New_York")),
+            _cfg(),
+        )
+        assert nxt.date() == date(2026, 12, 21)
+        assert (nxt.hour, nxt.minute) == (8, 30)
+
+    def test_weekly_and_quarterly_jobs(self):
+        book = ThesisBook()
+        book.open_thesis(
+            "AAA",
+            [{"metric": "roic", "op": "<", "value": 0.1}],
+            opened_on="2026-01-01",
+        )
+        weekly = run_weekly(
+            positions=[{"ticker": "AAA", "fcf_yield": 0.05}],
+            provider=lambda ticker: _good(fcf=0.09),
+            book=book,
+            metrics_by_ticker={"AAA": {"roic": 0.05}},
+            catalysts=[
+                {"ticker": "FDA1", "event_date": "2026-04-01", "name": "PDUFA"},
+                {"ticker": "FDA2", "event_date": "2026-06-01", "name": "later"},
+            ],
+            as_of="2026-03-15",
+        )
+        assert weekly["fcf_yields"][0]["fcf_yield"] == pytest.approx(0.09)
+        assert weekly["kill_criteria"][0]["ticker"] == "AAA"
+        assert [row["ticker"] for row in weekly["catalysts_30d"]] == ["FDA1"]
+
+        quarterly = run_quarterly(
+            ["AAA", "NEW", "WEAK"],
+            lambda ticker: _good() if ticker != "WEAK" else _good(fcf=0.0),
+            existing_candidates=["AAA"],
+            config=_cfg(),
+            as_of="2026-05-18",
+        )
+        assert quarterly["new_candidates"] == ["NEW"]
+        assert quarterly["memo_for"] == ["NEW"]
+
+
+@pytest.mark.unit
+def test_catalyst_prompt_is_added_for_an_fda_name():
+    captured = {}
+
+    class _LLM:
+        def with_structured_output(self, schema):
+            return self
+
+        def invoke(self, prompt):
+            captured["prompt"] = prompt
+            return ResearchPlan(
+                recommendation=PortfolioRating.HOLD,
+                rationale="x",
+                strategic_actions="y",
+            )
+
+    previous = get_config()
+    set_config(_cfg())
+    try:
+        create_research_manager(_LLM())({
+            "company_of_interest": "XBI",
+            "basket": "fda",
+            "catalyst": True,
+            "investment_debate_state": {
+                "history": "h",
+                "bull_history": "b",
+                "bear_history": "r",
+                "current_response": "",
+                "judge_decision": "",
+                "count": 1,
+            },
+        })
+    finally:
+        set_config(previous)
+    prompt = captured["prompt"]
+    assert "Moat call" in prompt
+    assert "Kill criteria" in prompt
+    assert "cash runway" in prompt.lower()
+    assert "implied odds" in prompt.lower()
+
+
+@pytest.mark.unit
+def test_news_prompt_folds_sentiment_and_market_context():
+    from tradingagents.agents.analysts.news_analyst import _folded_responsibilities
+
+    previous = get_config()
+    set_config(_cfg())
+    try:
+        text = _folded_responsibilities()
+    finally:
+        set_config(previous)
+    assert "Sentiment Analyst" in text
+    assert "Market Analyst" in text
+    assert "get_news" in text
