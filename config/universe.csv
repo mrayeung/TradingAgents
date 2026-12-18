@@ -1,3 +1,422 @@
 ticker,tab,cluster,status,basket
+LLY,Healthcare,GLP-1 / obesity,Core,1
+AZN,Healthcare,Oncology,Core,1
+VRTX,Healthcare,Rare / genetic,Core,1
+GILD,Healthcare,HIV / infectious,Core,1
+REGN,Healthcare,Dupixent,Candidate,1
+SNY,Healthcare,Dupixent,Candidate,1
+AMGN,Healthcare,Cardiovascular,Candidate,1
+NVS,Healthcare,Cardiovascular,Candidate,1
+NVO,Healthcare,GLP-1 / obesity,Watch,1
+JNJ,Healthcare,Diversified,Candidate,1
+GSK,Healthcare,Vaccines / respiratory,Candidate,1
+ALNY,Healthcare,Rare / genetic,Candidate,1
+BIIB,Healthcare,Neuro,Watch,1
+ABBV,Healthcare,Immunology,Watch,1
+MRK,Healthcare,Oncology,Fails screen,1
+BMY,Healthcare,Oncology,Fails screen,1
+PFE,Healthcare,Vaccines / respiratory,Fails screen,1
+MDGL,Healthcare,Liver (MASH),Basket 2,2
+MRNA,Healthcare,mRNA,Basket 2,2
+BNTX,Healthcare,mRNA,Basket 2,2
+CRSP,Healthcare,Rare / genetic,Basket 2,2
+UNH,Healthcare,Medicare Advantage,Candidate,1
+ELV,Healthcare,Commercial / PBM,Candidate,1
+CI,Healthcare,Commercial / PBM,Candidate,1
+HUM,Healthcare,Medicare Advantage,Watch,1
+CVS,Healthcare,Medicare Advantage,Watch,1
+CNC,Healthcare,Medicaid,Watch,1
+MOH,Healthcare,Medicaid,Watch,1
+ISRG,Healthcare,Surgical robotics / ortho,Core,1
+BSX,Healthcare,Cardiology devices,Candidate,1
+SYK,Healthcare,Surgical robotics / ortho,Candidate,1
+ABT,Healthcare,Diabetes devices,Candidate,1
+MDT,Healthcare,Cardiology devices,Watch,1
+EW,Healthcare,Cardiology devices,Candidate,1
+DXCM,Healthcare,Diabetes devices,Watch,1
+HCA,Healthcare,Hospitals,Candidate,1
+MCK,Healthcare,Distribution,Candidate,1
+COR,Healthcare,Distribution,Candidate,1
+IQV,Healthcare,Tools / CRO,Candidate,1
+TMO,Healthcare,Tools / CRO,Candidate,1
+DHR,Healthcare,Tools / CRO,Watch,1
+VEEV,Healthcare,Health IT,Candidate,1
+IDXX,Healthcare,Animal health,Candidate,1
+ZTS,Healthcare,Animal health,Candidate,1
+DGX,Healthcare,Lab testing,Candidate,1
+ENSG,Healthcare,Senior care,Candidate,1
+A,Healthcare,Tools / CRO,Candidate,1
+LNTH,Healthcare,Radiopharma,Basket 2,2
+HIMS,Healthcare,GLP-1 / obesity,Basket 2,2
+TEM,Healthcare,AI health,Basket 2,2
+SDGR,Healthcare,AI health,Basket 2,2
+RXRX,Healthcare,AI health,Basket 2,2
+NTRA,Healthcare,Diagnostics,Candidate,1
+MDLN,Healthcare,Distribution,Watch,1
+WAT,Healthcare,Life-science tools,Candidate,1
+MTD,Healthcare,Life-science tools,Candidate,1
+STE,Healthcare,Devices,Candidate,1
+WST,Healthcare,Life-science tools,Watch,1
+RMD,Healthcare,Devices,Candidate,1
+ALC,Healthcare,Devices,Candidate,1
+JPM,Financials,Large banks,Core,1
+BN,Financials,Alt managers,Candidate,1
+BAC,Financials,Large banks,Candidate,1
+C,Financials,Large banks,Watch,1
+BK,Financials,Custody,Core,1
+GS,Financials,Capital markets,Core,1
+MS,Financials,Capital markets,Watch,1
+SCHW,Financials,Brokers,Candidate,1
+IBKR,Financials,Brokers,Candidate,1
+ICE,Financials,Exchanges,Core,1
+CME,Financials,Exchanges,Candidate,1
+MCO,Financials,Ratings,Candidate,1
+SPGI,Financials,Ratings,Watch,1
+BRK.B,Financials,Insurance,Core,1
+CB,Financials,Insurance,Candidate,1
+PGR,Financials,Insurance,Watch,1
+WRB,Financials,Insurance,Watch,1
+MMC,Financials,Insurance brokers,Watch,1
+V,Financials,Payments,Candidate,1
+MA,Financials,Payments,Candidate,1
+AXP,Financials,Payments,Candidate,1
+BLK,Financials,Asset managers,Candidate,1
+APO,Financials,Private credit,Watch,1
+BX,Financials,Private credit,Watch,1
+KKR,Financials,Private credit,Watch,1
+OWL,Financials,Private credit,Fails screen,1
+WFC,Financials,Large banks,Watch,1
+HSBC,Financials,Non-US banks,Watch,1
+BCS,Financials,Non-US banks,Watch,1
+RY,Financials,Canadian banks,Candidate,1
+TD,Financials,Canadian banks,Watch,1
+BMO,Financials,Canadian banks,Watch,1
+CM,Financials,Canadian banks,Watch,1
+NDAQ,Financials,Exchanges,Candidate,1
+PYPL,Financials,Payments,Watch,1
+AFRM,Financials,Fintech,Basket 2,2
+NU,Financials,Fintech,Watch,1
+HOOD,Financials,Crypto / retail trading,Basket 2,2
+COIN,Financials,Crypto / retail trading,Basket 2,2
+CRCL,Financials,Crypto / retail trading,Basket 2,2
+SOFI,Financials,Fintech,Watch,1
+MSCI,Financials,Exchanges / data,Candidate,1
+FDS,Financials,Exchanges / data,Watch,1
+AJG,Financials,Insurance brokers,Candidate,1
+AON,Financials,Insurance brokers,Watch,1
+ACGL,Financials,P&C insurance,Candidate,1
+KNSL,Financials,P&C insurance,Watch,1
+RNR,Financials,Reinsurance,Watch,1
+GE,Industrials,Aerospace aftermarket,Core,1
+HEI,Industrials,Aerospace aftermarket,Candidate,1
+TDG,Industrials,Aerospace aftermarket,Candidate,1
+HWM,Industrials,Aerospace aftermarket,Candidate,1
+BA,Industrials,Commercial OEM,Watch,1
+RTX,Industrials,Defense primes,Core,1
+JOBY,Industrials,eVTOL,Basket 2,2
+ACHR,Industrials,eVTOL,Basket 2,2
+GD,Industrials,Defense primes,Core,1
+NOC,Industrials,Defense primes,Candidate,1
+LMT,Industrials,Defense primes,Watch,1
+LHX,Industrials,Defense primes,Watch,1
+AVAV,Industrials,Drones / autonomy,Candidate,1
+KTOS,Industrials,Drones / autonomy,Basket 2,2
+RDW,Industrials,Drones / autonomy,Basket 2,2
+RKLB,Industrials,Space,Basket 2,2
+SPCX,Industrials,Space,Watch,1
+PH,Industrials,Diversified industrials,Candidate,1
+ITW,Industrials,Diversified industrials,Candidate,1
+OTIS,Industrials,Business services,Candidate,1
+ROP,Industrials,Industrial tech,Candidate,1
+AME,Industrials,Industrial tech,Candidate,1
+TDY,Industrials,Industrial tech,Candidate,1
+EMR,Industrials,Industrial tech,Watch,1
+VRSK,Industrials,Industrial tech,Candidate,1
+ADP,Industrials,Industrial tech,Candidate,1
+CPRT,Industrials,Industrial tech,Candidate,1
+CGNX,Industrials,Industrial tech,Watch,1
+MMM,Industrials,Diversified industrials,Watch,1
+LIN,Industrials,Industrial gases,Candidate,1
+APD,Industrials,Industrial gases,Watch,1
+DD,Industrials,Diversified industrials,Watch,1
+CAT,Industrials,Machinery,Core,1
+DE,Industrials,Machinery,Watch,1
+WM,Industrials,Waste,Candidate,1
+RSG,Industrials,Waste,Watch,1
+FAST,Industrials,Distribution,Candidate,1
+GWW,Industrials,Distribution,Watch,1
+UNP,Industrials,Rails,Watch,1
+ODFL,Industrials,Freight,Candidate,1
+PWR,Industrials,Grid,Candidate,1
+ETN,Industrials,AI power,Watch,1
+VRT,Industrials,AI power,Watch,1
+GEV,Industrials,AI power,Watch,1
+TT,Industrials,AI power,Watch,1
+ROK,Industrials,Automation / robotics,Watch,1
+EME,Industrials,AI power,Watch,1
+STRL,Industrials,AI power,Watch,1
+FIX,Industrials,AI power,Watch,1
+GNRC,Industrials,AI power,Watch,1
+URI,Industrials,Equipment rental,Candidate,1
+WCN,Industrials,Waste,Candidate,1
+CTAS,Industrials,Business services,Candidate,1
+NXT,Industrials,Solar / power demand,Watch,1
+SYM,Industrials,Automation / robotics,Basket 2,2
+SHA0.DE,Industrials,Humanoid actuators,Watch,1
+RRX,Industrials,Humanoid actuators,Watch,1
+TKR,Industrials,Humanoid actuators,Watch,1
+2050.HK,Industrials,Humanoid actuators,Basket 2,2
+601689.SS,Industrials,Humanoid actuators,Basket 2,2
+6324.T,Industrials,Humanoid actuators,Watch,1
+NOVT,Industrials,Humanoid vision,Watch,1
+600699.SS,Industrials,Humanoid vision,Basket 2,2
+MLM,Industrials,Aggregates,Candidate,1
+ROL,Industrials,Business services,Candidate,1
+CP,Industrials,Rails,Candidate,1
+CNI,Industrials,Rails,Watch,1
+FERG,Industrials,Distribution,Candidate,1
+WSO,Industrials,Distribution,Watch,1
+GFL,Industrials,Waste,Watch,1
+SHW,Industrials,Specialty materials,Candidate,1
+ECL,Industrials,Specialty materials,Candidate,1
+ANET,Technology,AI networking,Watch,1
+NVDA,Technology,AI compute,Watch,1
+AMBA,Technology,Edge AI / robotics,Basket 2,2
+ON,Technology,Auto / industrial chips,Watch,1
+HSAI,Technology,Edge AI / robotics,Basket 2,2
+ALAB,Technology,AI networking,Watch,1
+GOOGL,Technology,Hyperscalers,Candidate,1
+MSFT,Technology,Hyperscalers,Candidate,1
+META,Technology,Hyperscalers,Watch,1
+AMZN,Technology,Hyperscalers,Watch,1
+AAPL,Technology,Mega-cap tech,Watch,1
+TSM,Technology,Foundry,Candidate,1
+INTC,Technology,Foundry,Basket 2,2
+AMD,Technology,AI compute,Watch,1
+CBRS,Technology,AI compute,Basket 2,2
+MU,Technology,Memory,Watch,1
+LRCX,Technology,Semi equipment,Watch,1
+AMAT,Technology,Semi equipment,Watch,1
+CRM,Technology,Software,Watch,1
+TSLA,Technology,Autonomy / robotics,Watch,1
+UBER,Technology,Internet platforms,Candidate,1
+NFLX,Technology,Internet platforms,Candidate,1
+SPOT,Technology,Internet platforms,Watch,1
+SHOP,Technology,Internet platforms,Watch,1
+MELI,Technology,Internet platforms,Watch,1
+SE,Technology,Internet platforms,Watch,1
+TTWO,Technology,Gaming,Candidate,1
+SONY,Technology,Gaming,Watch,1
+BMNR,Technology,Crypto,Basket 2,2
+POET,Technology,AI networking,Basket 2,2
+PANW,Technology,Cybersecurity,Candidate,1
+FTNT,Technology,Cybersecurity,Candidate,1
+CRWD,Technology,Cybersecurity,Watch,1
+NOW,Technology,Enterprise software,Candidate,1
+SNOW,Technology,Data / observability,Watch,1
+DDOG,Technology,Data / observability,Watch,1
+DT,Technology,Data / observability,Candidate,1
 ASML,Technology,Semi equipment,Candidate,1
+KLAC,Technology,Semi equipment,Watch,1
+AVGO,Technology,AI compute,Watch,1
+CDNS,Technology,EDA,Candidate,1
+SNPS,Technology,EDA,Watch,1
+INTU,Technology,Enterprise software,Candidate,1
+ADI,Technology,Analog chips,Candidate,1
+APH,Technology,AI networking,Watch,1
+CSU.TO,Technology,Vertical software,Candidate,1
+GTLB,Technology,Developer tools,Watch,1
+S,Technology,Cybersecurity,Watch,1
+PATH,Technology,Enterprise software,Watch,1
+TOST,Technology,Vertical software,Candidate,1
+CSCO,Technology,AI networking,Candidate,1
+FICO,Technology,Data monopolies,Candidate,1
+MSI,Technology,Data monopolies,Candidate,1
+TYL,Technology,Vertical software,Candidate,1
+ADBE,Technology,Enterprise software,Watch,1
+NET,Technology,Cybersecurity,Watch,1
+ZS,Technology,Cybersecurity,Watch,1
+TMUS,Technology,Telecom / media,Candidate,1
+VZ,Technology,Telecom / media,Watch,1
+T,Technology,Telecom / media,Watch,1
+CHTR,Technology,Telecom / media,Watch,1
+DIS,Technology,Telecom / media,Watch,1
+COST,Staples,Retail scale,Candidate,1
+WMT,Staples,Retail scale,Candidate,1
+PM,Staples,Nicotine,Candidate,1
+MNST,Staples,Beverages,Candidate,1
+PG,Staples,Household products,Candidate,1
+KO,Staples,Beverages,Candidate,1
+CHD,Staples,Household products,Watch,1
+CL,Staples,Household products,Watch,1
+PEP,Staples,Snacks,Watch,1
+MDLZ,Staples,Snacks,Watch,1
+HSY,Staples,Snacks,Watch,1
+KHC,Staples,Packaged food,Fails screen,1
+BTI,Staples,Nicotine,Candidate,1
+KMB,Staples,Household products,Watch,1
+CASY,Staples,Retail scale,Candidate,1
+BJ,Staples,Retail scale,Watch,1
+DG,Staples,Discount retail,Watch,1
+KDP,Staples,Beverages,Watch,1
+STZ,Staples,Alcohol,Watch,1
+GIS,Staples,Packaged food,Fails screen,1
+LRLCY,Staples,Beauty,Candidate,1
+UL,Staples,Household products,Candidate,1
+DEO,Staples,Alcohol,Watch,1
+MO,Staples,Nicotine,Watch,1
+WDFC,Staples,Mid-cap quality,Candidate,1
+COKE,Staples,Coke bottlers,Candidate,1
+SFM,Staples,Mid-cap quality,Candidate,1
+BRBR,Staples,GLP-1 complement,Candidate,1
+SMPL,Staples,GLP-1 complement,Watch,1
+CENT,Staples,Mid-cap quality,Watch,1
+USFD,Staples,Distribution,Watch,1
+ELF,Staples,Beauty,Watch,1
+CELH,Staples,Beverages,Basket 2,2
+WMMVY,Staples,Retail scale,Candidate,1
+CCEP,Staples,Coke bottlers,Candidate,1
+KOF,Staples,Coke bottlers,Candidate,1
+CCHGY,Staples,Coke bottlers,Watch,1
+AC.MX,Staples,Coke bottlers,Watch,1
+TJX,Discretionary,Off-price,Candidate,1
+ROST,Discretionary,Off-price,Watch,1
+BURL,Discretionary,Off-price,Watch,1
+OLLI,Discretionary,Off-price,Watch,1
+SGI,Discretionary,Home,Watch,1
+HD,Discretionary,Home improvement,Candidate,1
+LOW,Discretionary,Home improvement,Watch,1
+ORLY,Discretionary,Auto parts,Candidate,1
+AZO,Discretionary,Auto parts,Watch,1
+TSCO,Discretionary,Specialty retail,Watch,1
+MCD,Discretionary,Restaurants,Candidate,1
+YUM,Discretionary,Restaurants,Watch,1
+CMG,Discretionary,Restaurants,Watch,1
+BKNG,Discretionary,Travel,Candidate,1
+MAR,Discretionary,Travel,Watch,1
+HLT,Discretionary,Travel,Candidate,1
+RACE,Discretionary,Luxury,Candidate,1
+NVR,Discretionary,Housing,Watch,1
+POOL,Discretionary,Specialty retail,Watch,1
+DHI,Discretionary,Housing,Watch,1
+LEN,Discretionary,Housing,Watch,1
+PHM,Discretionary,Housing,Watch,1
+TOL,Discretionary,Housing,Watch,1
+FLUT,Discretionary,Sports betting,Candidate,1
+DKNG,Discretionary,Sports betting,Watch,1
+RSI,Discretionary,Sports betting,Basket 2,2
+MGM,Discretionary,Sports betting,Watch,1
+CHDN,Discretionary,Sports betting,Watch,1
+TKO,Discretionary,Live events / sports IP,Candidate,1
+FWONK,Discretionary,Live events / sports IP,Candidate,1
+LYV,Discretionary,Live events / sports IP,Watch,1
+SPHR,Discretionary,Live events / sports IP,Basket 2,2
+CEG,Utilities,Nuclear / IPP,Candidate,1
+VST,Utilities,Nuclear / IPP,Core,1
+TLN,Utilities,Nuclear / IPP,Watch,1
+DUK,Utilities,Regulated,Candidate,1
+PCG,Utilities,Regulated,Watch,1
+NEE,Utilities,Regulated,Watch,1
+SO,Utilities,Regulated,Watch,1
+ETR,Utilities,Regulated,Watch,1
+ENB,Energy,Midstream,Candidate,1
+MPLX,Energy,Midstream,Candidate,1
+ET,Energy,Midstream,Watch,1
+WMB,Energy,Midstream,Candidate,1
+KMI,Energy,Midstream,Watch,1
+LNG,Energy,LNG export,Candidate,1
+XOM,Energy,Integrated majors,Watch,1
+CVX,Energy,Integrated majors,Watch,1
+MPC,Energy,Refiners,Watch,1
+VLO,Energy,Refiners,Watch,1
+BKR,Energy,Energy equipment,Candidate,1
+SLB,Energy,Energy equipment,Watch,1
+PSX,Energy,Refiners,Watch,1
+EQIX,Real Estate,Data centers,Candidate,1
+DLR,Real Estate,Data centers,Watch,1
+AMT,Real Estate,Towers,Watch,1
+PLD,Real Estate,Industrial,Candidate,1
+WELL,Real Estate,Healthcare,Candidate,1
+VICI,Real Estate,Net lease,Candidate,1
+O,Real Estate,Net lease,Watch,1
+PSA,Real Estate,Storage,Watch,1
+SPG,Real Estate,Retail,Watch,1
+MAA,Real Estate,Residential,Watch,1
+FNV,Commodities,Royalties / streams,Candidate,1
+WPM,Commodities,Royalties / streams,Candidate,1
+NEM,Commodities,Gold miners,Watch,1
+AEM,Commodities,Gold miners,Watch,1
+B,Commodities,Gold miners,Watch,1
+FCX,Commodities,Copper,Watch,1
+SCCO,Commodities,Copper,Watch,1
+CCJ,Commodities,Uranium,Watch,1
+CENX,Commodities,Aluminum,Fails screen,1
+EOG,Commodities,Oil and gas E&P,Watch,1
+COP,Commodities,Oil and gas E&P,Watch,1
+EQT,Commodities,Natural gas,Watch,1
+OXY,Commodities,Oil and gas E&P,Fails screen,1
+DVN,Commodities,Oil and gas E&P,Fails screen,1
+NTR,Commodities,Fertilizer,Watch,1
+CF,Commodities,Fertilizer,Watch,1
+RGLD,Commodities,Royalties / streams,Candidate,1
+KGC,Commodities,Gold miners,Watch,1
+AU,Commodities,Gold miners,Watch,1
+GFI,Commodities,Gold miners,Watch,1
+EQX,Commodities,Gold miners,Basket 2,2
+PAAS,Commodities,Silver miners,Watch,1
+HL,Commodities,Silver miners,Watch,1
+CDE,Commodities,Silver miners,Watch,1
+AG,Commodities,Silver miners,Basket 2,2
+BWXT,Nuclear & Rare Earth,Nuclear supply chain,Candidate,1
 LEU,Nuclear & Rare Earth,Nuclear fuel,Basket 2,2
+OKLO,Nuclear & Rare Earth,Next-gen reactors,Basket 2,2
+SMR,Nuclear & Rare Earth,Next-gen reactors,Basket 2,2
+MP,Nuclear & Rare Earth,Rare earths,Watch,1
+LYSDY,Nuclear & Rare Earth,Rare earths,Watch,1
+USAR,Nuclear & Rare Earth,Rare earths,Basket 2,2
+UUUU,Nuclear & Rare Earth,Rare earths,Basket 2,2
+MLYS,Catalysts,FDA catalyst,Watch,2
+VTRS,Catalysts,FDA catalyst,Watch,2
+DYN,Catalysts,FDA catalyst,Watch,2
+INSM,Catalysts,FDA catalyst,Watch,2
+PRAX,Catalysts,FDA catalyst,Watch,2
+PHAR,Catalysts,FDA catalyst,Watch,2
+AGIO,Catalysts,FDA catalyst,Watch,2
+BBIO,Catalysts,FDA catalyst,Watch,2
+VSTM,Catalysts,FDA catalyst,Watch,2
+ARQT,Catalysts,FDA catalyst,Watch,2
+CGEM,Catalysts,FDA catalyst,Watch,2
+APMD,Catalysts,FDA catalyst,Watch,2
+BMRN,Catalysts,FDA catalyst,Watch,2
+LGND,Catalysts,FDA catalyst,Watch,2
+PVLA,Catalysts,FDA catalyst,Watch,2
+SRPT,Catalysts,FDA catalyst,Watch,2
+ZLAB,Catalysts,FDA catalyst,Watch,2
+EXEL,Catalysts,FDA catalyst,Watch,2
+NTLA,Catalysts,FDA catalyst,Watch,2
+AQST,Catalysts,FDA catalyst,Watch,2
+CORT,Catalysts,FDA catalyst,Watch,2
+UNCY,Catalysts,FDA catalyst,Watch,2
+ETON,Catalysts,FDA catalyst,Watch,2
+ATRA,Catalysts,FDA catalyst,Watch,2
+HRMY,Catalysts,FDA catalyst,Watch,2
+INBX,Catalysts,FDA catalyst,Watch,2
+PHVS,Catalysts,FDA catalyst,Watch,2
+RPRX,Catalysts,FDA catalyst,Watch,2
+ORGO,Catalysts,FDA catalyst,Watch,2
+IMNM,Catalysts,FDA catalyst,Watch,2
+AXSM,Catalysts,FDA catalyst,Watch,2
+QURE,Catalysts,FDA catalyst,Watch,2
+BLTE,Catalysts,FDA catalyst,Watch,2
+XNCR,Catalysts,FDA catalyst,Watch,2
+ZBIO,Catalysts,FDA catalyst,Watch,2
+IDYA,Catalysts,FDA catalyst,Watch,2
+URGN,Catalysts,FDA catalyst,Watch,2
+KYTX,Catalysts,FDA catalyst,Watch,2
+UTHR,Catalysts,FDA catalyst,Watch,2
+COGT,Catalysts,FDA catalyst,Watch,2
+TGTX,Catalysts,FDA catalyst,Watch,2
+GOSS,Catalysts,FDA catalyst,Watch,2
+XENE,Catalysts,FDA catalyst,Watch,2
+DBVT,Catalysts,FDA catalyst,Watch,2
+MLTX,Catalysts,FDA catalyst,Watch,2
