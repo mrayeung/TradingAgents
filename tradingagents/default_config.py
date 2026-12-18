@@ -132,6 +132,11 @@ DEFAULT_CONFIG = _apply_env_overrides({
     #   "debate_backend_url":  None,
     "debate_llm_provider": None,
     "debate_llm_model":    None,
+
+    # Per-agent models: path to a YAML like config/agent_models.yaml. When set,
+    # it replaces the quick/deep/debate settings above and lets each agent pick
+    # its own model, reasoning level and backup models, per lane (research/desk).
+    "agent_models_path": os.getenv("TRADINGAGENTS_AGENT_MODELS") or None,
     "debate_backend_url":  None,
     # When None, each provider's client falls back to its own default endpoint
     # (api.openai.com for OpenAI, generativelanguage.googleapis.com for Gemini, ...).

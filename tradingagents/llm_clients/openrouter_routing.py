@@ -406,7 +406,14 @@ def ensure_routing(
 
 
 def configured_models(config: Mapping[str, Any]) -> list[str]:
-    """Pinned OpenRouter models from the config's slots (and debate override)."""
+    """Pinned OpenRouter models (with backups) from agent_models.yaml or the slots."""
+    from .agent_models import load_spec, openrouter_models, resolve_all, spec_path
+
+    path = spec_path(config)
+    if path:
+        spec = load_spec(path)
+        lanes = [resolve_all(spec, lane).values() for lane in ("research", "desk")]
+        return list(dict.fromkeys(m for choices in lanes for m in openrouter_models(choices)))
     models: list[str] = []
     if str(config.get("llm_provider", "")).lower() == "openrouter":
         models += [config.get("quick_think_llm"), config.get("deep_think_llm")]

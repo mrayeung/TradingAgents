@@ -69,6 +69,7 @@ from tradingagents.agents.portfolio import (
 )
 from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.llm_clients import create_llm_client
+from tradingagents.llm_clients.agent_models import AgentLLMFactory
 
 logger = logging.getLogger(__name__)
 
@@ -165,11 +166,18 @@ class PortfolioGraph:
         )
         self.deep_llm = deep_client.get_llm()
         self.quick_llm = quick_client.get_llm()
+        agent_models = AgentLLMFactory.from_config(
+            self.config, {"callbacks": self.callbacks} if self.callbacks else None
+        )
+        construction_llm = (
+            agent_models.llm("portfolio_construction") if agent_models else self.deep_llm
+        )
+        rebalancing_llm = agent_models.llm("rebalancing") if agent_models else self.quick_llm
 
         # Portfolio-specific agents
         self.screener = MomentumQualityScreener(self.config)
-        self.construction_agent = create_portfolio_construction_agent(self.deep_llm)
-        self.rebalancing_agent = create_rebalancing_agent(self.quick_llm)
+        self.construction_agent = create_portfolio_construction_agent(construction_llm)
+        self.rebalancing_agent = create_rebalancing_agent(rebalancing_llm)
 
         # Lazy-import TradingAgentsGraph to avoid circular imports
         self._trading_graph_cls = None

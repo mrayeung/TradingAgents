@@ -37,6 +37,7 @@ from tradingagents.dataflows.config import set_config
 from tradingagents.dataflows.utils import safe_ticker_component
 from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.llm_clients import create_llm_client
+from tradingagents.llm_clients.agent_models import AgentLLMFactory
 from tradingagents.reporting import write_report_tree
 from tradingagents.research.flags import (
     assert_desk_agents_allowed,
@@ -183,6 +184,15 @@ class TradingAgentsGraph:
         self.quick_thinking_llm = quick_client.get_llm()
         self.debate_llm = debate_client.get_llm()
 
+        # Per-agent models (config/agent_models.yaml). When configured, the three
+        # slot models come from the YAML too, and each agent can override them.
+        self.agent_models = AgentLLMFactory.from_config(self.config, self._agent_base_kwargs())
+        if self.agent_models is not None:
+            self.quick_thinking_llm = self.agent_models.slot_llm("quick")
+            self.deep_thinking_llm = self.agent_models.slot_llm("deep")
+            self.debate_llm = self.agent_models.slot_llm("debate")
+            logger.info(self.agent_models.summary())
+
 
         self.memory_log = TradingMemoryLog(self.config)
 
@@ -200,13 +210,16 @@ class TradingAgentsGraph:
             self.debate_llm,
             self.tool_nodes,
             self.conditional_logic,
+            agent_llm=self.agent_models.llm if self.agent_models is not None else None,
         )
 
         self.propagator = Propagator(
             max_recur_limit=self.config.get("max_recur_limit", 100),
         )
-        self.reflector = Reflector(self.quick_thinking_llm)
-        self.signal_processor = SignalProcessor(self.quick_thinking_llm)
+        self.reflector = Reflector(self._agent_llm("reflection", self.quick_thinking_llm))
+        self.signal_processor = SignalProcessor(
+            self._agent_llm("signal_processing", self.quick_thinking_llm)
+        )
 
         # State tracking
         self.curr_state = None
@@ -233,6 +246,22 @@ class TradingAgentsGraph:
         self.graph = self.workflow.compile()
         self._checkpointer_ctx = None
         self._resuming = False
+
+    def _agent_base_kwargs(self) -> dict[str, Any]:
+        """Kwargs shared by every per-agent client (callbacks, retries, max_tokens)."""
+        kwargs: dict[str, Any] = {}
+        if self.callbacks:
+            kwargs["callbacks"] = self.callbacks
+        if self.config.get("llm_max_retries") is not None:
+            kwargs["max_retries"] = _coerce_max_retries(self.config["llm_max_retries"])
+        if self.config.get("max_tokens") is not None:
+            kwargs["max_tokens"] = _coerce_max_tokens(self.config["max_tokens"])
+        return kwargs
+
+    def _agent_llm(self, agent: str, slot_llm: Any) -> Any:
+        if self.agent_models is None:
+            return slot_llm
+        return self.agent_models.llm(agent)
 
     def _get_provider_kwargs(self) -> dict[str, Any]:
         """Get provider-specific kwargs for LLM client creation."""
