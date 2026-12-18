@@ -63,7 +63,7 @@ JPM,Financials,Large banks,Core,1
 BN,Financials,Alt managers,Candidate,1
 BAC,Financials,Large banks,Candidate,1
 C,Financials,Large banks,Watch,1
-BK,Financials,Custody,Core,1
+BNY,Financials,Custody,Core,1
 GS,Financials,Capital markets,Core,1
 MS,Financials,Capital markets,Watch,1
 SCHW,Financials,Brokers,Candidate,1
@@ -76,7 +76,7 @@ BRK.B,Financials,Insurance,Core,1
 CB,Financials,Insurance,Candidate,1
 PGR,Financials,Insurance,Watch,1
 WRB,Financials,Insurance,Watch,1
-MMC,Financials,Insurance brokers,Watch,1
+MRSH,Financials,Insurance brokers,Watch,1
 V,Financials,Payments,Candidate,1
 MA,Financials,Payments,Candidate,1
 AXP,Financials,Payments,Candidate,1
