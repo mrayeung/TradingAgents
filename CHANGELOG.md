@@ -10,6 +10,12 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Operating-capital ROIC and financials debt skip.** Negative equity or
+  invested capital uses NOPAT over net PP&E plus net working capital, flagged
+  `roic_operating_capital`. Financials skip every corporate debt check.
+  Current `SeniorNotes` and `LiabilityRelatedToSaleOfFutureRoyalties` count
+  as debt.
+
 - **Screen debt lines, EBIT fallback, and SEC contact.** A current low
   coupon is `low_implied_rate`, not a data gap. `InterestIncomeExpense*Net`
   is not interest expense. A debt tag that stopped more than 18 months ago

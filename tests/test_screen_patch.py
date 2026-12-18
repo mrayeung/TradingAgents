@@ -313,6 +313,95 @@ def test_current_debt_totals_replace_a_stale_split():
 
 
 @pytest.mark.unit
+def test_negative_equity_uses_return_on_operating_capital():
+    facts = _healthy_facts(
+        StockholdersEquity=_xbrl_series([(2025, -100.0)], instant=True),
+        PropertyPlantAndEquipmentNet=_xbrl_series([(2025, 80.0)], instant=True),
+        AssetsCurrent=_xbrl_series([(2025, 50.0)], instant=True),
+        LiabilitiesCurrent=_xbrl_series([(2025, 30.0)], instant=True),
+        CashAndCashEquivalentsAtCarryingValue=_xbrl_series([(2025, 10.0)], instant=True),
+        LongTermDebtCurrent=_xbrl_series([(2025, 5.0)], instant=True),
+        OperatingIncomeLoss=_xbrl_series([(2025, 40.0)]),
+    )
+    parsed = parse_companyfacts(facts, as_of="2026-12-18")
+    # NWC = max(0, (50-10) - (30-5)) = 15. Denominator = 80 + 15.
+    # NOPAT = 40 * (1 - 10/50) = 32.
+    assert parsed["roic_operating_capital"] is True
+    assert parsed["operating_capital_denominator"] == "net_ppe_plus_nwc"
+    assert parsed["operating_capital"] == pytest.approx(95.0)
+    assert parsed["roic"] == pytest.approx(32.0 / 95.0)
+
+    ppe_only = parse_companyfacts(
+        _healthy_facts(
+            StockholdersEquity=_xbrl_series([(2025, -20.0)], instant=True),
+            PropertyPlantAndEquipmentNet=_xbrl_series([(2025, 40.0)], instant=True),
+            OperatingIncomeLoss=_xbrl_series([(2025, 10.0)]),
+        ),
+        as_of="2026-12-18",
+    )
+    assert ppe_only["roic_operating_capital"] is True
+    assert ppe_only["operating_capital_denominator"] == "net_ppe"
+    assert ppe_only["operating_capital"] == pytest.approx(40.0)
+
+
+@pytest.mark.unit
+def test_financials_skip_every_corporate_debt_check():
+    facts = _healthy_facts(
+        LongTermDebtNoncurrent=_xbrl_series([(2012, 800.0)], instant=True),
+        InterestExpense=_xbrl_series([(2025, 40.0)]),
+    )
+    parsed = parse_companyfacts(facts, as_of="2026-12-18")
+    assert parsed["debt_line_discontinued"] is True
+    screened = run_numeric_screen(["WRB"], lambda ticker: parsed, config=_cfg(), as_of="2026-12-18")
+    row = screened.all_rows()[0]
+    assert row.sector == "financials"
+    for flag in (
+        "debt_line_discontinued",
+        "debt_tag_partial",
+        "debt_unresolved",
+        "debt_assumed_zero",
+        "low_implied_rate",
+    ):
+        assert row.extra.get(flag) is False
+    blob = " ".join(row.reasons).lower()
+    assert "debt_line" not in blob
+    assert "debt_tag_partial" not in blob
+    assert "net_debt_to_ebitda" not in blob
+    assert "interest_coverage" not in blob
+    assert row.outcome != "review"
+
+
+@pytest.mark.unit
+def test_senior_notes_are_a_debt_stock():
+    parsed = parse_companyfacts(
+        _healthy_facts(
+            SeniorNotes=_xbrl_series([(2025, 900.0)], instant=True),
+            InterestExpense=_xbrl_series([(2025, 36.0)]),
+        ),
+        as_of="2026-12-18",
+    )
+    assert parsed["total_debt"] == pytest.approx(900.0)
+    assert parsed["implied_interest_rate"] == pytest.approx(0.04)
+    assert parsed["debt_line_discontinued"] is False
+    assert parsed["debt_components"]["senior_notes"]["tag"] == "SeniorNotes"
+
+
+@pytest.mark.unit
+def test_royalty_financing_liability_is_added_to_debt():
+    parsed = parse_companyfacts(
+        _healthy_facts(
+            ConvertibleDebtNoncurrent=_xbrl_series([(2025, 1000.0)], instant=True),
+            LiabilityRelatedToSaleOfFutureRoyalties=_xbrl_series([(2025, 400.0)], instant=True),
+            InterestExpense=_xbrl_series([(2025, 70.0)]),
+        ),
+        as_of="2026-12-18",
+    )
+    assert parsed["total_debt"] == pytest.approx(1400.0)
+    assert parsed["implied_interest_rate"] == pytest.approx(0.05)
+    assert parsed["debt_tag_partial"] is False
+
+
+@pytest.mark.unit
 def test_sec_user_agent_comes_from_the_environment(monkeypatch):
     monkeypatch.delenv("SEC_USER_AGENT", raising=False)
     assert sec_user_agent() == "OasisTerminal/1.0 (set SEC_USER_AGENT)"

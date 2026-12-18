@@ -634,6 +634,38 @@ def _is_pre_revenue(metrics: dict[str, Any], catalyst: bool, as_of: date) -> boo
 
 
 MANUAL_COVERAGE_TICKERS = frozenset({"DE", "FWONK"})
+_CORPORATE_DEBT_FLAGS = (
+    "debt_line_discontinued",
+    "debt_tag_partial",
+    "debt_unresolved",
+    "debt_assumed_zero",
+    "low_implied_rate",
+    "explicit_zero_debt",
+)
+
+
+def _without_corporate_debt(raw: dict, reasons: list[str]) -> tuple[dict, list[str]]:
+    """Financials use ROTCE and CET1. Corporate debt flags do not apply."""
+    cleaned = dict(raw)
+    for key in _CORPORATE_DEBT_FLAGS:
+        cleaned[key] = False
+    cleaned.pop("last_debt_tag", None)
+    cleaned.pop("last_debt_period", None)
+    kept: list[str] = []
+    for reason in reasons:
+        text = reason.strip().lower()
+        if text in {"debt_tag_partial", "debt_unresolved", "missing total_debt"}:
+            continue
+        if text.startswith("review debt_line"):
+            continue
+        if "net_debt_to_ebitda" in text or text.startswith("missing net_debt") or text.startswith("stale net_debt"):
+            continue
+        if "interest_coverage" in text or "ebitda_interest" in text:
+            continue
+        if "debt_to_capital" in text:
+            continue
+        kept.append(reason)
+    return cleaned, kept
 
 
 def _outcome(reasons: list[str]) -> str:
@@ -763,7 +795,7 @@ def run_numeric_screen(
             reasons = list(reasons) + _stale_reasons(raw, required, day)
             raw["ticker"] = symbol
             reasons, debt_flags = enforce_sector_debt(reasons, raw, policy, day)
-            if raw.get("debt_line_discontinued"):
+            if sector != "financials" and raw.get("debt_line_discontinued"):
                 reasons = [
                     reason
                     for reason in reasons
@@ -789,6 +821,8 @@ def run_numeric_screen(
                     raw[key] = value
             if memo_fields:
                 raw["memo_required_fields"] = memo_fields
+            if sector == "financials":
+                raw, reasons = _without_corporate_debt(raw, reasons)
         if not raw.get("price_source"):
             raw["price_source"] = "unset"
         extra = {

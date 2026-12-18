@@ -112,8 +112,11 @@ _CONVERTIBLE_NONCURRENT = (
 )
 _CONVERTIBLE_CURRENT = ("ConvertibleDebtCurrent",)
 _LOANS_PAYABLE = ("LoansPayable",)
-_SENIOR_NOTES = ("SeniorNotes",)
+_SENIOR_NOTES = ("SeniorNotes", "SeniorLongTermNotes", "SeniorNotesNoncurrent")
 _NOTES_PAYABLE = ("NotesPayable",)
+# Alnylam-style royalty monetization. It is a financing liability, added
+# beside convertibles rather than treated as operating debt.
+_ROYALTY_FINANCING = ("LiabilityRelatedToSaleOfFutureRoyalties",)
 _FINANCE_LEASE = ("FinanceLeaseLiability",)
 _FINANCE_LEASE_NONCURRENT = ("FinanceLeaseLiabilityNoncurrent",)
 _FINANCE_LEASE_CURRENT = ("FinanceLeaseLiabilityCurrent",)
@@ -148,6 +151,8 @@ MIN_SBC_ADJUSTED_FCF_MARGIN = 0.10
 _DILUTED_SHARES = ("WeightedAverageNumberOfDilutedSharesOutstanding",)
 _EPS = ("EarningsPerShareDiluted",)
 _PPE = ("PropertyPlantAndEquipmentNet",)
+_CURRENT_ASSETS = ("AssetsCurrent",)
+_CURRENT_LIABILITIES = ("LiabilitiesCurrent",)
 _GAINS = (
     "GainLossOnSaleOfProperties",
     "GainLossOnDispositionOfAssets",
@@ -678,6 +683,7 @@ def debt_components(gaap: dict, money: str) -> dict[str, dict[str, Any]]:
         "loans_payable": _component(gaap, _LOANS_PAYABLE, unit=money, flow=False),
         "senior_notes": _component(gaap, _SENIOR_NOTES, unit=money, flow=False),
         "notes_payable": _component(gaap, _NOTES_PAYABLE, unit=money, flow=False),
+        "royalty_financing": _component(gaap, _ROYALTY_FINANCING, unit=money, flow=False),
         "finance_lease": _component(gaap, _FINANCE_LEASE, unit=money, flow=False),
         "finance_lease_noncurrent": _component(
             gaap, _FINANCE_LEASE_NONCURRENT, unit=money, flow=False
@@ -829,6 +835,7 @@ def _assemble_total_debt(
         loans, loans_period = piece("loans_payable")
         senior, senior_period = piece("senior_notes")
         notes, notes_period = piece("notes_payable")
+        royalty, royalty_period = piece("royalty_financing")
         parts: list[float] = []
         if convertible_nc is not None or convertible_c is not None:
             parts.append((convertible_nc or 0.0) + (convertible_c or 0.0))
@@ -846,6 +853,9 @@ def _assemble_total_debt(
         elif notes is not None:
             parts.append(notes)
             remember(notes_period)
+        if royalty is not None:
+            parts.append(royalty)
+            remember(royalty_period)
         if parts:
             financial = sum(parts)
 
@@ -915,6 +925,7 @@ _NOTE_KEYS = (
     "loans_payable",
     "senior_notes",
     "notes_payable",
+    "royalty_financing",
 )
 
 
@@ -933,6 +944,7 @@ _DEBT_STOCK_KEYS = (
     "loans_payable",
     "senior_notes",
     "notes_payable",
+    "royalty_financing",
     "finance_lease",
     "finance_lease_noncurrent",
     "finance_lease_current",
@@ -1153,7 +1165,66 @@ def apply_debt_policy(record: dict[str, Any], as_of: date | str | None = None) -
         updated["ffo_to_debt"] = None
     if as_of is not None and day is not None:
         updated["debt_policy_as_of"] = day.isoformat()
-    return updated
+    return _apply_operating_capital_roic(updated)
+
+
+def _apply_operating_capital_roic(record: dict[str, Any]) -> dict[str, Any]:
+    """Replace ROIC when equity or invested capital is not positive.
+
+    Buyback compounders can report negative equity. Return on operating
+    capital is NOPAT divided by net PP&E plus net working capital.
+    Net working capital is max(0, non-cash current assets minus non-debt
+    current liabilities). If that sum is not positive, the denominator is
+    net PP&E alone when that balance is positive.
+    """
+    equity = record.get("equity")
+    invested = record.get("invested_capital")
+    negative_equity = isinstance(equity, (int, float)) and not isinstance(equity, bool) and equity <= 0
+    negative_invested = (
+        isinstance(invested, (int, float)) and not isinstance(invested, bool) and invested <= 0
+    )
+    record["roic_operating_capital"] = False
+    if not (negative_equity or negative_invested):
+        return record
+    operating_income = record.get("operating_income")
+    if not isinstance(operating_income, (int, float)) or isinstance(operating_income, bool):
+        return record
+    tax_rate = record.get("tax_rate")
+    if not isinstance(tax_rate, (int, float)) or isinstance(tax_rate, bool):
+        tax_rate = 0.21
+    nopat = float(operating_income) * (1.0 - float(tax_rate))
+    ppe = record.get("net_ppe")
+    current_assets = record.get("current_assets")
+    current_liabilities = record.get("current_liabilities")
+    cash = record.get("cash") if isinstance(record.get("cash"), (int, float)) else 0.0
+    short_term = record.get("short_term_debt")
+    short_term = float(short_term) if isinstance(short_term, (int, float)) else 0.0
+    nwc = None
+    if (
+        isinstance(current_assets, (int, float))
+        and not isinstance(current_assets, bool)
+        and isinstance(current_liabilities, (int, float))
+        and not isinstance(current_liabilities, bool)
+    ):
+        nwc = max(0.0, (float(current_assets) - float(cash)) - (float(current_liabilities) - short_term))
+    ppe_value = float(ppe) if isinstance(ppe, (int, float)) and not isinstance(ppe, bool) else None
+    denominator = None
+    basis = None
+    if ppe_value is not None and ppe_value > 0 and nwc is not None and ppe_value + nwc > 0:
+        denominator = ppe_value + nwc
+        basis = "net_ppe_plus_nwc"
+    elif ppe_value is not None and ppe_value > 0:
+        denominator = ppe_value
+        basis = "net_ppe"
+    if denominator is None:
+        return record
+    record["roic"] = nopat / denominator
+    record["roic_operating_capital"] = True
+    record["operating_capital"] = denominator
+    record["operating_capital_denominator"] = basis
+    record["net_working_capital"] = nwc
+    record["nopat"] = nopat
+    return record
 
 
 def parse_companyfacts(
@@ -1342,6 +1413,17 @@ def parse_companyfacts(
     equity = keep("equity", equity, equity_end)
     cash = keep("cash", cash, cash_end)
     assets = keep("assets", assets, assets_end)
+    net_ppe, net_ppe_end = take(_PPE, unit=money, flow=False)
+    current_assets, current_assets_end = take(_CURRENT_ASSETS, unit=money, flow=False)
+    current_liabilities, current_liabilities_end = take(_CURRENT_LIABILITIES, unit=money, flow=False)
+    current_portion, _current_portion_end = take(("LongTermDebtCurrent", "DebtCurrent"), unit=money, flow=False)
+    borrowings, _borrowings_end = take(("ShortTermBorrowings", "OtherShortTermBorrowings"), unit=money, flow=False)
+    lease_current, _lease_current_end = take(("FinanceLeaseLiabilityCurrent",), unit=money, flow=False)
+    short_term_debt = sum(
+        abs(float(part))
+        for part in (current_portion, borrowings, lease_current)
+        if isinstance(part, (int, float)) and not isinstance(part, bool)
+    )
     if cash is None:
         cash = 0.0
     # Composite debt, ROIC, and the interest-rate check are applied once the
@@ -1593,6 +1675,10 @@ def parse_companyfacts(
         "equity": equity,
         "tangible_book": tangible_book,
         "cash": cash,
+        "net_ppe": net_ppe,
+        "current_assets": current_assets,
+        "current_liabilities": current_liabilities,
+        "short_term_debt": short_term_debt or None,
         "assets": assets,
         "tax_rate": tax_rate,
         "debt_components": components,
