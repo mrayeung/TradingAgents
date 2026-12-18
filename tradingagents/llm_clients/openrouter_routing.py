@@ -46,6 +46,9 @@ DEFAULT_ROUTING_FILE = Path.home() / "tradingagents" / "cache" / "openrouter_rou
 # Quantizations that noticeably change model quality; hosts serving these are
 # a different model in practice, so they never enter the candidate set.
 DEFAULT_EXCLUDED_QUANTIZATIONS = frozenset({"int4", "fp4", "fp6"})
+# Hosts often name their quantization only in the endpoint tag (``wafer/mxfp4``,
+# ``x/nvfp4``, ``y/awq``) while the quantization field says "unknown".
+QUANTIZED_TAG_MARKERS = ("fp4", "int4", "fp6", "awq", "gptq")
 # Sent to OpenRouter so fallbacks can't land on an excluded quantization.
 ALLOWED_QUANTIZATIONS = ("int8", "fp8", "fp16", "bf16", "fp32", "unknown")
 
@@ -187,6 +190,8 @@ def build_candidates(
             cand.rejected = "not ZDR"
         elif quant in policy.excluded_quantizations:
             cand.rejected = f"quantized ({quant})"
+        elif marker := next((m for m in QUANTIZED_TAG_MARKERS if m in tag.lower()), None):
+            cand.rejected = f"quantized (tag {marker})"
         elif degraded:
             cand.rejected = f"degraded status {status}"
         elif missing := [p for p in policy.required_parameters if p not in params]:
@@ -299,8 +304,9 @@ def refresh_routing(
     prev_models = (previous or {}).get("models", {})
     zdr = zdr_keys(fetch("/endpoints/zdr").get("data", [])) if policy.require_zdr else set()
 
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     result: dict[str, Any] = {
-        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "generated_at": now,
         "policy": {
             "speed_share": policy.speed_share,
             "min_uptime": policy.min_uptime,
@@ -308,7 +314,8 @@ def refresh_routing(
             "excluded_quantizations": sorted(policy.excluded_quantizations),
             "token_mix": asdict(policy.mix),
         },
-        "models": {},
+        # Keep every model already in the file; only the ones refreshed now change.
+        "models": dict(prev_models),
     }
     for model in dict.fromkeys(m.split(":", 1)[0] for m in models):
         try:
@@ -322,6 +329,7 @@ def refresh_routing(
         prev_primary = (prev_models.get(model) or {}).get("primary")
         route = select_route(model, candidates, policy, prev_primary)
         result["models"][model] = {
+            "generated_at": now,
             "primary": route.primary,
             "order": route.order,
             "reason": route.reason,
@@ -358,6 +366,7 @@ def save_routing(data: Mapping[str, Any], path: str | os.PathLike | None = None)
 
 
 def is_stale(data: Mapping[str, Any], max_age_hours: float = 24.0) -> bool:
+    """True if a routing file or one model's entry is older than max_age_hours."""
     stamp = data.get("generated_at")
     if not stamp:
         return True
@@ -383,12 +392,22 @@ def ensure_routing(
     policy: RoutingPolicy | None = None,
     fetch: Fetcher | None = None,
 ) -> dict[str, Any]:
-    """Refresh the routing file if it is stale or misses a model. Never raises."""
+    """Refresh only the requested models that are missing or stale. Never raises.
+
+    Other models already in the file are kept as they are, so clients that each
+    ask for their own model don't overwrite one another's routes.
+    """
     policy = policy or RoutingPolicy()
-    models = [m.split(":", 1)[0] for m in models if m]
+    models = list(dict.fromkeys(m.split(":", 1)[0] for m in models if m))
     current = load_routing(path)
-    missing = [m for m in models if m not in current.get("models", {})]
-    if current and not missing and not is_stale(current, policy.max_age_hours):
+    entries = current.get("models", {})
+    due = [
+        m
+        for m in models
+        if m not in entries
+        or is_stale(entries[m] if entries[m].get("generated_at") else current, policy.max_age_hours)
+    ]
+    if not due:
         return current
     if fetch is None:
         key = os.environ.get("OPENROUTER_API_KEY")
@@ -397,7 +416,7 @@ def ensure_routing(
             return current
         fetch = http_fetcher(key)
     try:
-        fresh = refresh_routing(models, fetch, policy, previous=current)
+        fresh = refresh_routing(due, fetch, policy, previous=current)
     except Exception as exc:
         logger.warning("OpenRouter routing refresh failed: %s", exc)
         return current

@@ -151,47 +151,49 @@ class TradingAgentsGraph:
         if self.callbacks:
             llm_kwargs["callbacks"] = self.callbacks
 
-        deep_client = create_llm_client(
-            provider=self.config["llm_provider"],
-            model=self.config["deep_think_llm"],
-            base_url=self.config.get("backend_url"),
-            **llm_kwargs,
-        )
-        quick_client = create_llm_client(
-            provider=self.config["llm_provider"],
-            model=self.config["quick_think_llm"],
-            base_url=self.config.get("backend_url"),
-            **llm_kwargs,
-        )
-
-        # ── Debate LLM (bull/bear/risk analysts) ──────────────────────────────
-        # Falls back to quick_think settings if no dedicated debate config is set.
-        # Debate nodes get plain kwargs only — no reasoning-effort / thinking-level
-        # flags (those belong on the deep model, not fast advocates).
-        debate_provider = self.config.get("debate_llm_provider") or self.config["llm_provider"]
-        debate_model    = self.config.get("debate_llm_model")    or self.config["quick_think_llm"]
-        debate_url      = self.config.get("debate_backend_url")  or self.config.get("backend_url")
-        debate_kwargs   = {"callbacks": self.callbacks} if self.callbacks else {}
-
-        debate_client = create_llm_client(
-            provider=debate_provider,
-            model=debate_model,
-            base_url=debate_url,
-            **debate_kwargs,
-        )
-
-        self.deep_thinking_llm = deep_client.get_llm()
-        self.quick_thinking_llm = quick_client.get_llm()
-        self.debate_llm = debate_client.get_llm()
-
-        # Per-agent models (config/agent_models.yaml). When configured, the three
-        # slot models come from the YAML too, and each agent can override them.
+        # Per-agent models (config/agent_models.yaml). When configured, every slot
+        # comes from the YAML and the config's quick/deep/debate models are not
+        # built at all (building them would call OpenRouter for model IDs the
+        # YAML replaced, e.g. a default gpt-5.5, and 404).
         self.agent_models = AgentLLMFactory.from_config(self.config, self._agent_base_kwargs())
         if self.agent_models is not None:
             self.quick_thinking_llm = self.agent_models.slot_llm("quick")
             self.deep_thinking_llm = self.agent_models.slot_llm("deep")
             self.debate_llm = self.agent_models.slot_llm("debate")
             logger.info(self.agent_models.summary())
+        else:
+            deep_client = create_llm_client(
+                provider=self.config["llm_provider"],
+                model=self.config["deep_think_llm"],
+                base_url=self.config.get("backend_url"),
+                **llm_kwargs,
+            )
+            quick_client = create_llm_client(
+                provider=self.config["llm_provider"],
+                model=self.config["quick_think_llm"],
+                base_url=self.config.get("backend_url"),
+                **llm_kwargs,
+            )
+
+            # ── Debate LLM (bull/bear/risk analysts) ──────────────────────────────
+            # Falls back to quick_think settings if no dedicated debate config is set.
+            # Debate nodes get plain kwargs only — no reasoning-effort / thinking-level
+            # flags (those belong on the deep model, not fast advocates).
+            debate_provider = self.config.get("debate_llm_provider") or self.config["llm_provider"]
+            debate_model    = self.config.get("debate_llm_model")    or self.config["quick_think_llm"]
+            debate_url      = self.config.get("debate_backend_url")  or self.config.get("backend_url")
+            debate_kwargs   = {"callbacks": self.callbacks} if self.callbacks else {}
+
+            debate_client = create_llm_client(
+                provider=debate_provider,
+                model=debate_model,
+                base_url=debate_url,
+                **debate_kwargs,
+            )
+
+            self.deep_thinking_llm = deep_client.get_llm()
+            self.quick_thinking_llm = quick_client.get_llm()
+            self.debate_llm = debate_client.get_llm()
 
 
         self.memory_log = TradingMemoryLog(self.config)
