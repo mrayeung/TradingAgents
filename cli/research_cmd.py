@@ -48,6 +48,8 @@ def format_dry_run(result: ScreenResult, *, source: str, timing: dict | None = N
         status = getattr(row, "outcome", "pass" if row.passed else "fail")
         yield_text = "-" if row.fcf_yield is None else f"{row.fcf_yield:.4f}"
         detail = "" if row.passed else "; ".join(row.reasons)
+        if sector == "financials":
+            detail = _bank_detail(row, detail)
         lines.append(f"{row.ticker:<12}{sector:<14}{status:<8}{yield_text:>10}  {detail}")
     lines.append(
         f"passed {len(result.passed)}  failed {len(result.rejected)}  "
@@ -76,6 +78,29 @@ def format_dry_run(result: ScreenResult, *, source: str, timing: dict | None = N
             )
         )
     return "\n".join(lines)
+
+
+def _bank_detail(row, detail: str) -> str:
+    extra = row.extra or {}
+    bits = []
+    if extra.get("valuation_tier"):
+        bits.append(f"tier={extra['valuation_tier']}")
+    ratio = extra.get("valuation_ratio")
+    if isinstance(ratio, (int, float)) and not isinstance(ratio, bool):
+        bits.append(f"ratio={ratio:.2f}")
+    if extra.get("excluded_from_new_buy_ranking"):
+        bits.append("excluded_from_new_buy_ranking")
+    for key in ("nii_yoy", "nii_3y_cagr", "nii_to_assets", "loan_growth_yoy", "deposit_growth_yoy"):
+        value = extra.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            bits.append(f"{key}={value:.3f}")
+    if extra.get("nii_declining") is True:
+        bits.append("nii_declining")
+    if extra.get("fast_loan_growth") is True:
+        bits.append("fast_loan_growth")
+    if not bits:
+        return detail
+    return (detail + " " if detail else "") + " ".join(bits)
 
 
 def _screen_source() -> str:

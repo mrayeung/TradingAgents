@@ -1605,3 +1605,124 @@ class TestPeriodFxAndUniverse:
         missing = tmp_path / "universe.csv"
         with pytest.raises(FileNotFoundError, match="universe.csv"):
             load_universe(missing)
+
+
+def _bank(rotce: float, ptbv: float, **extra) -> dict:
+    return {
+        "rotce": rotce,
+        "cet1": 0.12,
+        "price_to_tangible_book": ptbv,
+        **extra,
+    }
+
+
+@pytest.mark.unit
+class TestBankValuationAndCreditFlags:
+    def test_gordon_tiers_keep_rich_banks_but_drop_them_from_new_buys(self):
+        from tradingagents.research.numeric_screen import justified_ptbv, rank_passes_by_sector
+
+        assert justified_ptbv(0.03) is None
+        assert justified_ptbv(0.15) == pytest.approx((0.15 - 0.04) / (0.11 - 0.04))
+        result = run_numeric_screen(
+            ["CHEAP", "FAIR", "RICH"],
+            lambda ticker: {
+                "CHEAP": _bank(0.15, 1.50),
+                "FAIR": _bank(0.15, 1.80),
+                "RICH": _bank(0.15, 2.00),
+            }[ticker],
+            sectors=dict.fromkeys(("CHEAP", "FAIR", "RICH"), "financials"),
+            config=_cfg(),
+            as_of="2026-06-01",
+        )
+        by_ticker = {row.ticker: row for row in result.passed}
+        assert set(by_ticker) == {"CHEAP", "FAIR", "RICH"}
+        assert by_ticker["CHEAP"].extra["valuation_tier"] == "cheap"
+        assert by_ticker["FAIR"].extra["valuation_tier"] == "fair"
+        assert by_ticker["RICH"].extra["valuation_tier"] == "rich"
+        assert by_ticker["RICH"].extra["excluded_from_new_buy_ranking"] is True
+        assert by_ticker["CHEAP"].extra["excluded_from_new_buy_ranking"] is False
+        ranked = rank_passes_by_sector(result.passed)
+        financials = dict(ranked)["financials"]
+        assert [row.ticker for row in financials] == ["CHEAP", "FAIR"]
+
+    def test_nii_decline_and_fast_loan_growth(self):
+        from tradingagents.dataflows.sec_companyfacts import PROXY_SOURCE, parse_companyfacts
+
+        def flow(pairs):
+            return {
+                "units": {
+                    "USD": [
+                        {
+                            "end": f"{year}-12-31",
+                            "start": f"{year}-01-01",
+                            "val": value,
+                            "form": "10-K",
+                            "fp": "FY",
+                            "fy": year,
+                        }
+                        for year, value in pairs
+                    ]
+                }
+            }
+
+        def instant(pairs):
+            return {
+                "units": {
+                    "USD": [
+                        {
+                            "end": f"{year}-12-31",
+                            "val": value,
+                            "form": "10-K",
+                            "fp": "FY",
+                            "fy": year,
+                        }
+                        for year, value in pairs
+                    ]
+                }
+            }
+
+        parsed = parse_companyfacts({
+            "facts": {
+                "us-gaap": {
+                    "InterestIncomeExpenseNet": flow([(2021, 110.0), (2022, 100.0), (2023, 90.0), (2024, 80.0)]),
+                    "Assets": instant([(2024, 1000.0)]),
+                    "LoansAndLeasesReceivableNetReportedAmount": instant([(2015, 1.0)]),
+                    "LoansAndLeasesReceivableNetOfDeferredIncome": instant([(2023, 100.0), (2024, 112.0)]),
+                    "Deposits": instant([(2023, 200.0), (2024, 204.0)]),
+                }
+            }
+        })
+        assert parsed["nii_yoy"] == pytest.approx((80.0 - 90.0) / 90.0)
+        assert parsed["nii_declining"] is True
+        assert parsed["nii_to_assets"] == pytest.approx(0.08)
+        assert parsed["sources"]["nii_to_assets"] == PROXY_SOURCE
+        assert parsed["loan_growth_yoy"] == pytest.approx(0.12)
+        assert parsed["deposit_growth_yoy"] == pytest.approx(0.02)
+
+        spread = run_numeric_screen(
+            ["ONLY"],
+            lambda ticker: _bank(0.16, 1.2, loan_growth_yoy=0.12, deposit_growth_yoy=0.02),
+            sectors={"ONLY": "financials"},
+            config=_cfg(),
+            as_of="2026-06-01",
+        )
+        assert spread.passed[0].extra["fast_loan_growth"] is True
+        assert spread.passed[0].outcome == "pass"
+
+        peers = {
+            "SLOW": 0.01,
+            "MID": 0.02,
+            "NEXT": 0.03,
+            "HIGH": 0.04,
+            "FAST": 0.20,
+        }
+        batch = run_numeric_screen(
+            list(peers),
+            lambda ticker: _bank(0.16, 1.2, loan_growth_yoy=peers[ticker], deposit_growth_yoy=peers[ticker]),
+            sectors=dict.fromkeys(peers, "financials"),
+            config=_cfg(),
+            as_of="2026-06-01",
+        )
+        flags = {row.ticker: row.extra["fast_loan_growth"] for row in batch.passed}
+        assert flags["FAST"] is True
+        assert flags["SLOW"] is False

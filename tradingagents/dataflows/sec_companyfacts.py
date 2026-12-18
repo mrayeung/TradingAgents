@@ -73,6 +73,15 @@ _CET1 = (
     "CommonEquityTierOneCapitalRatio",
     "BankingRegulationCommonEquityTierOneCapitalRatio",
 )
+_NII = ("InterestIncomeExpenseNet",)
+_ASSETS = ("Assets",)
+_LOANS = (
+    "LoansAndLeasesReceivableNetReportedAmount",
+    "LoansAndLeasesReceivableNetOfDeferredIncome",
+    "FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLoss",
+    "LoansReceivableNet",
+)
+_DEPOSITS = ("Deposits", "DepositsDomestic", "InterestBearingDeposits")
 
 REIT_AFFO_CHECK = (
     "FFO proxy is net income + real-estate D&A - gains on property sales "
@@ -245,6 +254,20 @@ def _latest_value(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool) -
 
 def _annual_points(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool) -> list[tuple[str, float]]:
     return _winning_points(gaap, tags, unit=unit, flow=flow)
+
+
+def _yoy(points: list[tuple[str, float]]) -> float | None:
+    if len(points) < 2 or points[-2][1] == 0:
+        return None
+    return (points[-1][1] - points[-2][1]) / abs(points[-2][1])
+
+
+def _two_year_decline(points: list[tuple[str, float]]) -> bool | None:
+    """True when the latest level is below each of the two prior annual levels."""
+    if len(points) < 3:
+        return None
+    older, middle, latest = points[-3][1], points[-2][1], points[-1][1]
+    return latest < middle < older
 
 
 def _cagr_3y(points: list[tuple[str, float]]) -> float | None:
@@ -454,6 +477,19 @@ def parse_companyfacts(payload: dict | None, *, prior_close: float | None = None
     if ffo_proxy is not None and market_cap not in (None, 0):
         ffo_proxy_yield = ffo_proxy / market_cap
 
+    nii_points = _annual_points(gaap, _NII, unit=money, flow=True)
+    asset_points = _annual_points(gaap, _ASSETS, unit=money, flow=False)
+    loan_points = _annual_points(gaap, _LOANS, unit=money, flow=False)
+    deposit_points = _annual_points(gaap, _DEPOSITS, unit=money, flow=False)
+    nii_yoy = _yoy(nii_points)
+    nii_3y_cagr = _cagr_3y(nii_points)
+    nii_to_assets = None
+    if nii_points and asset_points and asset_points[-1][1] not in (None, 0):
+        nii_to_assets = nii_points[-1][1] / asset_points[-1][1]
+    nii_declining = _two_year_decline(nii_points)
+    loan_growth_yoy = _yoy(loan_points)
+    deposit_growth_yoy = _yoy(deposit_points)
+
     sources: dict[str, str] = {}
     for key, value in (
         ("rate_base_growth", rate_base_growth),
@@ -463,6 +499,7 @@ def parse_companyfacts(payload: dict | None, *, prior_close: float | None = None
         ("ffo_proxy_yield", ffo_proxy_yield),
         ("ffo_per_share_growth_3y", ffo_per_share_growth_3y),
         ("ocf_to_dividends", ocf_to_dividends),
+        ("nii_to_assets", nii_to_assets),
     ):
         if value is not None:
             sources[key] = PROXY_SOURCE
@@ -504,6 +541,12 @@ def parse_companyfacts(payload: dict | None, *, prior_close: float | None = None
         "sources": sources,
         "reit_affo_check": REIT_AFFO_CHECK if ffo_proxy is not None else None,
         "cet1": cet1,
+        "nii_yoy": nii_yoy,
+        "nii_3y_cagr": nii_3y_cagr,
+        "nii_to_assets": nii_to_assets,
+        "nii_declining": nii_declining,
+        "loan_growth_yoy": loan_growth_yoy,
+        "deposit_growth_yoy": deposit_growth_yoy,
         "period_ends": period_ends,
     }
 

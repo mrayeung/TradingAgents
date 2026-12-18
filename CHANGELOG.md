@@ -10,6 +10,11 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Bank valuation tiers.** Justified P/TBV is `(ROTCE - g) / (COE - g)`.
+  Cheap and fair banks rank by the lowest price-to-justified multiple.
+  A rich multiple still passes ROTCE and CET1 but is left out of the
+  new-buy rank. NII trend and fast loan growth are flags, not gates.
+
 - **Period, FX, banks, and sector ranks.** Companyfacts picks the newest
   annual tag across aliases, and a required period older than 18 months is
   a data gap. Non-USD filings are converted with the EODHD forex rate on

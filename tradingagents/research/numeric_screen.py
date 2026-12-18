@@ -70,10 +70,14 @@ _MAX_GATES = {
 def _default_sector_overrides() -> dict[str, dict]:
     return {
         "financials": {
-            # ROTCE and CET1 are the hard gates. P/TBV ranks against ROTCE.
+            # ROTCE and CET1 are the hard gates. Rich P/TBV stays a pass
+            # but is left out of the new-buy rank.
             "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic", "net_debt_to_ebitda"],
             "min_rotce": 0.13,
             "min_cet1": 0.10,
+            "cost_of_equity": 0.11,
+            "growth": 0.04,
+            "loan_deposit_spread": 0.05,
         },
         "utilities": {
             "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic"],
@@ -489,18 +493,91 @@ def run_numeric_screen(
         else:
             rejected.append(row)
 
+    screened = passed + rejected + data_gap
+    _annotate_banks(screened, cuts)
     return ScreenResult(passed=passed, rejected=rejected, data_gap=data_gap, as_of=day.isoformat())
 
 
-def sector_rank_score(row: ScreenRow) -> float | None:
-    """Sector score for ranking passes. P/TBV is not a financials hard cut."""
-    sector = row.sector or "industrial"
-    if sector == "financials":
+def justified_ptbv(rotce: float | None, *, coe: float = 0.11, growth: float = 0.04) -> float | None:
+    """Gordon-growth tangible-book multiple. None when the spread is not positive."""
+    if isinstance(rotce, bool) or not isinstance(rotce, (int, float)):
+        return None
+    if rotce <= growth or coe <= growth:
+        return None
+    return (float(rotce) - growth) / (coe - growth)
+
+
+def _percentile(values: list[float], fraction: float) -> float:
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (len(ordered) - 1) * fraction
+    low = int(rank)
+    high = min(low + 1, len(ordered) - 1)
+    weight = rank - low
+    return ordered[low] * (1.0 - weight) + ordered[high] * weight
+
+
+def _annotate_banks(rows: list[ScreenRow], cuts: dict) -> None:
+    """Gordon P/TBV tier plus the batch loan-growth flag. Rich is still a pass."""
+    block = ((cuts.get("sector_overrides") or {}).get("financials") or {})
+    coe = float(block.get("cost_of_equity", 0.11))
+    growth = float(block.get("growth", 0.04))
+    spread = float(block.get("loan_deposit_spread", 0.05))
+    banks = [row for row in rows if row.sector == "financials"]
+    for row in banks:
         rotce = row.extra.get("rotce")
         book = row.extra.get("price_to_tangible_book")
-        if isinstance(rotce, (int, float)) and isinstance(book, (int, float)) and book:
-            return float(rotce) / float(book)
-        return None
+        justified = justified_ptbv(rotce, coe=coe, growth=growth)
+        ratio = None
+        if justified not in (None, 0) and isinstance(book, (int, float)) and not isinstance(book, bool):
+            ratio = float(book) / justified
+        tier = None
+        excluded = False
+        if ratio is not None:
+            if ratio <= 1.0:
+                tier = "cheap"
+            elif ratio <= 1.2:
+                tier = "fair"
+            else:
+                tier = "rich"
+                excluded = True
+        row.extra["justified_ptbv"] = justified
+        row.extra["valuation_ratio"] = ratio
+        row.extra["valuation_tier"] = tier
+        row.extra["excluded_from_new_buy_ranking"] = excluded
+        loan = row.extra.get("loan_growth_yoy")
+        deposit = row.extra.get("deposit_growth_yoy")
+        row.extra["_loan_spread_fast"] = (
+            isinstance(loan, (int, float)) and not isinstance(loan, bool)
+            and isinstance(deposit, (int, float)) and not isinstance(deposit, bool)
+            and float(loan) - float(deposit) >= spread - 1e-12
+        )
+    peers = [
+        row for row in banks
+        if isinstance(row.extra.get("loan_growth_yoy"), (int, float))
+        and not isinstance(row.extra.get("loan_growth_yoy"), bool)
+    ]
+    cutoff = _percentile([float(row.extra["loan_growth_yoy"]) for row in peers], 0.8) if len(peers) >= 2 else None
+    for row in banks:
+        loan = row.extra.get("loan_growth_yoy")
+        top_quintile = (
+            cutoff is not None
+            and isinstance(loan, (int, float))
+            and not isinstance(loan, bool)
+            and float(loan) >= cutoff - 1e-12
+        )
+        row.extra["fast_loan_growth"] = bool(row.extra.pop("_loan_spread_fast", False) or top_quintile)
+
+
+def sector_rank_score(row: ScreenRow) -> float | None:
+    """Sector score. Banks use valuation_ratio (lower is cheaper)."""
+    sector = row.sector or "industrial"
+    if sector == "financials":
+        ratio = row.extra.get("valuation_ratio")
+        if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
+            return None
+        return float(ratio)
     if sector == "reits":
         value = row.extra.get("ffo_proxy_yield")
     elif sector == "utilities":
@@ -521,12 +598,23 @@ def rank_passes_by_sector(rows: list[ScreenRow]) -> list[tuple[str, list[ScreenR
         groups.setdefault(row.sector or "industrial", []).append(row)
     ranked = []
     for sector in sorted(groups):
-        ordered = sorted(
-            groups[sector],
-            key=lambda row: (
-                -(sector_rank_score(row) if sector_rank_score(row) is not None else float("-inf")),
-                row.ticker,
-            ),
-        )
+        pool = groups[sector]
+        if sector == "financials":
+            pool = [row for row in pool if not row.extra.get("excluded_from_new_buy_ranking")]
+            ordered = sorted(
+                pool,
+                key=lambda row: (
+                    sector_rank_score(row) if sector_rank_score(row) is not None else float("inf"),
+                    row.ticker,
+                ),
+            )
+        else:
+            ordered = sorted(
+                pool,
+                key=lambda row: (
+                    -(sector_rank_score(row) if sector_rank_score(row) is not None else float("-inf")),
+                    row.ticker,
+                ),
+            )
         ranked.append((sector, ordered))
     return ranked
