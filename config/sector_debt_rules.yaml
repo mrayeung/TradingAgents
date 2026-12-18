@@ -1,0 +1,174 @@
+# Sector debt policy for the research screen.
+# Thresholds and dated allowlists live here. The screen reads this file.
+#
+# Midstream proposal, NOT active. The live midstream gate stays
+# ROIC > 10%, distribution cover >= 1.5x, and net debt/EBITDA <= 4.5x.
+# Proposed when confirmed: ROIC >= 7%, coverage >= 1.2x, ND/EBITDA <= 4.5x.
+# FAST was checked in companyfacts: LongTermDebtNoncurrent is $100m at
+# 2025-12-31, so it is not on the zero-debt allowlist.
+
+net_cash_rank_bonus: 0.005
+debt_rising_yoy: 0.50
+
+debt_quality:
+  good_min: 0.05
+  neutral_min: 0.02
+  tax_fallback: 0.21
+  tax_cap: 0.50
+
+interest_coverage:
+  pass_min: 5.0
+  review_min: 3.0
+
+cash_runway_quarters: 8
+maturity_wall_cash_fcf_multiple: 2
+leverage_creep_turns: 1.0
+healthcare_ma_window_months: 24
+healthcare_ma_max_nd_ebitda: 3.5
+
+# Maturity wall uses current debt plus the year-2 principal schedule when
+# that tag is disclosed. If the year-2 schedule is absent, the proxy is
+# current debt alone (LongTermDebtCurrent).
+
+tech:
+  zero_debt: allowed
+  max_nd_ebitda: 3.0
+
+payments:
+  tickers: [V, MA, PYPL]
+  debt_required: true
+  max_nd_ebitda: 3.0
+
+financials:
+  corporate_leverage: false
+  bank_clusters:
+    - Large banks
+    - Canadian banks
+    - Non-US banks
+    - Capital markets
+    - Brokers
+    - Custody
+  insurer_clusters:
+    - Insurance
+    - P&C insurance
+    - Reinsurance
+    - Insurance brokers
+  asset_manager_clusters:
+    - Asset managers
+    - Alt managers
+    - Exchanges
+    - Exchanges / data
+    - Ratings
+    - Private credit
+  max_combined_ratio: 1.0
+  min_book_value_growth: 0.0
+  min_fee_aum_growth: 0.0
+
+healthcare:
+  max_nd_ebitda: 3.0
+  managed_care_clusters:
+    - Commercial / PBM
+    - Medicaid
+    - Medicare Advantage
+  max_debt_to_capital: 0.45
+  allowlist:
+    ISRG:
+      verified_date: "2026-12-18"
+      reverify_by: "2027-12-18"
+      note: "Latest 10-K companyfacts has no current borrowings tag."
+    VRTX:
+      verified_date: "2026-12-18"
+      reverify_by: "2027-12-18"
+      note: "Dated zero-debt allowlist. Re-verify annually against the 10-K."
+
+industrials:
+  max_nd_ebitda: 2.5
+  relaxed_max_nd_ebitda: 3.0
+  relaxed_clusters:
+    - Rails
+    - Equipment rental
+    - Grid
+    - Aerospace aftermarket
+    - Commercial OEM
+    - Defense primes
+  captive_finance_tickers: [CAT, DE]
+  allowlist:
+    ODFL:
+      verified_date: "2026-12-18"
+      reverify_by: "2027-12-18"
+      note: "2025 companyfacts has no current debt stock tag."
+
+staples:
+  max_nd_ebitda: 3.0
+  tobacco_max_nd_ebitda: 3.5
+  tobacco_clusters: [Nicotine]
+  retail_clusters:
+    - Discount retail
+    - Retail scale
+  allowlist:
+    MNST:
+      verified_date: "2026-12-18"
+      reverify_by: "2027-12-18"
+      note: "FY2024 debt is outside 18 months. The 2025 facts have no current debt tag."
+
+utilities:
+  regulated_clusters: [Regulated]
+  merchant_clusters: ["Nuclear / IPP"]
+  regulated_tickers: [DUK, SO, NEE, PCG, ETR]
+  merchant_tickers: [CEG, VST, TLN]
+  min_ffo_to_debt: 0.12
+  min_rate_base_growth: 0.05
+  merchant_max_nd_ebitda: 3.0
+
+reit:
+  debt_required: true
+
+telecom:
+  clusters: ["Telecom / media"]
+  debt_required: true
+
+homebuilders:
+  clusters: [Housing]
+  debt_required: true
+
+hospitality:
+  clusters: [Restaurants, Travel]
+  tickers: [MGM]
+  debt_required: true
+
+midstream:
+  # Live gate is unchanged. See the proposal in the header.
+  # C-corps (WMB, KMI, and the rest of the cluster) stay on that gate.
+  debt_required: true
+  keep_current_gate: true
+
+# Limited partnerships. Not the C-corp gate above.
+midstream_lp:
+  tickers: [ET, MPLX]
+  max_nd_ebitda: 4.0
+  max_unit_count_growth: 0.02
+  min_self_funding: 0.0
+  min_dcf_coverage: 1.2
+  account_suitability: taxable_only
+  account_suitability_reason: "K-1 / UBTI"
+  distribution_cut_years: 10
+  valuation_metrics:
+    - distribution_yield
+    - dcf_yield
+    - ev_to_ebitda
+  memo_required_fields:
+    - sponsor_revenue_share
+    - sponsor_rating
+    - contract_tenor_mvcs
+  distribution_cuts:
+    ET:
+      - year: 2020
+        note: "ET cut the common distribution in 2020."
+
+basket2_biotech:
+  clusters:
+    - FDA catalyst
+    - "Liver (MASH)"
+    - mRNA
+    - "Rare / genetic"
+    - Radiopharma

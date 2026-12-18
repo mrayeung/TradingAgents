@@ -10,6 +10,16 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Sector debt rules and midstream LPs.** Thresholds live in
+  `config/sector_debt_rules.yaml`. Tech may carry zero debt. Other sectors
+  treat a missing debt tag as a data gap unless the filing reports zero or
+  the name is on a dated allowlist. Debt-required sectors rank on the ROIC
+  minus after-tax cost-of-debt spread. `ET` and `MPLX` use the limited
+  partnership gates (self-funding, DCF coverage as a memo when it is not in
+  XBRL, 4.0x leverage, unit growth, no P/E, taxable accounts). Midstream
+  C-corps stay on the current gate. A filer with no SEC companyfacts is
+  `excluded`.
+
 - **EODHD prior-close cache.** Same-day repeats read an on-disk cache and
   do not call EODHD again. Each run records call count, endpoint family
   (`/eod/`, `/eod-bulk-last-day/`, FX pairs), and `price_source` on every

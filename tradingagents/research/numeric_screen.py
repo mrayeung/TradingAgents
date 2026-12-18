@@ -38,6 +38,7 @@ from tradingagents.dataflows.sec_companyfacts import (
     PROXY_SOURCE,
     apply_debt_policy,
 )
+from tradingagents.research.sector_debt import classify_debt_policy, enforce_sector_debt
 from tradingagents.research.universe import include_operating_leases_for, resolve_universe_inputs
 
 MetricProvider = Callable[[str], dict | None]
@@ -411,6 +412,18 @@ def _rate_reason(
     return text
 
 
+_PRICE_ONLY_REASONS = {
+    "missing ffo_proxy_yield",
+    "missing price_to_tangible_book",
+    "missing fcf_yield",
+    "missing market_cap",
+}
+
+
+def _is_price_only_reason(reason: str) -> bool:
+    return reason.strip().lower() in _PRICE_ONLY_REASONS
+
+
 def _is_data_gap(reason: str) -> bool:
     """Missing or stale inputs are a data gap. A breached threshold is a rejection."""
     text = reason.strip().lower()
@@ -426,6 +439,10 @@ def _is_data_gap(reason: str) -> bool:
 
 def _is_proxy_review(reason: str) -> bool:
     return "proxy within 2pp" in reason
+
+
+def _is_review_reason(reason: str) -> bool:
+    return _is_proxy_review(reason) or reason.startswith("review ")
 
 
 def _subtract_months(day: date, months: int) -> date:
@@ -506,7 +523,7 @@ def _outcome(reasons: list[str]) -> str:
         return "pass"
     if any(_is_data_gap(reason) for reason in reasons):
         return "data_gap"
-    if reasons and all(_is_proxy_review(reason) for reason in reasons):
+    if reasons and all(_is_review_reason(reason) for reason in reasons):
         return "review"
     return "fail"
 
@@ -595,6 +612,16 @@ def run_numeric_screen(
             sector = meta.screen_sector()
         else:
             sector = _normalize_sector(raw.get("sector") if isinstance(raw.get("sector"), str) else None)
+        policy = None
+        if meta is not None:
+            forced = _normalize_sector(manual) if manual else None
+            # A manual sector that disagrees with the universe is a caller
+            # override. Debt policy follows the universe tab otherwise.
+            if forced is None or forced == meta.screen_sector():
+                policy = classify_debt_policy(symbol, meta.tab, meta.cluster, meta.basket)
+        if policy is not None and policy.get("kind") == "payments":
+            # V, MA, and PYPL stay on the corporate leverage check.
+            sector = None
         if sector == "financials":
             ends = dict(raw.get("period_ends") or {})
             raw["period_ends"] = ends
@@ -613,6 +640,20 @@ def run_numeric_screen(
                 _required_metrics(sector, cuts, catalyst=catalyst),
                 day,
             )
+            reasons, debt_flags = enforce_sector_debt(reasons, raw, policy, day)
+            raw = dict(raw)
+            memo_fields = [str(item) for item in (raw.get("memo_required_fields") or [])]
+            for key, value in debt_flags.items():
+                if key == "memo_required_fields" and isinstance(value, list):
+                    for item in value:
+                        text = str(item)
+                        if text not in memo_fields:
+                            memo_fields.append(text)
+                    continue
+                if value is not None:
+                    raw[key] = value
+            if memo_fields:
+                raw["memo_required_fields"] = memo_fields
         if not raw.get("price_source"):
             raw["price_source"] = "unset"
         extra = {
@@ -621,10 +662,14 @@ def run_numeric_screen(
             if key not in {"fcf_yield", "roic", "net_debt_to_ebitda"}
         }
         outcome = _outcome(reasons)
+        if reasons == [NO_FUNDAMENTALS_REASON]:
+            outcome = "excluded"
         # Pre-revenue Basket 2 / FDA names are not data gaps and cannot pass
         # on an assumed-zero debt stock.
         if _is_pre_revenue(raw, catalyst, day) and outcome in {"pass", "data_gap", "review"}:
             outcome = "excluded"
+        if outcome == "data_gap" and reasons and all(_is_price_only_reason(reason) for reason in reasons):
+            extra["price_only_data_gap"] = True
         row = ScreenRow(
             ticker=symbol,
             passed=outcome == "pass",
@@ -659,6 +704,7 @@ def run_numeric_screen(
         as_of=day.isoformat(),
     )
     _annotate_banks(screened.all_rows(), cuts)
+    _annotate_midstream_lps(screened.all_rows())
     return screened
 
 
@@ -735,22 +781,92 @@ def _annotate_banks(rows: list[ScreenRow], cuts: dict) -> None:
 
 
 def sector_rank_score(row: ScreenRow) -> float | None:
-    """Sector score. Banks use valuation_ratio (lower is cheaper)."""
+    """Sector score. Banks use valuation_ratio (lower is cheaper).
+
+    Debt-required sectors rank on the ROIC minus after-tax cost of debt
+    spread when that spread is known. Midstream LPs rank on distribution
+    yield. Tech net cash adds a small bonus on the free-cash-flow yield.
+    """
+    extra = row.extra or {}
+    if extra.get("rank_metric") == "distribution_yield":
+        value = extra.get("distribution_yield")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value)
+    if extra.get("rank_on_debt_quality"):
+        spread = extra.get("debt_quality_spread")
+        if isinstance(spread, (int, float)) and not isinstance(spread, bool):
+            return float(spread)
     sector = row.sector or "industrial"
+    bonus = extra.get("net_cash_rank_bonus") or 0.0
     if sector == "financials":
-        ratio = row.extra.get("valuation_ratio")
+        ratio = extra.get("valuation_ratio")
         if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
             return None
         return float(ratio)
     if sector == "reits":
-        value = row.extra.get("ffo_proxy_yield")
+        value = extra.get("ffo_proxy_yield")
     elif sector == "utilities":
-        value = row.extra.get("eps_growth")
+        value = extra.get("eps_growth")
     else:
         value = row.fcf_yield
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
+    if (
+        sector not in {"financials", "reits", "utilities"}
+        and isinstance(bonus, (int, float))
+        and not isinstance(bonus, bool)
+    ):
+        return float(value) + float(bonus)
     return float(value)
+
+
+def debt_quality_counts(rows: Iterable[ScreenRow]) -> dict[str, int]:
+    """Spread buckets and debt-quality flags across a screen."""
+    counts = {
+        "good": 0,
+        "neutral": 0,
+        "bad": 0,
+        "weak_debt_spread": 0,
+        "debt_funded_payouts": 0,
+        "maturity_wall": 0,
+        "leverage_creep": 0,
+        "distribution_cut": 0,
+    }
+    for row in rows:
+        extra = row.extra or {}
+        label = extra.get("debt_quality_label")
+        if label in {"good", "neutral", "bad"}:
+            counts[str(label)] += 1
+        for key in (
+            "weak_debt_spread",
+            "debt_funded_payouts",
+            "maturity_wall",
+            "leverage_creep",
+            "distribution_cut",
+        ):
+            if extra.get(key) is True:
+                counts[key] += 1
+    return counts
+
+
+def _annotate_midstream_lps(rows: list[ScreenRow]) -> None:
+    """EV/EBITDA versus the other limited partnerships in this run. No P/E."""
+    partnerships = [row for row in rows if row.extra.get("midstream_lp")]
+    values: list[float] = []
+    for row in partnerships:
+        multiple = row.extra.get("ev_to_ebitda")
+        if isinstance(multiple, (int, float)) and not isinstance(multiple, bool):
+            values.append(float(multiple))
+    if len(values) < 2:
+        return
+    median = _percentile(values, 0.5)
+    if not median:
+        return
+    for row in partnerships:
+        multiple = row.extra.get("ev_to_ebitda")
+        if isinstance(multiple, (int, float)) and not isinstance(multiple, bool):
+            row.extra["ev_to_ebitda_vs_peers"] = float(multiple) / median
 
 
 def sector_outcome_counts(rows: Iterable[ScreenRow]) -> list[tuple[str, dict[str, int]]]:

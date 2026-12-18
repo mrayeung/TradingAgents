@@ -11,6 +11,7 @@ import typer
 from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.research.numeric_screen import (
     ScreenResult,
+    debt_quality_counts,
     rank_passes_by_sector,
     run_numeric_screen,
     sector_outcome_counts,
@@ -87,6 +88,15 @@ def format_dry_run(result: ScreenResult, *, source: str, timing: dict | None = N
     source_text = "  ".join(f"{name}={count}" for name, count in sorted(source_counts.items()))
     lines.append(f"eodhd_calls {stats['calls']}  endpoints {endpoint_text}")
     lines.append(f"price_source {source_text}")
+    price_only = sum(1 for row in result.all_rows() if (row.extra or {}).get("price_only_data_gap"))
+    lines.append(f"price_only_data_gap {price_only}")
+    quality = debt_quality_counts(result.all_rows())
+    lines.append(
+        "debt_quality good {good}  neutral {neutral}  bad {bad}  "
+        "weak_debt_spread {weak_debt_spread}  debt_funded_payouts {debt_funded_payouts}  "
+        "maturity_wall {maturity_wall}  leverage_creep {leverage_creep}  "
+        "distribution_cut {distribution_cut}".format(**quality)
+    )
     if timing:
         lines.append(
             "elapsed_s {elapsed_s:.3f}  universe_s {universe_s:.3f}  "

@@ -1140,7 +1140,7 @@ class TestUniverseSectorMap:
                 return {"rotce": 0.18, "cet1": 0.12, "price_to_tangible_book": 1.4}
             if ticker == "NEE":
                 return {
-                    "rate_base_growth": 0.04,
+                    "rate_base_growth": 0.06,
                     "eps_growth": 0.05,
                     "ffo_to_debt": 0.15,
                     "net_debt_to_ebitda": 8.0,
@@ -1368,9 +1368,10 @@ class TestSecCompanyFacts:
             return load_verified_metrics(ticker, use_cache=False)
 
         screened = run_numeric_screen(["CSU.TO"], provider, config=_cfg(), as_of="2026-06-01")
-        assert screened.data_gap[0].reasons == ["no fundamentals source"]
+        assert screened.excluded[0].reasons == ["no fundamentals source"]
         assert screened.rejected == []
-        assert screened.data_gap[0].outcome == "data_gap"
+        assert screened.data_gap == []
+        assert screened.excluded[0].outcome == "excluded"
 
     def test_research_memo_tools_read_the_same_record(self, monkeypatch):
         from tradingagents.agents.utils.fundamental_data_tools import get_fundamentals
@@ -1906,10 +1907,11 @@ class TestDebtCet1AndProxyReview:
             config=_cfg(),
             as_of="2026-06-01",
         )
-        assert screened.data_gap == []
+        assert screened.passed == []
         assert screened.rejected == []
-        assert screened.passed[0].extra["debt_assumed_zero"] is True
-        assert screened.passed[0].extra["period_ends"]["net_debt_to_ebitda"] == "2025-12-31"
+        assert screened.data_gap[0].extra["debt_assumed_zero"] is True
+        assert "missing total_debt" in screened.data_gap[0].reasons
+        assert screened.data_gap[0].extra["period_ends"]["net_debt_to_ebitda"] == "2025-12-31"
         book = ThesisBook(tmp_path / "rejected.jsonl")
         book.log_screen_rejections(screened.rejected, as_of=screened.as_of)
         assert ThesisBook(tmp_path / "rejected.jsonl").rejections == []
@@ -2387,3 +2389,438 @@ class TestDebtTagCoverageAndPreRevenue:
         assert screened.data_gap == []
         assert [row.ticker for row in screened.passed] == ["HIMS"]
         assert all(not row.extra.get("debt_assumed_zero") or row.outcome != "pass" for row in screened.excluded)
+
+
+def _debt_base(**overrides) -> dict:
+    row = {
+        **_good(leverage=1.0),
+        "total_debt": 100.0,
+        "interest_expense": 1.0,
+        "operating_income": 20.0,
+        "effective_tax_rate": 0.0,
+        "roic": 0.18,
+    }
+    row.update(overrides)
+    return row
+
+
+def _lp_metrics(**overrides) -> dict:
+    row = {
+        **_good(leverage=3.5, sbc_fcf=-20.0),
+        "ocf_to_dividends": 1.8,
+        "total_debt": 100.0,
+        "cash": 10.0,
+        "interest_expense": 2.0,
+        "effective_tax_rate": 0.21,
+        "operating_income": 40.0,
+        "self_funding": 1.0,
+        "unit_count_growth": 0.01,
+        "distribution_yield": 0.07,
+        "dcf_yield": 0.09,
+        "ev_to_ebitda": 9.0,
+        "pe": 15.0,
+        "roic": 0.12,
+        "share_buybacks": 30.0,
+        "dividends_paid": 20.0,
+        "prior_total_debt": 40.0,
+    }
+    row.update(overrides)
+    return row
+
+
+@pytest.mark.unit
+class TestSectorDebtRules:
+    def test_spread_bands_ranking_and_tax_fallback(self):
+        from tradingagents.research.numeric_screen import rank_passes_by_sector, sector_rank_score
+        from tradingagents.research.sector_debt import debt_quality
+
+        current_only = debt_quality({
+            "roic": 0.20,
+            "interest_expense": 10.0,
+            "total_debt": 100.0,
+            "effective_tax_rate": 0.0,
+        })
+        assert current_only["after_tax_cost_of_debt"] == pytest.approx(0.10)
+        assert current_only["debt_quality_spread"] == pytest.approx(0.10)
+        assert current_only["debt_quality_label"] == "good"
+
+        with_prior = debt_quality({
+            "roic": 0.20,
+            "interest_expense": 10.0,
+            "total_debt": 100.0,
+            "prior_total_debt": 300.0,
+            "effective_tax_rate": 0.0,
+        })
+        assert with_prior["after_tax_cost_of_debt"] == pytest.approx(10.0 / 200.0)
+
+        clamped = debt_quality({
+            "roic": 0.20,
+            "interest_expense": 10.0,
+            "total_debt": 100.0,
+            "effective_tax_rate": 80.0,
+        })
+        assert clamped["after_tax_cost_of_debt"] == pytest.approx(0.05)
+        negative_tax = debt_quality({
+            "roic": 0.20,
+            "interest_expense": 10.0,
+            "total_debt": 100.0,
+            "effective_tax_rate": -0.2,
+        })
+        assert negative_tax["after_tax_cost_of_debt"] == pytest.approx(0.10)
+
+        screened = run_numeric_screen(
+            ["CAT", "DE", "FAST"],
+            lambda ticker: {
+                "CAT": _debt_base(roic=0.20, interest_expense=1.0, fcf_yield=0.02),
+                "DE": _debt_base(roic=0.12, interest_expense=8.0, operating_income=80.0, fcf_yield=0.25),
+                "FAST": _debt_base(
+                    roic=0.11,
+                    interest_expense=10.0,
+                    operating_income=80.0,
+                    fcf_yield=0.40,
+                    share_buybacks=30.0,
+                    dividends_paid=10.0,
+                    sbc_adjusted_fcf=20.0,
+                    prior_total_debt=50.0,
+                    cash=5.0,
+                    debt_current=80.0,
+                    net_debt_to_ebitda=1.5,
+                    prior_net_debt_to_ebitda=0.2,
+                ),
+            }[ticker],
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        by_ticker = {row.ticker: row for row in screened.all_rows()}
+        assert by_ticker["CAT"].extra["debt_quality_label"] == "good"
+        assert by_ticker["CAT"].outcome == "pass"
+        assert by_ticker["DE"].extra["debt_quality_label"] == "neutral"
+        assert by_ticker["DE"].outcome == "pass"
+        assert by_ticker["FAST"].extra["debt_quality_label"] == "bad"
+        assert by_ticker["FAST"].extra["weak_debt_spread"] is True
+        assert by_ticker["FAST"].extra["debt_spread_bad"] is True
+        assert by_ticker["FAST"].extra["debt_quality_spread"] < 0.02
+        assert by_ticker["FAST"].outcome == "pass"
+        ranked = dict(rank_passes_by_sector(screened.passed))
+        assert [row.ticker for row in ranked["industrial"]] == ["CAT", "DE", "FAST"]
+        assert sector_rank_score(by_ticker["CAT"]) == pytest.approx(by_ticker["CAT"].extra["debt_quality_spread"])
+        assert sector_rank_score(by_ticker["DE"]) != pytest.approx(0.25)
+
+    def test_debt_quality_flags(self):
+        from tradingagents.research.sector_debt import debt_quality
+
+        funded = debt_quality({
+            "total_debt": 120.0,
+            "prior_total_debt": 80.0,
+            "sbc_adjusted_fcf": 20.0,
+            "share_buybacks": 30.0,
+            "dividends_paid": 10.0,
+            "cash": 5.0,
+            "debt_current": 80.0,
+            "net_debt_to_ebitda": 2.0,
+            "prior_net_debt_to_ebitda": 0.5,
+        })
+        assert funded["debt_funded_payouts"] is True
+        assert funded["maturity_wall"] is True
+        assert funded["maturity_wall_proxy"] == "current_debt"
+        assert funded["leverage_creep"] is True
+
+        quiet = debt_quality({
+            "total_debt": 80.0,
+            "prior_total_debt": 120.0,
+            "sbc_adjusted_fcf": 50.0,
+            "share_buybacks": 5.0,
+            "dividends_paid": 5.0,
+            "cash": 100.0,
+            "debt_current": 10.0,
+            "debt_due_year2": 5.0,
+            "net_debt_to_ebitda": 2.0,
+            "prior_net_debt_to_ebitda": 1.5,
+            "major_ma": True,
+        })
+        assert quiet["debt_funded_payouts"] is False
+        assert quiet["maturity_wall"] is False
+        assert quiet["maturity_wall_proxy"] == "current_plus_year2"
+        assert quiet["leverage_creep"] is False
+
+        screened = run_numeric_screen(
+            ["FAST"],
+            lambda ticker: _debt_base(
+                share_buybacks=30.0,
+                dividends_paid=10.0,
+                sbc_adjusted_fcf=20.0,
+                prior_total_debt=50.0,
+                cash=5.0,
+                debt_current=80.0,
+                net_debt_to_ebitda=1.5,
+                prior_net_debt_to_ebitda=0.2,
+            ),
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        row = screened.passed[0]
+        assert row.extra["debt_funded_payouts"] is True
+        assert row.extra["maturity_wall"] is True
+        assert row.extra["maturity_wall_proxy"] == "current_debt"
+        assert row.extra["leverage_creep"] is True
+
+    def test_tech_net_cash_zero_debt_and_debt_rising(self):
+        from tradingagents.research.numeric_screen import sector_rank_score
+
+        screened = run_numeric_screen(
+            ["MSFT", "ANET", "META"],
+            lambda ticker: {
+                "MSFT": {**_good(fcf=0.08), "net_debt": -20.0, "total_debt": 0.0},
+                "ANET": {**_good(), "debt_assumed_zero": True},
+                "META": {
+                    **_good(),
+                    "net_debt": 12.0,
+                    "prior_net_debt": -3.0,
+                    "total_debt": 30.0,
+                    "prior_total_debt": 10.0,
+                },
+            }[ticker],
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        by_ticker = {row.ticker: row for row in screened.all_rows()}
+        assert by_ticker["MSFT"].outcome == "pass"
+        assert by_ticker["MSFT"].extra["net_cash"] is True
+        assert by_ticker["MSFT"].extra["net_cash_rank_bonus"] == pytest.approx(0.005)
+        assert sector_rank_score(by_ticker["MSFT"]) == pytest.approx(0.085)
+        assert "missing total_debt" not in by_ticker["MSFT"].reasons
+        assert by_ticker["ANET"].outcome == "pass"
+        assert "missing total_debt" not in by_ticker["ANET"].reasons
+        assert by_ticker["ANET"].extra.get("debt_unresolved") is not True
+        assert by_ticker["META"].extra["debt_rising"] is True
+        assert by_ticker["META"].outcome == "pass"
+
+    def test_financials_skip_and_payments_stay_corporate(self):
+        screened = run_numeric_screen(
+            ["GS", "V", "MA", "PYPL"],
+            lambda ticker: {
+                "GS": {
+                    "rotce": 0.18,
+                    "cet1": 0.12,
+                    "price_to_tangible_book": 1.4,
+                    "net_debt_to_ebitda": 20.0,
+                },
+                "V": _good(leverage=4.0),
+                "MA": _good(leverage=4.0),
+                "PYPL": _good(leverage=4.0),
+            }[ticker],
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        by_ticker = {row.ticker: row for row in screened.all_rows()}
+        assert by_ticker["GS"].sector == "financials"
+        assert by_ticker["GS"].outcome == "pass"
+        assert not any("net_debt" in reason for reason in by_ticker["GS"].reasons)
+        for ticker in ("V", "MA", "PYPL"):
+            assert by_ticker[ticker].sector is None
+            assert by_ticker[ticker].outcome == "fail"
+            assert any("net_debt_to_ebitda" in reason for reason in by_ticker[ticker].reasons)
+
+    def test_dated_allowlists_and_captive_finance(self):
+        screened = run_numeric_screen(
+            ["ISRG", "MNST", "ODFL", "CAT", "DE"],
+            lambda ticker: {
+                "ISRG": {**_good(), "debt_assumed_zero": True},
+                "MNST": {**_good(), "debt_assumed_zero": True},
+                "ODFL": {**_good(), "debt_assumed_zero": True},
+                "CAT": _debt_base(
+                    total_debt=40.0,
+                    captive_finance_debt=30.0,
+                    cash=0.0,
+                    ebitda=10.0,
+                    net_debt_to_ebitda=4.0,
+                ),
+                "DE": _debt_base(
+                    total_debt=20.0,
+                    captive_finance_debt=18.0,
+                    cash=0.0,
+                    ebitda=10.0,
+                    net_debt_to_ebitda=3.5,
+                ),
+            }[ticker],
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        by_ticker = {row.ticker: row for row in screened.all_rows()}
+        for ticker in ("ISRG", "MNST", "ODFL"):
+            assert by_ticker[ticker].outcome == "pass"
+            assert by_ticker[ticker].extra["zero_debt_allowlisted"] is True
+            assert "missing total_debt" not in by_ticker[ticker].reasons
+        assert by_ticker["CAT"].outcome == "pass"
+        assert by_ticker["DE"].outcome == "pass"
+        assert not any("net_debt_to_ebitda" in reason for reason in by_ticker["CAT"].reasons)
+
+    def test_interest_coverage_bands(self):
+        screened = run_numeric_screen(
+            ["CAT", "ETN", "FAST"],
+            lambda ticker: {
+                "CAT": _debt_base(operating_income=10.0, interest_expense=1.0),
+                "ETN": _debt_base(operating_income=4.0, interest_expense=1.0),
+                "FAST": _debt_base(operating_income=2.0, interest_expense=1.0),
+            }[ticker],
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        by_ticker = {row.ticker: row for row in screened.all_rows()}
+        assert by_ticker["CAT"].outcome == "pass"
+        assert by_ticker["ETN"].outcome == "review"
+        assert by_ticker["ETN"].reasons[0].startswith("review interest_coverage")
+        assert by_ticker["FAST"].outcome == "fail"
+        assert "below min 3.0000" in by_ticker["FAST"].reasons[0]
+
+    def test_utilities_regulated_and_merchant_and_biotech_runway(self):
+        screened = run_numeric_screen(
+            ["DUK", "PCG", "VST", "CEG", "IMNM", "DBVT"],
+            lambda ticker: {
+                "DUK": {
+                    "rate_base_growth": 0.06,
+                    "eps_growth": 0.04,
+                    "ffo_to_debt": 0.13,
+                    "net_debt_to_ebitda": 6.0,
+                    "total_debt": 100.0,
+                },
+                "PCG": {
+                    "rate_base_growth": 0.06,
+                    "eps_growth": 0.04,
+                    "ffo_to_debt": 0.09,
+                    "total_debt": 100.0,
+                },
+                "VST": {
+                    "rate_base_growth": 0.06,
+                    "eps_growth": 0.05,
+                    "net_debt_to_ebitda": 2.5,
+                    "total_debt": 50.0,
+                },
+                "CEG": {
+                    "rate_base_growth": 0.06,
+                    "eps_growth": 0.05,
+                    "net_debt_to_ebitda": 3.4,
+                    "total_debt": 50.0,
+                },
+                "IMNM": {
+                    **_good(sbc_fcf=-5, roic=0.01, leverage=9),
+                    "revenue": 10.0,
+                    "cash_runway": 8.0,
+                    "period_ends": {"revenue": "2025-12-31"},
+                },
+                "DBVT": {**_good(sbc_fcf=-5, roic=0.01, leverage=9), "cash_runway": 4.0},
+            }[ticker],
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        by_ticker = {row.ticker: row for row in screened.all_rows()}
+        assert by_ticker["DUK"].outcome == "pass"
+        assert by_ticker["PCG"].outcome == "fail"
+        assert "ffo_to_debt" in by_ticker["PCG"].reasons[0]
+        assert by_ticker["VST"].outcome == "pass"
+        assert not any("ffo_to_debt" in reason for reason in by_ticker["VST"].reasons)
+        assert by_ticker["CEG"].outcome == "fail"
+        assert "net_debt_to_ebitda" in by_ticker["CEG"].reasons[0]
+        assert "3.0000" in by_ticker["CEG"].reasons[0]
+        assert by_ticker["IMNM"].outcome == "pass"
+        assert not any("roic" in reason or "net_debt" in reason for reason in by_ticker["IMNM"].reasons)
+        assert by_ticker["DBVT"].outcome == "fail"
+        assert "cash_runway" in by_ticker["DBVT"].reasons[0]
+
+    def test_wmb_keeps_the_current_midstream_gate_and_requires_debt(self):
+        known = run_numeric_screen(
+            ["WMB"],
+            lambda ticker: {**_good(leverage=4.2), "ocf_to_dividends": 1.8, "total_debt": 100.0},
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        assert known.passed[0].outcome == "pass"
+        assert known.passed[0].extra.get("midstream_lp") is not True
+        assert known.passed[0].extra.get("account_suitability") != "taxable_only"
+
+        missing = run_numeric_screen(
+            ["WMB"],
+            lambda ticker: {**_good(leverage=1.0), "ocf_to_dividends": 1.8, "debt_assumed_zero": True},
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        assert missing.data_gap[0].outcome == "data_gap"
+        assert "missing total_debt" in missing.data_gap[0].reasons
+
+    def test_et_and_mplx_limited_partnership_gates(self):
+        from tradingagents.research.numeric_screen import sector_rank_score
+
+        passing = run_numeric_screen(
+            ["ET", "MPLX"],
+            lambda ticker: {
+                "ET": _lp_metrics(distribution_per_unit_history=[{"year": 2019, "amount": 1.0}, {"year": 2020, "amount": 1.2}]),
+                "MPLX": _lp_metrics(
+                    dcf_coverage=1.3,
+                    distribution_yield=0.08,
+                    ev_to_ebitda=11.0,
+                    distribution_per_unit_history=[
+                        {"year": 2021, "amount": 1.0},
+                        {"year": 2022, "amount": 1.1},
+                    ],
+                ),
+            }[ticker],
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        by_ticker = {row.ticker: row for row in passing.all_rows()}
+        for ticker in ("ET", "MPLX"):
+            row = by_ticker[ticker]
+            assert row.outcome == "pass"
+            assert row.sector == "midstream"
+            assert row.extra["account_suitability"] == "taxable_only"
+            assert row.extra["account_suitability_reason"] == "K-1 / UBTI"
+            assert row.extra["no_pe"] is True
+            assert "pe" not in row.extra["valuation_metrics"]
+            assert set(row.extra["valuation_metrics"]) == {"distribution_yield", "dcf_yield", "ev_to_ebitda"}
+            assert sector_rank_score(row) == pytest.approx(row.extra["distribution_yield"])
+            assert sector_rank_score(row) != pytest.approx(15.0)
+            assert "sbc_adjusted_fcf" not in " ".join(row.reasons)
+            assert row.extra.get("debt_funded_payouts") is not True
+            for field_name in ("sponsor_revenue_share", "sponsor_rating", "contract_tenor_mvcs"):
+                assert field_name in row.extra["memo_required_fields"]
+            assert not any("missing dcf" in reason for reason in row.reasons)
+        assert "dcf_coverage" in by_ticker["ET"].extra["memo_required_fields"]
+        assert "dcf_coverage" not in by_ticker["MPLX"].extra["memo_required_fields"]
+        assert by_ticker["ET"].extra["distribution_cut"] is True
+        assert any(item["year"] == 2020 and item["source"] == "config" for item in by_ticker["ET"].extra["distribution_cuts"])
+        assert by_ticker["MPLX"].extra["distribution_cut"] is False
+        assert isinstance(by_ticker["ET"].extra["ev_to_ebitda_vs_peers"], float)
+
+        failing = run_numeric_screen(
+            ["ET", "MPLX"],
+            lambda ticker: {
+                "ET": _lp_metrics(net_debt_to_ebitda=4.2, dcf_coverage=1.4),
+                "MPLX": _lp_metrics(unit_count_growth=0.03, self_funding=-1.0, dcf_coverage=1.0),
+            }[ticker],
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        failed = {row.ticker: row for row in failing.all_rows()}
+        assert failed["ET"].outcome == "fail"
+        assert "4.0000" in " ".join(failed["ET"].reasons)
+        assert "4.5000" not in " ".join(failed["ET"].reasons)
+        assert failed["MPLX"].outcome == "fail"
+        assert any("unit_count_growth" in reason for reason in failed["MPLX"].reasons)
+        assert any("self_funding" in reason for reason in failed["MPLX"].reasons)
+        assert any("dcf_coverage" in reason for reason in failed["MPLX"].reasons)
+
+        cut = run_numeric_screen(
+            ["MPLX"],
+            lambda ticker: _lp_metrics(
+                dcf_coverage=1.4,
+                distribution_per_unit_history=[
+                    {"year": 2019, "amount": 2.0},
+                    {"year": 2020, "amount": 1.0},
+                ],
+            ),
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        assert cut.passed[0].extra["distribution_cut"] is True
+        assert cut.passed[0].extra["distribution_cuts"][0]["source"] == "distribution_per_unit"
+

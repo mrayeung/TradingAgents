@@ -923,6 +923,64 @@ def parse_companyfacts(
     loan_growth_yoy = _yoy(loan_points)
     deposit_growth_yoy = _yoy(deposit_points)
 
+    debt_stock = _annual_points(
+        gaap,
+        (
+            "DebtLongtermAndShorttermCombinedAmount",
+            "LongTermDebtAndCapitalLeaseObligations",
+            "LongTermDebtNoncurrent",
+            "LongTermDebt",
+        ),
+        unit=money,
+        flow=False,
+    )
+    prior_total_debt = debt_stock[-2][1] if len(debt_stock) >= 2 else None
+    debt_current, _debt_current_end = _latest_value(
+        gaap, ("LongTermDebtCurrent", "DebtCurrent"), unit=money, flow=False
+    )
+    debt_due_year2, _year2_end = _latest_value(
+        gaap,
+        ("LongTermDebtMaturitiesRepaymentsOfPrincipalInYearTwo",),
+        unit=money,
+        flow=False,
+    )
+    if debt_due_year2 is None:
+        debt_due_year2, _year2_end = _latest_value(
+            gaap,
+            ("LongTermDebtMaturitiesRepaymentsOfPrincipalInYearTwo",),
+            unit=money,
+            flow=True,
+        )
+    buybacks, _buyback_end = _latest_value(
+        gaap,
+        ("PaymentsForRepurchaseOfCommonStock", "PaymentsForRepurchaseOfEquity"),
+        unit=money,
+        flow=True,
+    )
+    share_buybacks = abs(buybacks) if buybacks is not None else None
+    distribution_points = _annual_points(
+        gaap,
+        ("CommonStockDividendsPerShareCashPaid", "CommonStockDividendsPerShareDeclared"),
+        unit=f"{money}/shares",
+        flow=True,
+    )
+    distribution_per_unit_history = [
+        {"year": int(stamp[:4]), "amount": amount}
+        for stamp, amount in distribution_points
+        if stamp[:4].isdigit()
+    ]
+    unit_points = _annual_points(
+        gaap,
+        (
+            "CommonUnitsOutstanding",
+            "LimitedPartnerUnitsOutstanding",
+            "CommonLimitedPartnerUnitsOutstanding",
+        ),
+        unit="shares",
+        flow=False,
+    )
+    unit_count_growth = _yoy(unit_points)
+
     sources: dict[str, str] = {}
     for key, value in (
         ("rate_base_growth", rate_base_growth),
@@ -978,6 +1036,12 @@ def parse_companyfacts(
         "nii_declining": nii_declining,
         "loan_growth_yoy": loan_growth_yoy,
         "deposit_growth_yoy": deposit_growth_yoy,
+        "prior_total_debt": prior_total_debt,
+        "debt_current": debt_current,
+        "debt_due_year2": debt_due_year2,
+        "share_buybacks": share_buybacks,
+        "distribution_per_unit_history": distribution_per_unit_history,
+        "unit_count_growth": unit_count_growth,
         "period_ends": period_ends,
     }
     return apply_debt_policy(record, as_of)
