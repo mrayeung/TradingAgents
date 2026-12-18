@@ -1,0 +1,830 @@
+version: 1
+source: Sector KPIs tab of the 'Healthcare watchlist 2027' Sheet, revision 70 (2026-12-18)
+notes:
+- Spec for the sector KPI layer. Not yet read by code.
+- 'data_source: ''EDGAR'' items can be computed in the screen; ''memo'' items must be filled by memo agents
+  with citations to company filings or reconciliation tables.'
+- Basket 2 names use biotech_basket2 regardless of cluster.
+resolution:
+  order:
+  - basket_2 -> biotech_basket2
+  - cluster_map
+  - tab_map
+  - baseline
+  cluster_map:
+    Large banks: banks
+    Custody: banks
+    Capital markets: banks
+    Non-US banks: banks
+    Canadian banks: banks
+    Insurance: insurers
+    P&C insurance: insurers
+    Reinsurance: insurers
+    Insurance brokers: exchanges_data
+    Exchanges: exchanges_data
+    Exchanges / data: exchanges_data
+    Ratings: exchanges_data
+    Payments: payments
+    Fintech: payments
+    Brokers: brokers_wealth
+    Crypto / retail trading: brokers_wealth
+    Asset managers: alt_managers
+    Private credit: alt_managers
+    Alt managers: alt_managers
+    AI compute: semis
+    AI networking: semis
+    Foundry: semis
+    Memory: semis
+    Semi equipment: semis
+    Analog chips: semis
+    Auto / industrial chips: semis
+    Edge AI / robotics: semis
+    EDA: software
+    Hyperscalers: internet_platforms
+    Internet platforms: internet_platforms
+    Mega-cap tech: internet_platforms
+    Telecom / media: telecom
+    Gaming: video_games
+    Medicare Advantage: managed_care
+    Commercial / PBM: managed_care
+    Medicaid: managed_care
+    Hospitals: hospitals_services
+    Senior care: hospitals_services
+    Distribution: drug_distributors
+    Surgical robotics / ortho: devices_tools
+    Cardiology devices: devices_tools
+    Diabetes devices: devices_tools
+    Devices: devices_tools
+    Tools / CRO: devices_tools
+    Life-science tools: devices_tools
+    Lab testing: devices_tools
+    Diagnostics: devices_tools
+    Animal health: devices_tools
+    Health IT: software
+    AI health: biotech_basket2
+    Aerospace aftermarket: aero_defense
+    Commercial OEM: aero_defense
+    Defense primes: aero_defense
+    Drones / autonomy: aero_defense
+    Space: aero_defense
+    eVTOL: aero_defense
+    Waste: waste_rails_distribution
+    Rails: waste_rails_distribution
+    Freight: waste_rails_distribution
+    Off-price: retail
+    Specialty retail: retail
+    Home improvement: retail
+    Home: retail
+    Retail scale: retail
+    Discount retail: retail
+    Auto parts: auto_parts
+    Restaurants: restaurants
+    Travel: travel_hotels
+    Housing: homebuilders
+    Sports betting: betting_live_events
+    Live events / sports IP: betting_live_events
+    Luxury: retail
+    Regulated: regulated_utilities
+    Nuclear / IPP: ipps
+    Midstream: midstream
+    LNG export: lng
+    Integrated majors: oil_majors
+    Refiners: refiners
+    Energy equipment: oilfield_services
+  tab_map:
+    Technology: software
+    Healthcare: pharma_large
+    Financials: exchanges_data
+    Industrials: industrials
+    Staples: staples
+    Discretionary: retail
+    Utilities: regulated_utilities
+    Energy: oil_majors
+    Real Estate: reits
+    Commodities: commodities
+    Nuclear & Rare Earth: nuclear_rare_earth
+    Catalysts: biotech_basket2
+    Index & Countries: etfs
+groups:
+  baseline:
+    name: Baseline (all non-financials)
+    valuation_model: DCF on SBC-adjusted FCF; WACC with 10-year above 5%; 3 scenarios
+    kpis:
+    - FCF margin, ROIC, net debt/EBITDA, share count change, forward P/E vs history, EPS revision direction
+    rerating_drivers:
+    - Sustained ROIC above cost of capital
+    - estimates rising
+    red_flags:
+    - Share count rising >2%/yr
+    - FCF from one surge year
+    - revisions turning down
+    data_source: EDGAR + LSEG/IBES
+  banks:
+    name: Banks
+    valuation_model: 'Instead of DCF: justified P/TBV = (ROTCE - g)/(COE - g); residual income'
+    kpis:
+    - ROTCE
+    - CET1 and excess capital
+    - NII growth and NII/assets (NIM proxy)
+    - deposit beta
+    - non-interest-bearing deposit share
+    - loan-to-deposit
+    - efficiency ratio
+    - net charge-offs and reserve coverage
+    - unrealized securities losses (AOCI) as % of TBV
+    - TBV per share growth
+    - P/TBV vs justified
+    rerating_drivers:
+    - ROTCE rising for several quarters
+    - asset caps lifted
+    - fixed-rate assets repricing
+    - securities losses unwinding
+    - fee mix shifting to wealth/IB
+    red_flags:
+    - Loan growth far above deposits or peers (fast loan growth predicts losses)
+    - NII falling 2 years
+    - deposit outflows
+    - commercial real estate concentration
+    - large AOCI hole vs capital
+    data_source: EDGAR (NII, loans, deposits, AOCI, charge-offs) + memo (deposit beta, CET1, fee mix)
+  insurers:
+    name: Insurers (P&C, reinsurance)
+    valuation_model: 'Instead of DCF: P/B vs ROE; book value per share growth'
+    kpis:
+    - Combined ratio split into loss, expense and catastrophe ratios
+    - prior-year reserve development
+    - renewal rate change vs loss trend
+    - premium growth
+    - probable maximum loss vs capital
+    - float growth
+    - investment yield and duration
+    - BVPS growth
+    rerating_drivers:
+    - Hard market (renewal rates above loss trend)
+    - favorable reserve releases
+    red_flags:
+    - Adverse reserve development
+    - combined ratio >100% two years
+    - catastrophe losses above budget
+    - soft market (2027)
+    data_source: EDGAR + memo (reserve triangles, rate change)
+  exchanges_data:
+    name: Exchanges and data
+    valuation_model: Baseline DCF
+    kpis:
+    - Average daily volume
+    - revenue per contract
+    - open interest
+    - recurring data revenue %
+    - asset-linked index fees
+    - organic growth
+    rerating_drivers:
+    - Volatility regimes
+    - new products
+    - data pricing power
+    red_flags:
+    - Volume falling with fee cuts
+    - passive fee pressure
+    - AI threat to data seats
+    data_source: EDGAR + monthly volume releases
+  payments:
+    name: Payments
+    valuation_model: Baseline DCF
+    kpis:
+    - Total payment volume
+    - cross-border volume growth
+    - transactions
+    - take rate
+    - operating margin
+    rerating_drivers:
+    - Cross-border travel
+    - value-added services growth
+    red_flags:
+    - Take-rate compression
+    - interchange regulation
+    data_source: EDGAR + memo
+  brokers_wealth:
+    name: Retail brokers and wealth
+    valuation_model: Baseline DCF
+    kpis:
+    - Net new assets
+    - client cash balances and sweep yield
+    - daily trades
+    - margin balances
+    - fee-based assets %
+    rerating_drivers:
+    - Asset growth
+    - fee mix less rate-sensitive
+    red_flags:
+    - Cash moving out of sweep
+    - trading volume collapse
+    data_source: Monthly metrics releases + EDGAR
+  alt_managers:
+    name: Alt managers
+    valuation_model: Fee-related earnings x multiple + carry at a discount
+    kpis:
+    - Fee-paying AUM growth
+    - fundraising
+    - FRE and FRE margin
+    - permanent capital % (insurance)
+    - dry powder
+    - realizations
+    - net accrued performance fees
+    rerating_drivers:
+    - Permanent capital and insurance AUM rising
+    red_flags:
+    - Private-credit marks
+    - redemption queues
+    - fundraising stalls
+    data_source: Memo (non-GAAP)
+  software:
+    name: Software
+    valuation_model: Baseline DCF on SBC-adjusted FCF
+    kpis:
+    - ARR and growth
+    - net and gross revenue retention
+    - RPO and current RPO growth
+    - billings
+    - Rule of 40
+    - SBC % of revenue
+    - CAC payback / magic number
+    - seat vs usage revenue mix
+    - AI revenue
+    rerating_drivers:
+    - Shift to usage/transaction billing
+    - SBC falling
+    - cRPO accelerating
+    red_flags:
+    - NRR below 110%
+    - cRPO slowing
+    - seat counts shrinking
+    - SBC rising
+    data_source: EDGAR (RPO, SBC) + memo (ARR, NRR)
+  internet_platforms:
+    name: Internet platforms
+    valuation_model: Baseline DCF
+    kpis:
+    - Users (DAU/MAU)
+    - engagement
+    - ARPU
+    - ad impressions x price
+    - GMV and take rate (marketplaces)
+    - capex / revenue
+    rerating_drivers:
+    - Monetization of new surfaces (AI, messaging)
+    - take-rate gains
+    red_flags:
+    - User growth stall
+    - take-rate cuts
+    - capex outrunning revenue
+    data_source: EDGAR + memo
+  telecom:
+    name: Telecom
+    valuation_model: Baseline DCF; FCF vs dividend
+    kpis:
+    - Postpaid phone net adds
+    - churn
+    - ARPU
+    - broadband net adds (fiber vs cable)
+    - capex intensity
+    - leverage
+    rerating_drivers:
+    - Share gains
+    - capex intensity falling
+    red_flags:
+    - Churn rising
+    - price war
+    - FCF below dividend
+    data_source: Memo (quarterly KPI tables) + EDGAR
+  media_streaming:
+    name: Media and streaming
+    valuation_model: Baseline DCF; sum of parts
+    kpis:
+    - Subscribers
+    - ARPU
+    - churn
+    - content spend / revenue
+    - ad-tier mix
+    - parks attendance and per-capita spending
+    rerating_drivers:
+    - Streaming margins rising
+    - price increases sticking
+    red_flags:
+    - Subscriber losses
+    - parks attendance falling
+    data_source: Memo + EDGAR
+  video_games:
+    name: Video games
+    valuation_model: Baseline DCF on bookings
+    kpis:
+    - Net bookings
+    - recurrent consumer spending % (live services, in-game currency)
+    - monthly active users
+    - release pipeline
+    - engagement hours
+    rerating_drivers:
+    - Major franchise launch
+    - live-service attach and in-game currency growth
+    red_flags:
+    - Launch delay
+    - recurrent spending falling
+    data_source: Memo (bookings non-GAAP) + EDGAR
+  semis:
+    name: Semis and equipment
+    valuation_model: DCF on normalized (mid-cycle) FCF; EV / normalized EBIT; P/S and P/B vs cycle history.
+      Low P/E at peak earnings = sell; high P/E at trough = buy
+    kpis:
+    - 'Order book: backlog, RPO, book-to-bill'
+    - forward P/E vs cycle history and vs trailing
+    - EPS revision direction
+    - inventory days and channel inventory
+    - lead times
+    - gross margin vs prior peak/trough
+    - capex / revenue
+    - utilization
+    - memory contract vs spot spread
+    - content per device, design wins
+    - customer concentration
+    rerating_drivers:
+    - Inventory falling as revenue stabilizes
+    - book-to-bill above 1
+    - backlog rebuilding
+    - high P/E on trough earnings with revisions turning up
+    - new node or product cycle
+    red_flags:
+    - Forward P/E near cycle low while estimates still rising
+    - revisions turning negative
+    - book-to-bill below 1
+    - inventory days rising faster than revenue
+    - lead times shrinking
+    - record gross margin
+    - hyperscaler capex cuts
+    data_source: EDGAR + LSEG/IBES + memo + monthly data (TSMC revenue, WSTS, DRAMeXchange)
+  pharma_large:
+    name: Pharma and biotech (large)
+    valuation_model: Baseline DCF plus rNPV for the pipeline
+    kpis:
+    - Revenue at patent risk by year
+    - biosimilar/generic exposure
+    - Phase 3 count and probability of success
+    - launch trajectory (weekly prescriptions)
+    - IRA price-negotiation exposure
+    - R&D % of revenue
+    - gross-to-net pricing
+    rerating_drivers:
+    - Phase 3 wins
+    - strong launch curves
+    - new drug classes
+    red_flags:
+    - Patent cliff without replacement
+    - IRA-selected drugs
+    - launch misses
+    data_source: EDGAR + memo (pipeline, scripts)
+  biotech_basket2:
+    name: Biotech (Basket 2)
+    valuation_model: rNPV only (probability-weighted pipeline)
+    kpis:
+    - Cash runway and quarterly burn
+    - catalyst date (PDUFA/readout)
+    - advisory committee scheduled
+    - primary endpoint
+    - options-implied move
+    - short interest
+    - partner and royalty deals
+    rerating_drivers:
+    - Positive readout or approval
+    - partnership
+    red_flags:
+    - Runway ends before catalyst
+    - endpoint changed
+    - AdCom added late
+    data_source: Memo + options data + FDA calendar
+  managed_care:
+    name: Managed care
+    valuation_model: Baseline DCF
+    kpis:
+    - Medical cost ratio by segment
+    - membership by segment
+    - PMPM cost trend
+    - utilization trend
+    - Medicare Advantage star ratings
+    - risk-adjustment changes
+    - days claims payable
+    - PBM rebates
+    rerating_drivers:
+    - Cost ratio falling
+    - rate increases above cost trend
+    red_flags:
+    - Cost ratio rising 2 years
+    - days claims payable falling (reserves thinning)
+    - star ratings drop
+    data_source: EDGAR + memo
+  devices_tools:
+    name: Devices and tools
+    valuation_model: Baseline DCF
+    kpis:
+    - Procedure volumes
+    - installed base and utilization (procedures per system)
+    - recurring revenue % (consumables, service)
+    - placements
+    - new approvals
+    - reimbursement codes
+    - book-to-bill (tools)
+    - China exposure
+    rerating_drivers:
+    - New platform cycle
+    - utilization rising
+    red_flags:
+    - Destocking
+    - procedure slowdown
+    - recalls
+    data_source: EDGAR + memo
+  hospitals_services:
+    name: Hospitals and care services
+    valuation_model: Baseline DCF
+    kpis:
+    - Same-facility admissions
+    - payer mix
+    - revenue per adjusted admission
+    - labor cost % (contract labor)
+    - occupancy
+    rerating_drivers:
+    - Volume growth
+    - labor costs normalizing
+    red_flags:
+    - Payer mix shifting to Medicaid
+    - labor cost spike
+    data_source: EDGAR + memo
+  drug_distributors:
+    name: Drug distributors
+    valuation_model: Baseline DCF
+    kpis:
+    - Prescription volume growth
+    - GLP-1 pass-through share
+    - operating margin ex-GLP-1
+    - working-capital days
+    rerating_drivers:
+    - Specialty and oncology mix
+    red_flags:
+    - Margin pressure from pass-through drugs
+    - opioid liabilities
+    data_source: EDGAR + memo
+  aero_defense:
+    name: Aerospace and defense
+    valuation_model: Baseline DCF
+    kpis:
+    - 'Aftermarket: airline flight hours, fleet age, shop visits, spare-parts pricing'
+    - 'OEM: deliveries, backlog'
+    - 'defense: backlog, book-to-bill, fixed-price % of contracts, budget authorization'
+    rerating_drivers:
+    - Aftermarket pricing
+    - defense budget passed
+    red_flags:
+    - Fixed-price program charges
+    - flight hours falling
+    - budget delays
+    data_source: Memo + EDGAR (backlog/RPO)
+  industrials:
+    name: Industrials and materials
+    valuation_model: Baseline DCF on through-cycle FCF
+    kpis:
+    - Backlog and book-to-bill
+    - aftermarket/recurring %
+    - price vs cost spread
+    - incremental and decremental margins
+    - organic growth
+    - ISM new orders
+    - data-center order share
+    rerating_drivers:
+    - Aftermarket mix rising
+    - pricing above inflation
+    red_flags:
+    - Backlog shrinking
+    - decremental margins worse than history
+    data_source: EDGAR + memo
+  waste_rails_distribution:
+    name: Waste, rails, distribution
+    valuation_model: Baseline DCF
+    kpis:
+    - 'Waste: core price, volume, landfill life'
+    - 'rails: carloads, operating ratio, train velocity'
+    - 'distribution: daily sales, gross margin, branch productivity'
+    rerating_drivers:
+    - Pricing above cost inflation
+    - operating ratio improving
+    red_flags:
+    - Operating ratio rising
+    - core price below cost inflation
+    data_source: Monthly/weekly releases + EDGAR
+  staples:
+    name: Staples
+    valuation_model: Baseline DCF
+    kpis:
+    - Organic growth split into volume and price/mix
+    - market share (scanner data)
+    - gross margin vs input costs
+    - advertising % of sales
+    - store-label share in category
+    - emerging-market mix
+    - FCF conversion
+    rerating_drivers:
+    - Volume returning
+    - share gains
+    red_flags:
+    - Volume down 3 years (store labels winning)
+    - price-only growth
+    data_source: EDGAR + memo
+  retail:
+    name: Retail
+    valuation_model: Baseline DCF (lease-adjusted)
+    kpis:
+    - Sales per square foot
+    - same-store sales split into traffic vs ticket
+    - inventory turnover and days
+    - GMROI
+    - inventory growth minus sales growth
+    - markdown pressure
+    - occupancy cost % of sales
+    - e-commerce share
+    rerating_drivers:
+    - Traffic-led comps
+    - inventory turning faster
+    - margin expansion with clean inventory
+    red_flags:
+    - Inventory growing faster than sales 2+ quarters
+    - margin falling as inventory is cleared
+    - price-only comps
+    data_source: EDGAR + memo
+  auto_parts:
+    name: Auto parts retail
+    valuation_model: Baseline DCF
+    kpis:
+    - Average vehicle age
+    - miles driven
+    - commercial (do-it-for-me) vs DIY comps
+    - ticket vs traffic
+    rerating_drivers:
+    - Aging car fleet
+    - commercial share gains
+    red_flags:
+    - New-car price drop shortening car life
+    data_source: Memo + EDGAR
+  restaurants:
+    name: Restaurants
+    valuation_model: Baseline DCF
+    kpis:
+    - Same-store sales (traffic vs check)
+    - average unit volume
+    - restaurant-level margin
+    - net unit growth
+    - franchise %
+    - digital mix
+    rerating_drivers:
+    - Traffic-led comps
+    - unit growth
+    red_flags:
+    - Negative traffic
+    - margin squeezed by labor and food costs
+    data_source: Memo + EDGAR
+  travel_hotels:
+    name: Travel and hotels
+    valuation_model: Baseline DCF
+    kpis:
+    - 'Hotels: RevPAR (occupancy x rate), net unit growth, pipeline, fee revenue %, loyalty members'
+    - 'online travel: room nights, take rate, direct traffic share'
+    rerating_drivers:
+    - RevPAR growth
+    - pipeline conversion
+    red_flags:
+    - RevPAR falling
+    - pipeline cancellations
+    - AI agents disintermediating search
+    data_source: Memo + EDGAR
+  homebuilders:
+    name: Homebuilders
+    valuation_model: 'Instead of DCF: P/B vs ROE'
+    kpis:
+    - Net orders
+    - backlog
+    - cancellation rate
+    - gross margin after incentives
+    - incentive % of price
+    - land owned vs optioned
+    - years of lots
+    - sales per community
+    rerating_drivers:
+    - Mortgage rates falling
+    - incentives easing
+    red_flags:
+    - Incentives rising
+    - cancellations rising
+    - heavy owned land
+    data_source: Memo + EDGAR
+  betting_live_events:
+    name: Sports betting and live events
+    valuation_model: Baseline DCF
+    kpis:
+    - 'Betting: handle, hold %, net gaming revenue, promotions % of gross, state tax rates, market share
+      by state'
+    - 'live events: attendance, ticket pricing, sponsorship, media-rights renewal dates'
+    rerating_drivers:
+    - New state legalization
+    - media-rights repricing
+    red_flags:
+    - State tax hikes
+    - prediction markets taking share
+    - hold falling
+    data_source: Memo + state gaming reports
+  regulated_utilities:
+    name: Regulated utilities
+    valuation_model: 'Instead of DCF: P/E vs EPS growth; dividend discount'
+    kpis:
+    - Rate base growth
+    - allowed vs earned ROE
+    - regulatory lag
+    - capex plan
+    - load growth (data-center MW pipeline)
+    - FFO/debt
+    - equity issuance needs
+    - wildfire/storm exposure
+    rerating_drivers:
+    - Constructive rate cases
+    - data-center load growth
+    red_flags:
+    - Disallowed costs
+    - earned ROE far below allowed
+    - large equity needs
+    data_source: EDGAR proxy + memo (rate cases)
+  ipps:
+    name: Power producers (IPPs)
+    valuation_model: Baseline DCF; contracted vs merchant split
+    kpis:
+    - Capacity factor
+    - contracted % and PPA tenor
+    - capacity auction prices (PJM)
+    - spark spreads
+    - hedge ratio
+    - nuclear license life
+    rerating_drivers:
+    - Long-term hyperscaler contracts
+    - capacity prices rising
+    red_flags:
+    - Mostly unhedged merchant power
+    - capacity prices falling
+    data_source: Memo + EDGAR
+  midstream:
+    name: Midstream
+    valuation_model: DCF on distributable cash flow; EV/EBITDA
+    kpis:
+    - Volumes
+    - fee-based %
+    - take-or-pay %
+    - contract tenor
+    - distribution coverage
+    - leverage
+    - growth-project backlog and build multiple (capex/EBITDA)
+    - counterparty credit
+    rerating_drivers:
+    - New contracted projects
+    - leverage falling
+    red_flags:
+    - Coverage below 1.1x
+    - volume declines
+    - counterparty defaults
+    data_source: EDGAR proxy + memo
+  lng:
+    name: LNG export
+    valuation_model: DCF on contracted cash flows
+    kpis:
+    - Contracted volume and tenor
+    - liquefaction fee
+    - utilization
+    - Henry Hub vs TTF/JKM spread
+    - new capacity
+    rerating_drivers:
+    - New long-term contracts
+    red_flags:
+    - Global LNG oversupply as capacity starts 2026-28
+    - contract roll-offs
+    data_source: Memo + EDGAR
+  oil_majors:
+    name: Oil majors
+    valuation_model: NAV at strip prices; through-cycle FCF
+    kpis:
+    - Production growth
+    - breakeven oil price
+    - reserve replacement ratio
+    - finding and development cost
+    - reserve life
+    - upstream margin per barrel
+    - reinvestment rate
+    rerating_drivers:
+    - Low-cost production growth
+    red_flags:
+    - Breakeven above strip
+    - reserve replacement below 100%
+    data_source: EDGAR + memo
+  refiners:
+    name: Refiners
+    valuation_model: Through-cycle FCF
+    kpis:
+    - Crack spread and capture %
+    - throughput
+    - utilization
+    - complexity
+    - RIN costs
+    - outages
+    rerating_drivers:
+    - Tight refining capacity
+    - high capture
+    red_flags:
+    - Capture falling
+    - RIN cost spike
+    data_source: Memo + EDGAR
+  oilfield_services:
+    name: Oilfield services and equipment
+    valuation_model: Baseline DCF on through-cycle FCF
+    kpis:
+    - Rig count
+    - international vs North America mix
+    - backlog (LNG, gas turbines)
+    - pricing
+    rerating_drivers:
+    - Gas and LNG equipment orders
+    red_flags:
+    - Rig count falling
+    - pricing pressure
+    data_source: Memo + EDGAR
+  reits:
+    name: REITs
+    valuation_model: 'Instead of DCF: NAV and AFFO yield'
+    kpis:
+    - Occupancy
+    - same-store NOI growth
+    - leasing spreads
+    - weighted average lease term
+    - cap rate vs cost of debt
+    - NAV premium/discount
+    - development pipeline and yield on cost
+    - debt maturity ladder
+    - tenant concentration
+    rerating_drivers:
+    - Rent growth
+    - buying below NAV
+    red_flags:
+    - Cost of capital above acquisition cap rates
+    - maturity wall
+    data_source: EDGAR proxy + company supplemental
+  commodities:
+    name: Commodities / miners
+    valuation_model: 'NAV at strip prices (royalties: DCF on streams)'
+    kpis:
+    - 'Gold/silver: AISC and AIC $/oz'
+    - 'copper: C1 cash cost $/lb'
+    - 'uranium: cost $/lb'
+    - AISC margin
+    - cost-curve quartile
+    - reserve grade
+    - reserve life
+    - recovery rate
+    - production growth
+    - 'royalties: margin per gold-equivalent ounce'
+    rerating_drivers:
+    - Production growth at flat or falling AISC
+    - new low-cost mine
+    red_flags:
+    - Bottom-half cost curve
+    - AISC rising faster than metal price
+    - weak jurisdiction
+    - shrinking reserve life
+    data_source: Memo (AISC reconciliation tables)
+  nuclear_rare_earth:
+    name: Nuclear and rare earth
+    valuation_model: Home-sector model
+    kpis:
+    - 'Nuclear: capacity factor, license extensions, enrichment (SWU) price, uranium term price'
+    - 'rare earths: NdPr price vs government floor, magnet output, offtake contracts, China export controls'
+    rerating_drivers:
+    - Long-term power and fuel contracts
+    - government price floors
+    red_flags:
+    - China export-control relief collapsing prices
+    - licensing delays
+    data_source: Memo
+  etfs:
+    name: Index and country ETFs
+    valuation_model: Not valued by DCF
+    kpis:
+    - Top-10 concentration
+    - sector mix
+    - currency
+    - forward P/E vs history
+    - earnings revisions
+    - fund flows
+    rerating_drivers:
+    - Earnings revisions turning up
+    - currency tailwind
+    red_flags:
+    - Concentration in one theme
+    - revisions falling
+    data_source: EODHD + fund fact sheets
