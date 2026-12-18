@@ -349,7 +349,10 @@ DEFAULT_CONFIG = _apply_env_overrides({
         "max_identical_tool_calls": 3,
         "timeout_s": 180,
         "cost_budget_usd": 2.0,
+        # Reservation for an attempt that returns no usage payload. A successful
+        # response uses usage.cost, or tokens times the pinned model price.
         "usd_per_attempt": 0.0,
+        "token_budget": 250000,
     },
 
     # Trading-desk re-entry triggers. Not the analyst tool-call cycle.

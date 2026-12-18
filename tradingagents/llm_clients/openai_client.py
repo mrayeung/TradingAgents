@@ -35,8 +35,11 @@ class NormalizedChatOpenAI(ChatOpenAI):
     """
 
     def invoke(self, input, config=None, **kwargs):
+        # Bind super() here. A zero-arg super() inside the lambda raises
+        # RuntimeError because the lambda has no __class__ cell.
+        parent_invoke = super().invoke
         return normalize_content(
-            call_with_retry(lambda: super().invoke(input, config, **kwargs))
+            call_with_retry(lambda: parent_invoke(input, config, **kwargs))
         )
 
     def _get_request_payload(self, input_, *, stop=None, **kwargs):

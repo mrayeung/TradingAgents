@@ -18,7 +18,7 @@ import time
 from collections.abc import Callable
 from typing import TypeVar
 
-from tradingagents.runtime.guardrails import BudgetExceeded, current_budget
+from tradingagents.runtime.guardrails import BudgetExceeded, account_usage, current_budget
 
 T = TypeVar("T")
 
@@ -106,6 +106,9 @@ class RetryPolicy:
             else:
                 if meter is not None:
                     meter.charge(max(0.0, self.clock() - started), attempts=0)
+                    observed = account_usage(result)
+                    if observed.is_usage:
+                        meter.settle_usage(observed, result)
                 self.consecutive = 0
                 return result
         raise RuntimeError("retry loop exited without a result")

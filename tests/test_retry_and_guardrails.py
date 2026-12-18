@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 
+import httpx
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableLambda
@@ -17,7 +18,12 @@ from tradingagents.graph.conditional_logic import ConditionalLogic
 from tradingagents.graph.tool_logging import LoggingToolNode
 from tradingagents.llm_clients.openai_client import NormalizedChatOpenAI
 from tradingagents.research.flags import agent_enabled
-from tradingagents.runtime.guardrails import AgentBudget, BudgetExceeded
+from tradingagents.runtime.guardrails import (
+    AgentBudget,
+    BudgetExceeded,
+    activate_agent_budget,
+    clear_agent_budget,
+)
 from tradingagents.runtime.retry_policy import (
     CircuitOpenError,
     LogicLoopError,
@@ -295,3 +301,128 @@ def test_trading_desk_mode_enables_trader_debators_and_pm_by_default(monkeypatch
     research = _cfg()
     assert agent_enabled(research, "trader") is False
     assert "Trader" not in _node_ids(_graph(research, parallel=False))
+
+
+def _usage_message(usage: dict, *, model: str = "deepseek/deepseek-v4-flash") -> AIMessage:
+    return AIMessage(
+        content="ok",
+        response_metadata={"model_name": model, "token_usage": usage},
+    )
+
+
+@pytest.mark.unit
+def test_reported_usage_cost_trips_the_agent_budget():
+    budget = AgentBudget(timeout_s=100, cost_budget=0.01, usd_per_attempt=0.0, token_budget=10_000)
+    message = _usage_message(
+        {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120, "cost": 0.05}
+    )
+    with pytest.raises(BudgetExceeded, match="cost"):
+        _policy().call(lambda: message, budget=budget)
+    assert budget.spent_usd == pytest.approx(0.05)
+    assert budget.cost_estimated is False
+    assert message.response_metadata["cost_estimated"] is False
+    assert budget.tokens_used == 120
+
+
+@pytest.mark.unit
+def test_missing_usage_cost_is_estimated_from_pinned_price(monkeypatch):
+    monkeypatch.setattr(
+        "tradingagents.runtime.guardrails.pinned_token_prices",
+        lambda model: (2.0 / 1_000_000, 8.0 / 1_000_000, 0.5 / 1_000_000),
+    )
+    budget = AgentBudget(timeout_s=100, cost_budget=1.0, usd_per_attempt=0.0, token_budget=5_000_000)
+    message = _usage_message({"prompt_tokens": 1_000_000, "completion_tokens": 0, "total_tokens": 1_000_000})
+    with pytest.raises(BudgetExceeded, match="cost"):
+        _policy().call(lambda: message, budget=budget)
+    assert budget.cost_estimated is True
+    assert budget.estimated_calls == 1
+    assert budget.spent_usd == pytest.approx(2.0)
+    assert message.response_metadata["cost_estimated"] is True
+    assert message.response_metadata["cost_usd"] == pytest.approx(2.0)
+    assert budget.unpriced_calls == 0
+
+
+@pytest.mark.unit
+def test_missing_price_does_not_record_zero_spend(monkeypatch):
+    monkeypatch.setattr(
+        "tradingagents.runtime.guardrails.pinned_token_prices",
+        lambda model: None,
+    )
+    budget = AgentBudget(timeout_s=100, cost_budget=1.0, usd_per_attempt=0.0)
+    message = _usage_message({"prompt_tokens": 500, "completion_tokens": 50, "total_tokens": 550})
+    _policy().call(lambda: message, budget=budget)
+    assert budget.spent_usd == 0.0
+    assert budget.cost_estimated is True
+    assert budget.unpriced_calls == 1
+    assert message.response_metadata["cost_usd"] is None
+    assert "cost" not in message.response_metadata["token_usage"]
+
+
+@pytest.mark.unit
+def test_token_cap_trips_under_the_cost_budget(monkeypatch):
+    monkeypatch.setattr(
+        "tradingagents.runtime.guardrails.pinned_token_prices",
+        lambda model: (0.1 / 1_000_000, 0.1 / 1_000_000, 0.0),
+    )
+    budget = AgentBudget(timeout_s=100, cost_budget=10.0, usd_per_attempt=0.0, token_budget=100)
+    message = _usage_message({"prompt_tokens": 80, "completion_tokens": 40, "total_tokens": 120})
+    with pytest.raises(BudgetExceeded, match="tokens"):
+        _policy().call(lambda: message, budget=budget)
+    assert budget.tokens_used == 120
+
+
+@pytest.mark.unit
+def test_normalized_invoke_uses_parent_method_with_http_stubbed():
+    """The real client must complete a stubbed HTTP round trip.
+
+    Mocking ``ChatOpenAI.invoke`` would hide a ``super()`` call inside the
+    retry lambda. The transport stub only answers the HTTP request.
+    """
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/chat/completions")
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "openai/gpt-4o-mini",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "stubbed-ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 3,
+                    "completion_tokens": 1,
+                    "total_tokens": 4,
+                    "cost": 0.02,
+                },
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    http_client = httpx.Client(transport=transport)
+    budget = activate_agent_budget(
+        "valuation",
+        {"agent_guardrails": {"timeout_s": 30, "cost_budget_usd": 1.0, "token_budget": 1000, "usd_per_attempt": 0.0}},
+    )
+    try:
+        client = NormalizedChatOpenAI(
+            model="openai/gpt-4o-mini",
+            api_key="test-key",
+            base_url="https://openrouter.ai/api/v1",
+            http_client=http_client,
+            max_retries=0,
+        )
+        result = client.invoke("Value AAPL")
+    finally:
+        clear_agent_budget()
+        http_client.close()
+    assert result.content == "stubbed-ok"
+    assert budget.spent_usd == pytest.approx(0.02)
+    assert budget.cost_estimated is False
+    assert budget.tokens_used == 4
+    assert result.response_metadata["cost_estimated"] is False

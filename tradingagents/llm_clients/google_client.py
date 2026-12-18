@@ -16,8 +16,9 @@ class NormalizedChatGoogleGenerativeAI(ChatGoogleGenerativeAI):
     """
 
     def invoke(self, input, config=None, **kwargs):
+        parent_invoke = super().invoke
         return normalize_content(
-            call_with_retry(lambda: super().invoke(input, config, **kwargs))
+            call_with_retry(lambda: parent_invoke(input, config, **kwargs))
         )
 
 

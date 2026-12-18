@@ -10,6 +10,12 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **LLM invoke retry no longer calls `super()` inside a lambda.** The
+  bound parent `invoke` is captured first, in all five chat clients.
+  A reported `usage.cost` is added to the agent budget. When that field is
+  absent, spend is tokens times the pinned model price and `cost_estimated`
+  is set. Each agent also has a token cap. Missing cost is not recorded as `$0`.
+
 - **Shared retry policy and agent guardrails.** LLM and data calls retry
   only transient HTTP 429 and 500–504, timeouts, and connection errors, with
   backoff of 1s/2s/4s/8s plus jitter, four attempts, and `Retry-After`.
