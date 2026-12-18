@@ -1,7 +1,8 @@
 """Deterministic fact check of a research memo against source figures.
 
 Every number that the memo attaches to a known metric is compared with the
-source value (EODHD / the numeric-screen row). A citation that disagrees by
+verified record (SEC EDGAR companyfacts plus the EODHD EOD prior close). A
+citation that disagrees by
 more than the configured tolerance is a mismatch. Numbers that are not tied
 to a known metric are left unchecked — there is nothing to verify them
 against. The function never calls a model.

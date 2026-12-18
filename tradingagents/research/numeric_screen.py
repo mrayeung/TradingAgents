@@ -27,6 +27,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from tradingagents.dataflows.eodhd import parse_fundamentals
+from tradingagents.dataflows.sec_companyfacts import NO_FUNDAMENTALS_REASON
 from tradingagents.research.universe import resolve_universe_inputs
 
 MetricProvider = Callable[[str], dict | None]
@@ -178,7 +179,11 @@ def _metric(metrics: dict[str, Any], key: str) -> float | None:
 
 
 def coerce_metrics(payload: dict | None) -> dict[str, Any]:
-    """Accept either a flat metrics dict or a raw EODHD fundamentals document."""
+    """Accept a flat record, SEC companyfacts, or a stored EODHD document.
+
+    Live research loads companyfacts plus an EOD prior close. A document
+    that already has the screen fields is kept as-is.
+    """
     payload = payload or {}
     flat_keys = (
         "fcf_yield",
@@ -186,9 +191,15 @@ def coerce_metrics(payload: dict | None) -> dict[str, Any]:
         "net_debt_to_ebitda",
         "sbc_adjusted_fcf",
         "fcf_conversion",
+        "unavailable",
     )
     if any(key in payload for key in flat_keys):
         return dict(payload)
+    facts = payload.get("facts")
+    if isinstance(facts, dict) and facts:
+        from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
+
+        return parse_companyfacts(payload, prior_close=payload.get("prior_close"))
     if "Financials" in payload or "financials" in payload or "Highlights" in payload:
         return parse_fundamentals(payload)
     return dict(payload)
@@ -357,11 +368,12 @@ def run_numeric_screen(
             sector = meta.screen_sector()
         else:
             sector = _normalize_sector(raw.get("sector") if isinstance(raw.get("sector"), str) else None)
-        reasons = (
-            [fetch_error]
-            if fetch_error
-            else _evaluate(raw, catalyst=catalyst, cuts=cuts, sector=sector)
-        )
+        if raw.get("unavailable") == NO_FUNDAMENTALS_REASON:
+            reasons = [NO_FUNDAMENTALS_REASON]
+        elif fetch_error:
+            reasons = [fetch_error]
+        else:
+            reasons = _evaluate(raw, catalyst=catalyst, cuts=cuts, sector=sector)
         extra = {
             key: value
             for key, value in raw.items()

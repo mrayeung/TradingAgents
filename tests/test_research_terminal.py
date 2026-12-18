@@ -1184,7 +1184,7 @@ class TestEodhdSymbols:
             assert not symbol.endswith(".B.US")
 
     def test_fetch_requests_the_normalized_symbol(self, monkeypatch):
-        from tradingagents.dataflows.eodhd import fetch_fundamentals
+        from tradingagents.dataflows.eodhd import fetch_prior_close
 
         monkeypatch.setenv("EODHD_API_KEY", "test-token")
 
@@ -1193,7 +1193,7 @@ class TestEodhdSymbols:
                 return None
 
             def json(self):
-                return {"Highlights": {}}
+                return [{"date": "2026-12-17", "close": 10.5}]
 
         class _Session:
             def __init__(self):
@@ -1204,14 +1204,15 @@ class TestEodhdSymbols:
                 return _Response()
 
         session = _Session()
-        fetch_fundamentals("BRK.B", session=session)
-        fetch_fundamentals("ASML", session=session)
-        fetch_fundamentals("6324.T", session=session)
+        assert fetch_prior_close("BRK.B", session=session) == 10.5
+        assert fetch_prior_close("ASML", session=session) == 10.5
+        assert fetch_prior_close("6324.T", session=session) == 10.5
         assert session.urls == [
-            "https://eodhd.com/api/fundamentals/BRK-B.US",
-            "https://eodhd.com/api/fundamentals/ASML.US",
-            "https://eodhd.com/api/fundamentals/6324.T",
+            "https://eodhd.com/api/eod/BRK-B.US",
+            "https://eodhd.com/api/eod/ASML.US",
+            "https://eodhd.com/api/eod/6324.T",
         ]
+        assert all("/fundamentals/" not in url for url in session.urls)
 
 
 @pytest.mark.unit
@@ -1231,7 +1232,7 @@ class TestResearchDryRunCli:
                 return _good()
             return _good(fcf=0.09 if ticker == "ASML" else 0.04)
 
-        monkeypatch.setattr("tradingagents.dataflows.eodhd.fetch_fundamentals", fake_fetch)
+        monkeypatch.setattr("tradingagents.research.metrics.load_verified_metrics", fake_fetch)
         result = CliRunner().invoke(
             cli_main.app,
             ["research", "--dry-run", "--tickers", "ASML,JPM,NEM"],
@@ -1243,6 +1244,10 @@ class TestResearchDryRunCli:
         assert "commodities" in result.output
         assert "price-taker rule" in result.output
         assert "fcf_yield rank: ASML 0.0900" in result.output
+        assert "elapsed_s" in result.output
+        assert "per_ticker_avg_s" in result.output
+        assert "extrapolated_421_s" in result.output
+        assert "companyfacts_s" in result.output
         assert calls["n"] == 3
 
 
@@ -1279,3 +1284,104 @@ class TestTerminalModePin:
             assert get_config()["terminal_mode"] == "trading_desk"
         finally:
             set_config({"terminal_mode": previous.get("terminal_mode", "research")})
+
+
+def _annual(tag: str, val: float, *, unit: str = "USD", start: str | None = "2024-01-01", end: str = "2024-12-31"):
+    item = {"end": end, "val": val, "form": "10-K", "fp": "FY", "fy": 2024}
+    if start:
+        item["start"] = start
+    return {"units": {unit: [item]}}
+
+
+def _companyfacts() -> dict:
+    return {
+        "facts": {
+            "us-gaap": {
+                "NetCashProvidedByUsedInOperatingActivities": _annual("ocf", 100.0),
+                "PaymentsToAcquirePropertyPlantAndEquipment": _annual("capex", 30.0),
+                "ShareBasedCompensation": _annual("sbc", 10.0),
+                "NetIncomeLoss": _annual("ni", 50.0),
+                "OperatingIncomeLoss": _annual("oi", 80.0),
+                "DepreciationDepletionAndAmortization": _annual("da", 20.0),
+                "IncomeTaxExpenseBenefit": _annual("tax", 10.0),
+                "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest": _annual("pretax", 50.0),
+                "StockholdersEquity": _annual("eq", 200.0, start=None),
+                "LongTermDebtNoncurrent": _annual("ltd", 80.0, start=None),
+                "LongTermDebtCurrent": _annual("std", 20.0, start=None),
+                "CashAndCashEquivalentsAtCarryingValue": _annual("cash", 20.0, start=None),
+                "WeightedAverageNumberOfDilutedSharesOutstanding": _annual("shares", 10.0, unit="shares"),
+            }
+        }
+    }
+
+
+@pytest.mark.unit
+class TestSecCompanyFacts:
+    def test_sbc_adjusted_fcf_is_ocf_minus_capex_minus_sbc(self):
+        from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
+        from tradingagents.research.fact_check import fact_check_memo
+
+        record = parse_companyfacts(_companyfacts(), prior_close=20.0)
+        assert record["sbc_adjusted_fcf"] == pytest.approx(60.0)
+        assert record["fcf_conversion"] == pytest.approx(60.0 / 50.0)
+        assert record["ebitda"] == pytest.approx(100.0)
+        assert record["net_debt_to_ebitda"] == pytest.approx(80.0 / 100.0)
+        assert record["roic"] == pytest.approx((80.0 * 0.8) / (200.0 + 100.0 - 20.0))
+        assert record["market_cap"] == pytest.approx(200.0)
+        assert record["fcf_yield"] == pytest.approx(60.0 / 200.0)
+        assert record["roe"] == pytest.approx(50.0 / 200.0)
+        checked = fact_check_memo("ROIC is 22.9%. FCF yield is 30%.", record)
+        assert checked.ok
+
+    def test_foreign_listing_skips_without_eodhd_fundamentals_or_yfinance(self, monkeypatch):
+        from tradingagents.dataflows.sec_companyfacts import NO_FUNDAMENTALS_REASON
+        from tradingagents.research.metrics import (
+            clear_verified_metrics_cache,
+            load_verified_metrics,
+        )
+
+        def _boom(*args, **kwargs):
+            raise AssertionError("network should not be called")
+
+        monkeypatch.setattr("tradingagents.dataflows.sec_edgar._get", _boom)
+        monkeypatch.setattr("tradingagents.dataflows.eodhd.fetch_prior_close", _boom)
+        clear_verified_metrics_cache()
+        record = load_verified_metrics("CSU.TO", use_cache=False)
+        assert record["unavailable"] == NO_FUNDAMENTALS_REASON
+
+        def provider(ticker: str) -> dict:
+            return load_verified_metrics(ticker, use_cache=False)
+
+        screened = run_numeric_screen(["CSU.TO"], provider, config=_cfg(), as_of="2026-06-01")
+        assert screened.rejected[0].reasons == ["no fundamentals source"]
+
+    def test_research_memo_tools_read_the_same_record(self, monkeypatch):
+        from tradingagents.agents.utils.fundamental_data_tools import get_fundamentals
+        from tradingagents.research.metrics import (
+            clear_verified_metrics_cache,
+            remember_verified_metrics,
+        )
+
+        clear_verified_metrics_cache()
+        remember_verified_metrics("ASML", {
+            "ticker": "ASML",
+            "fcf_yield": 0.08,
+            "sbc_adjusted_fcf": 60.0,
+            "roic": 0.18,
+            "source": "sec_edgar_companyfacts",
+        })
+        calls = {"n": 0}
+
+        def route(*args, **kwargs):
+            calls["n"] += 1
+            return "yfinance"
+
+        monkeypatch.setattr(
+            "tradingagents.agents.utils.fundamental_data_tools.route_to_vendor",
+            route,
+        )
+        text = get_fundamentals.invoke({"ticker": "ASML", "curr_date": "2026-12-18"})
+        assert "fcf_yield: 0.08" in text
+        assert "sbc_adjusted_fcf: 60.0" in text
+        assert calls["n"] == 0
+        clear_verified_metrics_cache()

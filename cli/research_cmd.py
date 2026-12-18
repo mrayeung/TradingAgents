@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from typing import Annotated
 
 import typer
@@ -23,8 +24,8 @@ def _parse_tickers(raw: str | None) -> list[str] | None:
     return names or None
 
 
-def format_dry_run(result: ScreenResult, *, source: str) -> str:
-    """Plain summary: pass/fail, the sector override, and FCF-yield rank."""
+def format_dry_run(result: ScreenResult, *, source: str, timing: dict | None = None) -> str:
+    """Plain summary: pass/fail, the sector override, FCF-yield rank, and timing."""
     rows = sorted(result.passed + result.rejected, key=lambda row: row.ticker)
     count = len(rows)
     lines = [
@@ -47,19 +48,50 @@ def format_dry_run(result: ScreenResult, *, source: str) -> str:
     rank_text = ", ".join(f"{row.ticker} {row.fcf_yield:.4f}" for row in ranked) or "(none)"
     lines.append(f"passed {len(result.passed)}  failed {len(result.rejected)}")
     lines.append(f"fcf_yield rank: {rank_text}")
+    if timing:
+        lines.append(
+            "elapsed_s {elapsed_s:.3f}  universe_s {universe_s:.3f}  "
+            "companyfacts_s {companyfacts_s:.3f}  eod_s {eod_s:.3f}  "
+            "screen_s {screen_s:.3f}".format(**timing)
+        )
+        lines.append(
+            "per_ticker_avg_s {per_ticker_avg_s:.3f}  extrapolated_421_s {extrapolated_421_s:.1f}".format(
+                **timing
+            )
+        )
     return "\n".join(lines)
 
 
 def _screen_source() -> str:
     if os.environ.get("EODHD_API_KEY"):
-        return "eodhd"
-    return "EODHD_API_KEY not set"
+        return "sec_edgar companyfacts + eodhd eod"
+    return "sec_edgar companyfacts + eod prior close unavailable (EODHD_API_KEY not set)"
 
 
 def _live_provider(ticker: str) -> dict:
-    from tradingagents.dataflows.eodhd import fetch_fundamentals
+    from tradingagents.research.metrics import load_verified_metrics
 
-    return fetch_fundamentals(ticker)
+    return load_verified_metrics(ticker)
+
+
+def _dry_run_timing(result: ScreenResult, *, universe_s: float, screen_s: float) -> dict:
+    facts_s = 0.0
+    eod_s = 0.0
+    for row in result.passed + result.rejected:
+        timings = row.extra.get("timings") or {}
+        facts_s += float(timings.get("companyfacts_s") or 0.0)
+        eod_s += float(timings.get("eod_s") or 0.0)
+    count = len(result.passed) + len(result.rejected)
+    per_ticker = screen_s / count if count else 0.0
+    return {
+        "elapsed_s": universe_s + screen_s,
+        "universe_s": universe_s,
+        "companyfacts_s": facts_s,
+        "eod_s": eod_s,
+        "screen_s": screen_s,
+        "per_ticker_avg_s": per_ticker,
+        "extrapolated_421_s": universe_s + per_ticker * 421,
+    }
 
 
 def research_universe(
@@ -76,12 +108,23 @@ def research_universe(
     path = universe_path(DEFAULT_CONFIG)
     if dry_run:
         chosen = _parse_tickers(tickers) or _parse_tickers(ticker)
+        universe_started = time.perf_counter()
+        load_universe(path)
+        universe_s = time.perf_counter() - universe_started
+        screen_started = time.perf_counter()
         result = run_numeric_screen(
             chosen,
             _live_provider,
             config=DEFAULT_CONFIG,
         )
-        typer.echo(format_dry_run(result, source=_screen_source()))
+        screen_s = time.perf_counter() - screen_started
+        typer.echo(
+            format_dry_run(
+                result,
+                source=_screen_source(),
+                timing=_dry_run_timing(result, universe_s=universe_s, screen_s=screen_s),
+            )
+        )
         return
     from cli.main import console
 

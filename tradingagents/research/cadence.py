@@ -11,6 +11,8 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from tradingagents.dataflows.sec_companyfacts import NO_FUNDAMENTALS_REASON
+from tradingagents.research.metrics import load_verified_metrics
 from tradingagents.research.schedules import reprice_fcf_yields
 from tradingagents.research.thesis import ThesisBook
 from tradingagents.research.universe import UniverseRow
@@ -22,6 +24,17 @@ def _threshold(config: dict | None) -> float:
     if "buy_fcf_yield_threshold" in daily:
         return float(daily["buy_fcf_yield_threshold"])
     return 0.05
+
+
+def verified_metrics_provider(ticker: str) -> dict | None:
+    """Daily reprice provider. Same record as the screen and the memo.
+
+    A name with no companyfacts contributes no yield. yfinance is not called.
+    """
+    record = load_verified_metrics(ticker)
+    if record.get("unavailable") == NO_FUNDAMENTALS_REASON:
+        return {"ticker": ticker, "fcf_yield": None, "unavailable": NO_FUNDAMENTALS_REASON}
+    return record
 
 
 def daily_code_reprice(

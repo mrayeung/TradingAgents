@@ -10,6 +10,14 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **SEC companyfacts plus EODHD prior close.** The numeric screen reads US
+  fundamentals from SEC EDGAR XBRL companyfacts (SBC-adjusted FCF is
+  operating cash flow minus capex minus SBC) and the prior close from the
+  EODHD EOD endpoint. EODHD `/fundamentals` and yfinance fundamentals are
+  not used. A name with no companyfacts is skipped as `no fundamentals source`.
+  The same record is what fact check and the research memo tools read.
+  `research --dry-run` prints elapsed time and a 421-name extrapolation.
+
 - **Universe sector map, EODHD symbols, and a screen dry-run.** The numeric
   screen reads `tab` and `cluster` from `config/universe.csv` and applies
   the financials, utilities, REIT, midstream, and commodities overrides

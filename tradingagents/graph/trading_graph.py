@@ -557,6 +557,15 @@ class TradingAgentsGraph:
             f"asset={asset_type}",
         ])
 
+    def _research_source(self, company_name: str) -> dict:
+        """Verified SEC + EOD record for a research run. Empty on the desk."""
+        from tradingagents.research.flags import terminal_mode
+        from tradingagents.research.metrics import load_verified_metrics
+
+        if terminal_mode(self.config) != "research":
+            return {}
+        return load_verified_metrics(company_name)
+
     def propagate(self, company_name, trade_date, asset_type: str = "stock"):
         """Run the trading agents graph for a company on a specific date.
 
@@ -695,6 +704,7 @@ class TradingAgentsGraph:
             asset_type=asset_type,
             past_context=past_context,
             instrument_context=instrument_context,
+            source_fundamentals=self._research_source(company_name),
         )
         # Pass the graph's callbacks so tool-execution stats are tracked, mirroring
         # the CLI streaming path (LLM stats come via the LLM constructor callbacks).
@@ -735,6 +745,7 @@ class TradingAgentsGraph:
             asset_type=asset_type,
             past_context=past_context,
             instrument_context=instrument_context,
+            source_fundamentals=self._research_source(company_name),
         )
         args = self.propagator.get_graph_args()
 

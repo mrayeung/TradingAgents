@@ -1,24 +1,16 @@
-"""EODHD fundamentals for the numeric screen.
+"""EODHD end-of-day prices for the research screen.
 
-The screen needs three figures, all derived from the fundamentals payload
-(no LLM):
-
-* SBC-adjusted free cash flow = free cash flow − stock-based compensation.
-  Reported free cash flow adds back non-cash SBC, so the subtraction is
-  required. FCF yield (that figure / market cap) is for ranking only.
-* FCF conversion = SBC-adjusted free cash flow / net income.
-* ROIC = NOPAT / invested capital, with NOPAT = operating income × (1 − tax rate)
-  and invested capital = equity + debt − cash.
-* Net debt / EBITDA from the balance sheet and income statement.
-
-``parse_fundamentals`` is pure and is what the tests call. ``fetch_fundamentals``
-is the HTTP client and is not used unless a provider asks for the network.
+Fundamentals come from SEC EDGAR companyfacts, not from EODHD. This module
+normalizes symbols and reads the EOD prior close. ``/fundamentals`` is not
+called. ``parse_fundamentals`` remains for callers that already hold an
+EODHD-shaped document; the live research path does not fetch one.
 """
 
 from __future__ import annotations
 
 import os
 import re
+from datetime import date, timedelta
 from typing import Any
 
 import requests
@@ -53,6 +45,15 @@ def normalize_eodhd_symbol(ticker: str) -> str:
             return f"{head}-{tail}.US"
         return symbol
     return f"{symbol}.US"
+
+
+def is_foreign_listing(ticker: str) -> bool:
+    """True when the symbol already names an exchange other than the US."""
+    symbol = (ticker or "").strip().upper()
+    if "." not in symbol:
+        return False
+    tail = symbol.rpartition(".")[2]
+    return tail in _EXCHANGE_SUFFIXES and tail != "US"
 
 
 def _num(value: Any) -> float | None:
@@ -207,24 +208,55 @@ def parse_fundamentals(payload: dict | None) -> dict[str, Any]:
     }
 
 
-def fetch_fundamentals(
+def fetch_prior_close(
     ticker: str,
     api_token: str | None = None,
     *,
     base_url: str = "https://eodhd.com/api",
     timeout: float = 30.0,
     session: requests.Session | None = None,
-) -> dict:
-    """GET ``/fundamentals/{SYMBOL}``. See ``normalize_eodhd_symbol``."""
+) -> float | None:
+    """Latest completed EOD close. Returns None when ``EODHD_API_KEY`` is unset.
+
+    The request is ``/eod/{SYMBOL}``. The fundamentals endpoint is not used.
+    """
     token = api_token or os.environ.get("EODHD_API_KEY") or ""
     if not token:
-        raise RuntimeError("EODHD_API_KEY is not set")
+        return None
     symbol = normalize_eodhd_symbol(ticker)
-    url = f"{base_url.rstrip('/')}/fundamentals/{symbol}"
+    url = f"{base_url.rstrip('/')}/eod/{symbol}"
+    end = date.today()
+    start = end - timedelta(days=14)
     client = session or requests
-    response = client.get(url, params={"api_token": token, "fmt": "json"}, timeout=timeout)
+    response = client.get(
+        url,
+        params={
+            "api_token": token,
+            "fmt": "json",
+            "period": "d",
+            "order": "d",
+            "from": start.isoformat(),
+            "to": end.isoformat(),
+        },
+        timeout=timeout,
+    )
     response.raise_for_status()
     body = response.json()
-    if not isinstance(body, dict):
-        raise RuntimeError(f"EODHD returned a non-object payload for {symbol}")
-    return body
+    rows = body if isinstance(body, list) else []
+    today = end.isoformat()
+    chosen = None
+    for row in rows:
+        if not isinstance(row, dict) or row.get("close") is None:
+            continue
+        if row.get("date") == today:
+            continue
+        chosen = row
+        break
+    if chosen is None:
+        for row in rows:
+            if isinstance(row, dict) and row.get("close") is not None:
+                chosen = row
+                break
+    if chosen is None:
+        return None
+    return float(chosen["close"])

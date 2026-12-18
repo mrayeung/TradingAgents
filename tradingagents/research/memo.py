@@ -51,4 +51,9 @@ def research_memo_addon(state: dict | None, config: dict | None) -> str:
     parts = [_QUALITY_MEMO]
     if is_catalyst_state(state, config):
         parts.append(_CATALYST_MEMO)
+    source = (state or {}).get("source_fundamentals") or {}
+    if isinstance(source, dict) and source:
+        from tradingagents.research.metrics import format_verified_metrics
+
+        parts.append(format_verified_metrics(source))
     return "\n\n".join(parts)
