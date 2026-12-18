@@ -53,7 +53,7 @@ def format_dry_run(result: ScreenResult, *, source: str, timing: dict | None = N
     lines.append(
         f"passed {len(result.passed)}  failed {len(result.rejected)}  "
         f"data_gap {len(result.data_gap)}  review {len(result.review)}  "
-        f"excluded {len(result.excluded)}"
+        f"excluded {len(result.excluded)}  not_investable {len(result.not_investable)}"
     )
     lines.append("sector counts:")
     counts = sector_outcome_counts(result.all_rows())

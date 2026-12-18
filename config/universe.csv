@@ -320,8 +320,8 @@ NEE,Utilities,Regulated,Watch,1
 SO,Utilities,Regulated,Watch,1
 ETR,Utilities,Regulated,Watch,1
 ENB,Energy,Midstream,Candidate,1
-MPLX,Energy,Midstream,Candidate,1
-ET,Energy,Midstream,Watch,1
+MPLX,Energy,Midstream,Not investable,1
+ET,Energy,Midstream,Not investable,1
 WMB,Energy,Midstream,Candidate,1
 KMI,Energy,Midstream,Watch,1
 LNG,Energy,LNG export,Candidate,1

@@ -74,7 +74,9 @@ def classify_debt_policy(
         return {"kind": "basket2_biotech", "debt_check": False, "zero_debt_allowed": True}
 
     payments = rules.get("payments") or {}
-    if _in(symbol, payments.get("tickers")) or cluster_name == "Payments":
+    reclass = rules.get("financials_reclass") or {}
+    reclassified = _in(symbol, reclass.get("tickers"))
+    if not reclassified and (_in(symbol, payments.get("tickers")) or cluster_name == "Payments"):
         return {
             "kind": "payments",
             "debt_check": True,
@@ -101,6 +103,21 @@ def classify_debt_policy(
                 str(item) for item in (lp.get("valuation_metrics") or ["distribution_yield", "dcf_yield", "ev_to_ebitda"])
             ],
             "distribution_cut_years": int(lp.get("distribution_cut_years", 10)),
+        }
+
+    ccorp = rules.get("midstream_ccorp") or {}
+    if _in(symbol, ccorp.get("tickers")):
+        return {
+            "kind": "midstream_ccorp",
+            "ticker": symbol,
+            "debt_check": True,
+            "zero_debt_allowed": False,
+            "interest_coverage": True,
+            "min_roic": float(ccorp.get("min_roic", 0.07)),
+            "max_nd_ebitda": float(ccorp.get("max_nd_ebitda", 4.5)),
+            "preferred_max_nd_ebitda": float(ccorp.get("preferred_max_nd_ebitda", 4.0)),
+            "min_dcf_coverage": float(ccorp.get("min_dcf_coverage", 1.2)),
+            "mplx_proxy": ccorp.get("mplx_proxy"),
         }
 
     if cluster_name == "Midstream" or tab_name == "Midstream":
@@ -281,16 +298,16 @@ def debt_quality(raw: dict[str, Any], rules: dict[str, Any] | None = None) -> di
 
 def _quality_flags(raw: dict[str, Any], rules: dict[str, Any]) -> dict[str, Any]:
     total = _num(raw.get("total_debt"))
-    prior = _num(raw.get("prior_total_debt"))
+    debt_then = _num(raw.get("total_debt_3y_ago"))
     fcf = _num(raw.get("sbc_adjusted_fcf"))
     if fcf is None:
         fcf = _num(raw.get("fcf"))
-    dividends = _num(raw.get("dividends_paid")) or 0.0
-    buybacks = _num(raw.get("share_buybacks")) or 0.0
+    fcf_3y = _num(raw.get("sbc_adjusted_fcf_3y"))
+    payouts_3y = _num(raw.get("shareholder_payouts_3y"))
     cash = _num(raw.get("cash")) or 0.0
     funded = None
-    if total is not None and prior is not None and fcf is not None:
-        funded = (buybacks + dividends) > fcf and total > prior
+    if total is not None and debt_then is not None and fcf_3y is not None and payouts_3y is not None:
+        funded = payouts_3y > fcf_3y and total > debt_then
 
     current = _num(raw.get("debt_current"))
     year2 = _num(raw.get("debt_due_year2"))
@@ -371,8 +388,38 @@ def _leverage_reason(raw: dict[str, Any], cap: float, *, captive: bool) -> str |
     return None
 
 
+def _is_net_cash(raw: dict[str, Any]) -> bool:
+    net = _num(raw.get("net_debt"))
+    if net is None:
+        total = _num(raw.get("total_debt"))
+        cash = _num(raw.get("cash"))
+        if total is not None and cash is not None:
+            net = total - cash
+    if net is not None:
+        return net <= 0
+    leverage = _num(raw.get("net_debt_to_ebitda"))
+    return leverage is not None and leverage <= 0
+
+
+def _low_debt(raw: dict[str, Any]) -> bool:
+    total = _num(raw.get("total_debt"))
+    assets = _num(raw.get("assets"))
+    if total is None or assets in (None, 0):
+        return False
+    return total / assets < 0.05
+
+
+def _add_memo(flags: dict[str, Any], field: str) -> None:
+    fields = [str(item) for item in (flags.get("memo_required_fields") or [])]
+    if field not in fields:
+        fields.append(field)
+    flags["memo_required_fields"] = fields
+
+
 def _interest_coverage(raw: dict[str, Any], rules: dict[str, Any]) -> str | None:
     block = rules.get("interest_coverage") or {}
+    if _is_net_cash(raw) or _low_debt(raw):
+        return "N/A"
     ebit = _num(raw.get("operating_income"))
     if ebit is None:
         ebit = _num(raw.get("ebit"))
@@ -473,6 +520,81 @@ def _distribution_cuts(
     return [found[year] for year in sorted(found)]
 
 
+def _self_funding_2y(raw: dict[str, Any]) -> float | None:
+    """Average of OCF - capex - dividends over the last two years."""
+    direct = _num(raw.get("self_funding_2y"))
+    if direct is not None:
+        return direct
+    years = raw.get("self_funding_years")
+    if not isinstance(years, list) or len(years) < 2:
+        return None
+    values: list[float] = []
+    for item in years[-2:]:
+        if not isinstance(item, dict):
+            return None
+        ocf = _num(item.get("ocf"))
+        capex = _num(item.get("capex"))
+        dividends = _num(item.get("dividends_paid")) or 0.0
+        if ocf is None or capex is None:
+            return None
+        values.append(ocf - capex - dividends)
+    return sum(values) / len(values)
+
+
+def _apply_midstream_ccorp(
+    reasons: list[str],
+    raw: dict[str, Any],
+    policy: dict[str, Any],
+) -> tuple[list[str], dict[str, Any]]:
+    """Approved C-corp gate. ROIC floor is 7%. DCF coverage is memo-only."""
+    kept = []
+    for reason in reasons:
+        text = reason.lower()
+        if (
+            text.startswith("roic ")
+            or text.startswith("missing roic")
+            or "ocf_to_dividends" in text
+            or "sbc_adjusted_fcf" in text
+            or "fcf_conversion" in text
+        ):
+            continue
+        kept.append(reason)
+    floor = float(policy.get("min_roic", 0.07))
+    roic = _num(raw.get("roic"))
+    if roic is None:
+        kept.append("missing roic")
+    elif roic < floor:
+        kept.append(f"roic {roic:.4f} is not above {floor:.4f}")
+    cap = float(policy.get("max_nd_ebitda", 4.5))
+    leverage = _leverage_reason(raw, cap, captive=False)
+    kept = _drop_leverage(kept)
+    if leverage:
+        kept.append(leverage)
+    funding = _self_funding_2y(raw)
+    if funding is None:
+        kept.append("missing self_funding_2y")
+    elif funding < 0:
+        kept.append(f"self_funding_2y {funding:.4f} below min 0.0000")
+    coverage = _num(raw.get("dcf_coverage"))
+    memo: list[str] = []
+    if coverage is None:
+        memo.append("dcf_coverage")
+    elif coverage < float(policy.get("min_dcf_coverage", 1.2)):
+        kept.append(f"dcf_coverage {coverage:.4f} below min 1.2000")
+    leverage_now = _num(raw.get("net_debt_to_ebitda"))
+    preferred = float(policy.get("preferred_max_nd_ebitda", 4.0))
+    preferred_hit = leverage_now is not None and leverage_now <= preferred + 1e-12
+    flags = {
+        "midstream_ccorp": True,
+        "mplx_proxy": policy.get("mplx_proxy"),
+        "self_funding_2y": funding,
+        "memo_required_fields": memo,
+        "leverage_preferred": preferred_hit,
+        "leverage_preference_bonus": 0.005 if preferred_hit else 0.0,
+    }
+    return kept, flags
+
+
 def _apply_midstream_lp(
     reasons: list[str],
     raw: dict[str, Any],
@@ -495,18 +617,24 @@ def _apply_midstream_lp(
     growth = _num(raw.get("unit_count_growth"))
     growth_cap = float(policy.get("max_unit_count_growth", 0.02))
     if growth is None:
-        kept.append("missing unit_count_growth")
+        memo_later = True
     elif growth > growth_cap + 1e-12:
         kept.append(f"unit_count_growth {growth:.4f} above max {growth_cap:.4f}")
+        memo_later = False
+    else:
+        memo_later = False
     funding = _num(raw.get("self_funding"))
     floor = float(policy.get("min_self_funding", 0.0))
-    if funding is None:
-        kept.append("missing self_funding")
-    elif funding < floor:
+    funding_missing = funding is None
+    if funding is not None and funding < floor:
         kept.append(f"self_funding {funding:.4f} below min {floor:.4f}")
     coverage = _num(raw.get("dcf_coverage"))
     cover_min = float(policy.get("min_dcf_coverage", 1.2))
     memo = [str(item) for item in (policy.get("memo_required_fields") or [])]
+    if memo_later and "unit_count_growth" not in memo:
+        memo.append("unit_count_growth")
+    if funding_missing and "self_funding" not in memo:
+        memo.append("self_funding")
     if coverage is None:
         if "dcf_coverage" not in memo:
             memo.append("dcf_coverage")
@@ -578,7 +706,11 @@ def enforce_sector_debt(
             updated.append(f"cash_runway {runway:.4f} below min {minimum:.4f} quarters")
         return updated, flags
 
+    ticker = str(policy.get("ticker") or raw.get("ticker") or "").upper()
+    global_zero = (rules.get("verified_zero_debt") or {}).get(ticker)
     allowlist = _allowlisted(policy.get("allowlist"), as_of) if policy.get("allowlist") else False
+    if not allowlist and _allowlisted(global_zero, as_of):
+        allowlist = True
     flags["zero_debt_allowlisted"] = allowlist
     tech_zero = kind == "tech" and (raw.get("debt_assumed_zero") or _reported_zero(raw))
     if allowlist or _reported_zero(raw) or tech_zero:
@@ -596,8 +728,9 @@ def enforce_sector_debt(
     if kind == "utilities_merchant":
         updated = [
             reason for reason in updated
-            if "ffo_to_debt" not in reason
+            if "ffo_to_debt" not in reason and "rate_base_growth" not in reason
         ]
+        flags["rate_base_growth_status"] = "N/A"
         leverage = _leverage_reason(raw, float(policy.get("max_nd_ebitda", 3.0)), captive=False)
         updated = _drop_leverage(updated)
         known_gap = leverage == "missing net_debt_to_ebitda" and not _missing_debt(raw)
@@ -638,13 +771,13 @@ def enforce_sector_debt(
             ratio = _num(raw.get("combined_ratio"))
             growth = _num(raw.get("book_value_growth"))
             if ratio is None:
-                updated.append("missing combined_ratio")
+                _add_memo(flags, "combined_ratio")
             elif ratio > float(block.get("max_combined_ratio", 1.0)):
                 updated.append(
                     f"combined_ratio {ratio:.4f} above max {float(block.get('max_combined_ratio', 1.0)):.4f}"
                 )
             if growth is None:
-                updated.append("missing book_value_growth")
+                _add_memo(flags, "book_value_growth")
             elif growth < float(block.get("min_book_value_growth", 0.0)):
                 updated.append(
                     f"book_value_growth {growth:.4f} below min {float(block.get('min_book_value_growth', 0.0)):.4f}"
@@ -653,9 +786,13 @@ def enforce_sector_debt(
             growth = _num(raw.get("fee_aum_growth"))
             floor = float(block.get("min_fee_aum_growth", 0.0))
             if growth is None:
-                updated.append("missing fee_aum_growth")
+                _add_memo(flags, "fee_aum_growth")
             elif growth < floor:
                 updated.append(f"fee_aum_growth {growth:.4f} below min {floor:.4f}")
+
+    if kind == "midstream_ccorp":
+        updated, ccorp_flags = _apply_midstream_ccorp(updated, raw, policy)
+        flags.update(ccorp_flags)
 
     if kind == "midstream_lp":
         updated, lp_flags = _apply_midstream_lp(updated, raw, policy, rules, as_of)
@@ -665,16 +802,29 @@ def enforce_sector_debt(
         floor = float(policy.get("min_rate_base_growth", 0.05))
         reason = _rate_check(raw, "rate_base_growth", floor)
         updated = [item for item in updated if "rate_base_growth" not in item]
-        if reason:
+        if reason and reason.startswith("missing"):
+            _add_memo(flags, "rate_base_growth")
+        elif reason:
             updated.append(reason)
 
     if policy.get("interest_coverage"):
         coverage = _interest_coverage(raw, rules)
-        if coverage:
+        if coverage == "N/A":
+            flags["interest_coverage"] = "N/A"
+        elif coverage:
             updated.append(coverage)
 
     if kind == "tech":
         flags["debt_rising"] = _debt_rising(raw, rules)
+        if _is_net_cash(raw):
+            updated = [
+                reason for reason in updated
+                if not reason.startswith("net_debt_to_ebitda") and not reason.startswith("missing net_debt")
+            ]
+            flags["net_cash"] = True
+            flags["net_cash_rank_bonus"] = float(
+                policy.get("net_cash_rank_bonus") or rules.get("net_cash_rank_bonus") or 0.0
+            )
 
     if policy.get("debt_check"):
         quality = debt_quality(raw, rules)

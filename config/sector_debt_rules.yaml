@@ -136,11 +136,44 @@ hospitality:
   tickers: [MGM]
   debt_required: true
 
+# Approved C-corp gate. LNG files under LNG export, not the Midstream cluster.
+# MPC is the C-corp proxy for the MPLX partnership. MPC itself is a refiner
+# and is not screened on this gate. ET and MPLX are Not investable (K-1).
+midstream_ccorp:
+  tickers: [WMB, KMI, ENB, LNG]
+  min_roic: 0.07
+  max_nd_ebitda: 4.5
+  preferred_max_nd_ebitda: 4.0
+  min_dcf_coverage: 1.2
+  mplx_proxy: MPC
+
 midstream:
-  # Live gate is unchanged. See the proposal in the header.
-  # C-corps (WMB, KMI, and the rest of the cluster) stay on that gate.
+  # Names that are not in midstream_ccorp or midstream_lp keep the prior
+  # distribution-cover gate. The C-corp proposal above is now the live rule
+  # for WMB, KMI, ENB, and LNG.
   debt_required: true
   keep_current_gate: true
+
+financials_reclass:
+  tickers: [AXP]
+
+verified_zero_debt:
+  CGNX:
+    verified_date: "2026-12-18"
+    reverify_by: "2027-12-18"
+    note: "FY2025 companyfacts has no debt stock tag and no interest expense tag. Cash is about $263m."
+  SDGR:
+    verified_date: "2026-12-18"
+    reverify_by: "2027-12-18"
+    note: "FY2025 companyfacts has no debt stock tag and no interest expense tag."
+  SYM:
+    verified_date: "2026-12-18"
+    reverify_by: "2027-12-18"
+    note: "FY2026 companyfacts has no debt stock tag and no interest expense tag."
+  NXT:
+    verified_date: "2026-12-18"
+    reverify_by: "2027-12-18"
+    note: "LongTermDebtNoncurrent is reported 0. InterestPaidNet for FY2026 is 0."
 
 # Limited partnerships. Not the C-corp gate above.
 midstream_lp:

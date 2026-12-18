@@ -10,6 +10,12 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Not investable names and the midstream C-corp gate.** `ET` and `MPLX`
+  are `Not investable` in the universe and stay out of pass, fail, and the
+  data-gap rate. `WMB`, `KMI`, `ENB`, and `LNG` use ROIC of at least 7%,
+  net debt/EBITDA of at most 4.5x, and a two-year self-funding average.
+  DCF coverage is memo-only. `MPC` is recorded as the C-corp proxy for `MPLX`.
+
 - **Sector debt rules and midstream LPs.** Thresholds live in
   `config/sector_debt_rules.yaml`. Tech may carry zero debt. Other sectors
   treat a missing debt tag as a data gap unless the filing reports zero or

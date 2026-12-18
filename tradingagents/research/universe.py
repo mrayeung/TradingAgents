@@ -138,6 +138,10 @@ class UniverseRow:
         """
         return screen_sector_for(self.tab, self.cluster)
 
+    def is_not_investable(self) -> bool:
+        """Sheet status ``Not investable`` stays out of pass, fail, and data gaps."""
+        return self.status.strip().lower() == "not investable"
+
     def is_royalty_name(self) -> bool:
         """Commodities royalty / stream clusters pass the price-taker rule."""
         return is_royalty_cluster(self.cluster)

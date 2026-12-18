@@ -29,6 +29,7 @@ _CAPEX = (
 _SBC = (
     "ShareBasedCompensation",
     "AllocatedShareBasedCompensationExpense",
+    "AdjustmentsForSharebasedPayments",
 )
 _OP_INCOME = ("OperatingIncomeLoss",)
 _DA = (
@@ -87,12 +88,20 @@ _FINANCE_LEASE_CURRENT = ("FinanceLeaseLiabilityCurrent",)
 _OPERATING_LEASE = ("OperatingLeaseLiability",)
 _OPERATING_LEASE_NONCURRENT = ("OperatingLeaseLiabilityNoncurrent",)
 _OPERATING_LEASE_CURRENT = ("OperatingLeaseLiabilityCurrent",)
-_INTEREST = (
+# True interest-expense tags win over a net or cash-paid figure. Inside
+# each group the newest annual period wins, so a tag that stopped in an
+# older year does not hide a later tag.
+_INTEREST_EXPENSE = (
     "InterestExpense",
     "InterestExpenseDebt",
     "InterestExpenseNonoperating",
     "InterestExpenseBorrowings",
 )
+_INTEREST_FALLBACK = (
+    "InterestPaidNet",
+    "InterestIncomeExpenseNonoperatingNet",
+)
+_INTEREST = _INTEREST_EXPENSE + _INTEREST_FALLBACK
 _REVENUE = (
     "RevenueFromContractWithCustomerExcludingAssessedTax",
     "Revenues",
@@ -157,8 +166,12 @@ _IFRS_TO_GAAP = {
     "CashFlowsFromUsedInOperatingActivities": "NetCashProvidedByUsedInOperatingActivities",
     "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities": "PaymentsToAcquirePropertyPlantAndEquipment",
     "ExpenseFromSharebasedPaymentTransactionsWithEmployees": "ShareBasedCompensation",
-    "ProfitLossFromOperatingActivities": "OperatingIncomeLoss",
+    "AdjustmentsForSharebasedPayments": "ShareBasedCompensation",
+    "AdjustmentsForDepreciationAndAmortisationExpense": "DepreciationDepletionAndAmortization",
     "DepreciationAndAmortisationExpense": "DepreciationDepletionAndAmortization",
+    "DepreciationExpense": "Depreciation",
+    "InterestExpenseOnBorrowings": "InterestExpenseBorrowings",
+    "ProfitLossFromOperatingActivities": "OperatingIncomeLoss",
     "IncomeTaxExpenseContinuingOperations": "IncomeTaxExpenseBenefit",
     "ProfitLossBeforeTax": "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
     "ProfitLoss": "NetIncomeLoss",
@@ -185,21 +198,50 @@ _IFRS_TO_GAAP = {
 }
 
 
+def _latest_annual_end(node: Any) -> str:
+    """Newest annual period end on one companyfacts concept, or ''."""
+    if not isinstance(node, dict):
+        return ""
+    units = node.get("units")
+    if not isinstance(units, dict):
+        return ""
+    best = ""
+    for rows in units.values():
+        if not isinstance(rows, list):
+            continue
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("form") or "") not in _ANNUAL_FORMS:
+                continue
+            end = str(item.get("end") or "")[:10]
+            if end > best:
+                best = end
+    return best
+
+
 def _gaap(payload: dict) -> dict:
+    """US-GAAP facts, with a newer IFRS concept winning tag by tag.
+
+    A 20-F that still carries a stale us-gaap block must not hide the
+    current IFRS operating cash flow, capex, or share-based payment tag.
+    """
     facts = payload.get("facts") if isinstance(payload, dict) else None
     if not isinstance(facts, dict):
         return {}
     gaap = facts.get("us-gaap") or {}
-    if isinstance(gaap, dict) and gaap:
-        return gaap
+    merged = dict(gaap) if isinstance(gaap, dict) else {}
     ifrs = facts.get("ifrs-full") or {}
     if not isinstance(ifrs, dict) or not ifrs:
-        return {}
-    mapped = {}
+        return merged
     for source, target in _IFRS_TO_GAAP.items():
-        if source in ifrs and target not in mapped:
-            mapped[target] = ifrs[source]
-    return mapped
+        incoming = ifrs.get(source)
+        if incoming is None:
+            continue
+        current = merged.get(target)
+        if current is None or _latest_annual_end(incoming) > _latest_annual_end(current):
+            merged[target] = incoming
+    return merged
 
 
 def _series(gaap: dict, tag: str, unit: str) -> list[dict]:
@@ -299,6 +341,21 @@ def _winning_points(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool)
     return best
 
 
+def _preferred_points(
+    gaap: dict,
+    groups: tuple[tuple[str, ...], ...],
+    *,
+    unit: str,
+    flow: bool,
+) -> list[tuple[str, float]]:
+    """First group that has an annual series. Newest tag wins inside the group."""
+    for tags in groups:
+        points = _winning_points(gaap, tags, unit=unit, flow=flow)
+        if points:
+            return points
+    return []
+
+
 def _latest_value(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool) -> tuple[float | None, str | None]:
     points = _winning_points(gaap, tags, unit=unit, flow=flow)
     if not points:
@@ -342,6 +399,59 @@ def _cagr_3y(points: list[tuple[str, float]]) -> float | None:
     return (end_v / start_v) ** (1.0 / 3.0) - 1.0
 
 
+def _diluted_eps_growth(points: list[tuple[str, float]]) -> float | None:
+    """Three-year diluted-EPS growth. A negative base year uses the next positive print.
+
+    When the filing has no usable three-year pair, the latest two annual
+    diluted EPS observations are annualized instead of leaving the metric blank.
+    """
+    cagr = _cagr_3y(points)
+    if cagr is not None:
+        return cagr
+    if len(points) < 2:
+        return None
+    end_s, end_v = points[-1]
+    try:
+        end_year = int(end_s[:4])
+    except ValueError:
+        return None
+    target = end_year - 3
+    start_v = None
+    start_year = None
+    for stamp, value in points:
+        try:
+            year = int(stamp[:4])
+        except ValueError:
+            continue
+        if year < target or year >= end_year or value <= 0:
+            continue
+        start_v = value
+        start_year = year
+        break
+    if start_v and end_v > 0 and start_year is not None:
+        years = end_year - start_year
+        if years > 0:
+            return (end_v / start_v) ** (1.0 / years) - 1.0
+    prev_s, prev_v = points[-2]
+    if prev_v == 0:
+        return None
+    try:
+        gap = max(end_year - int(prev_s[:4]), 1)
+    except ValueError:
+        gap = 1
+    if prev_v > 0 and end_v > 0:
+        return (end_v / prev_v) ** (1.0 / gap) - 1.0
+    return (end_v - prev_v) / abs(prev_v)
+
+
+def _by_year(points: list[tuple[str, float]], *, absolute: bool = False) -> dict[str, float]:
+    values: dict[str, float] = {}
+    for stamp, value in points:
+        amount = abs(value) if absolute else value
+        values[stamp[:4]] = amount
+    return values
+
+
 def _aligned(points: list[tuple[str, float]]) -> dict[str, float]:
     return dict(points)
 
@@ -374,6 +484,20 @@ def _subtract_months(day: date, months: int) -> date:
         year -= 1
     last = calendar.monthrange(year, month)[1]
     return date(year, month, min(day.day, last))
+
+
+def _interest_component(gaap: dict, money: str) -> dict[str, Any]:
+    """Expense tags first. Net and cash-paid interest are fallbacks only."""
+    points = _preferred_points(
+        gaap,
+        (_INTEREST_EXPENSE, _INTEREST_FALLBACK),
+        unit=money,
+        flow=True,
+    )
+    if not points:
+        return {"value": None, "period": None}
+    end, value = points[-1]
+    return {"value": abs(float(value)), "period": end}
 
 
 def _component(
@@ -419,7 +543,7 @@ def debt_components(gaap: dict, money: str) -> dict[str, dict[str, Any]]:
         "operating_lease_current": _component(
             gaap, _OPERATING_LEASE_CURRENT, unit=money, flow=False
         ),
-        "interest_expense": _component(gaap, _INTEREST, unit=money, flow=True, absolute=True),
+        "interest_expense": _interest_component(gaap, money),
         "assets": _component(gaap, _ASSETS, unit=money, flow=False),
         "equity": _component(gaap, _EQUITY, unit=money, flow=False),
         "cash": _component(gaap, _CASH, unit=money, flow=False),
@@ -637,6 +761,7 @@ def apply_debt_policy(record: dict[str, Any], as_of: date | str | None = None) -
     anchor = _anchor_period(components, cutoff)
     assumed_zero = False
     unresolved = False
+    explicit_zero_debt = False
     interest, interest_period = _piece(components.get("interest_expense"), cutoff)
     if financial is None and day is not None and anchor is not None:
         historical = _assemble_total_debt(components, None)["total_debt"]
@@ -648,7 +773,13 @@ def apply_debt_policy(record: dict[str, Any], as_of: date | str | None = None) -
             small_history = float(historical) / float(assets_now) < 0.05
         else:
             small_history = False
-        if no_interest and small_history:
+        explicit_zero = no_interest and (historical is None or historical == 0)
+        if explicit_zero:
+            financial = 0.0
+            assumed_zero = False
+            explicit_zero_debt = True
+            debt_period = anchor
+        elif no_interest and small_history:
             financial = 0.0
             assumed_zero = True
             debt_period = anchor
@@ -674,6 +805,7 @@ def apply_debt_policy(record: dict[str, Any], as_of: date | str | None = None) -
     updated["total_debt"] = total
     updated["debt"] = total
     updated["debt_assumed_zero"] = assumed_zero
+    updated["explicit_zero_debt"] = explicit_zero_debt or (financial == 0 and not assumed_zero)
     updated["debt_unresolved"] = unresolved
     updated["operating_leases_included_in_debt"] = lease_added > 0
     updated["operating_lease_liability"] = lease_added if lease_added else None
@@ -807,6 +939,21 @@ def parse_companyfacts(
 
     operating_income, oi_end = take(_OP_INCOME, unit=money, flow=True)
     depreciation, da_end = take(_DA, unit=money, flow=True)
+    pretax_for_ebit, pretax_for_ebit_end = take(_PRETAX, unit=money, flow=True)
+    interest_points = _preferred_points(
+        gaap,
+        (_INTEREST_EXPENSE, _INTEREST_FALLBACK),
+        unit=money,
+        flow=True,
+    )
+    interest_for_ebit = abs(interest_points[-1][1]) if interest_points else None
+    interest_for_ebit_end = interest_points[-1][0] if interest_points else None
+    ebit_fallback = False
+    if operating_income is None and pretax_for_ebit is not None and interest_for_ebit is not None:
+        operating_income = float(pretax_for_ebit) + float(interest_for_ebit)
+        dated = [end for end in (pretax_for_ebit_end, interest_for_ebit_end) if end]
+        oi_end = max(dated) if dated else oi_end
+        ebit_fallback = True
     operating_income = keep("operating_income", operating_income, oi_end)
     depreciation = keep("depreciation", depreciation, da_end)
     ebitda = None
@@ -824,8 +971,10 @@ def parse_companyfacts(
 
     equity, equity_end = take(_EQUITY, unit=money, flow=False)
     cash, cash_end = take(_CASH, unit=money, flow=False)
+    assets, assets_end = take(_ASSETS, unit=money, flow=False)
     equity = keep("equity", equity, equity_end)
     cash = keep("cash", cash, cash_end)
+    assets = keep("assets", assets, assets_end)
     if cash is None:
         cash = 0.0
     # Composite debt, ROIC, and the interest-rate check are applied once the
@@ -870,7 +1019,7 @@ def parse_companyfacts(
     eps_series = _annual_points(gaap, _EPS, unit=f"{money}/shares", flow=True)
     eps = eps_series[-1][1] if eps_series else None
     # Utilities gate: 3-year CAGR of diluted EPS, not a one-year change.
-    eps_growth = _cagr_3y(eps_series)
+    eps_growth = _diluted_eps_growth(eps_series)
     ppe_series = _annual_points(gaap, _PPE, unit=money, flow=False)
     rate_base_growth = _cagr_3y(ppe_series)
 
@@ -980,6 +1129,47 @@ def parse_companyfacts(
         flow=False,
     )
     unit_count_growth = _yoy(unit_points)
+    ocf_years = _by_year(_annual_points(gaap, _OCF, unit=money, flow=True))
+    capex_years = _by_year(_annual_points(gaap, _CAPEX, unit=money, flow=True), absolute=True)
+    sbc_years = _by_year(_annual_points(gaap, _SBC, unit=money, flow=True), absolute=True)
+    buyback_years = _by_year(
+        _annual_points(
+            gaap,
+            ("PaymentsForRepurchaseOfCommonStock", "PaymentsForRepurchaseOfEquity"),
+            unit=money,
+            flow=True,
+        ),
+        absolute=True,
+    )
+    dividend_years = _by_year(_annual_points(gaap, _DIVIDENDS, unit=money, flow=True), absolute=True)
+    fcf_years = sorted(set(ocf_years) & set(capex_years) & set(sbc_years))
+    sbc_adjusted_fcf_3y = None
+    shareholder_payouts_3y = None
+    if len(fcf_years) >= 3:
+        window = fcf_years[-3:]
+        sbc_adjusted_fcf_3y = sum(
+            ocf_years[year] - capex_years[year] - sbc_years[year] for year in window
+        )
+        shareholder_payouts_3y = sum(
+            buyback_years.get(year, 0.0) + dividend_years.get(year, 0.0) for year in window
+        )
+    self_funding_2y = None
+    funding_years = sorted(set(ocf_years) & set(capex_years))
+    if len(funding_years) >= 2:
+        window = funding_years[-2:]
+        self_funding_2y = sum(
+            ocf_years[year] - capex_years[year] - dividend_years.get(year, 0.0)
+            for year in window
+        ) / 2.0
+    total_debt_3y_ago = None
+    if debt_stock:
+        try:
+            target_year = str(int(debt_stock[-1][0][:4]) - 3)
+        except ValueError:
+            target_year = ""
+        for stamp, value in debt_stock:
+            if stamp[:4] == target_year:
+                total_debt_3y_ago = value
 
     sources: dict[str, str] = {}
     for key, value in (
@@ -1006,10 +1196,12 @@ def parse_companyfacts(
         "fcf_yield": fcf_yield,
         "net_income": net_income,
         "operating_income": operating_income,
+        "ebit_fallback": ebit_fallback,
         "ebitda": ebitda,
         "equity": equity,
         "tangible_book": tangible_book,
         "cash": cash,
+        "assets": assets,
         "tax_rate": tax_rate,
         "debt_components": components,
         "diluted_shares": shares,
@@ -1037,6 +1229,10 @@ def parse_companyfacts(
         "loan_growth_yoy": loan_growth_yoy,
         "deposit_growth_yoy": deposit_growth_yoy,
         "prior_total_debt": prior_total_debt,
+        "total_debt_3y_ago": total_debt_3y_ago,
+        "sbc_adjusted_fcf_3y": sbc_adjusted_fcf_3y,
+        "shareholder_payouts_3y": shareholder_payouts_3y,
+        "self_funding_2y": self_funding_2y,
         "debt_current": debt_current,
         "debt_due_year2": debt_due_year2,
         "share_buybacks": share_buybacks,

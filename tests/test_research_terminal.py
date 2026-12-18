@@ -1152,7 +1152,7 @@ class TestUniverseSectorMap:
                     "net_debt_to_ebitda": 6.4,
                 }
             if ticker == "WMB":
-                return {**_good(leverage=4.0), "ocf_to_dividends": 1.8}
+                return {**_good(leverage=4.0), "self_funding_2y": 1.0}
             return _good()
 
         result = run_numeric_screen(
@@ -1518,14 +1518,13 @@ class TestScreenOutcomesAndProxies:
 
         covered = run_numeric_screen(
             ["WMB"],
-            lambda ticker: {**_good(leverage=4.0), "ocf_to_dividends": 1.2},
+            lambda ticker: {**_good(leverage=4.0), "self_funding_2y": -1.0},
             sectors={"WMB": "midstream"},
             config=_cfg(),
             as_of="2026-01-01",
         )
         assert covered.rejected[0].outcome == "fail"
-        assert "ocf_to_dividends" in covered.rejected[0].reasons[0]
-        assert "1.5000" in covered.rejected[0].reasons[0]
+        assert "self_funding_2y" in covered.rejected[0].reasons[0]
 
 
 @pytest.mark.unit
@@ -2047,8 +2046,7 @@ class TestDebtCet1AndProxyReview:
             ["WMB"],
             lambda ticker: {
                 **_good(leverage=4.0),
-                "ocf_to_dividends": 1.49,
-                "sources": {"ocf_to_dividends": PROXY_SOURCE},
+                "self_funding_2y": -1.0,
             },
             sectors={"WMB": "midstream"},
             config=_cfg(),
@@ -2118,15 +2116,16 @@ class TestDebtTagsLeasesAndUtilityFFO:
 
         screened = run_numeric_screen(
             ["WMB"],
-            lambda ticker: parsed,
+            lambda ticker: {**parsed, "self_funding_2y": 10.0},
             config=_cfg(),
             as_of="2026-06-01",
         )
-        assert screened.passed == []
+        assert screened.rejected == []
         assert screened.data_gap == []
-        assert screened.rejected[0].outcome == "fail"
-        assert any("roic" in reason for reason in screened.rejected[0].reasons)
-        assert screened.rejected[0].extra["debt_assumed_zero"] is False
+        row = screened.all_rows()[0]
+        assert row.extra["debt_assumed_zero"] is False
+        assert row.extra["midstream_ccorp"] is True
+        assert not any("0.1000" in reason for reason in row.reasons)
 
         without_tag = parse_companyfacts(
             _healthy_facts(
@@ -2511,6 +2510,9 @@ class TestSectorDebtRules:
 
         funded = debt_quality({
             "total_debt": 120.0,
+            "total_debt_3y_ago": 50.0,
+            "sbc_adjusted_fcf_3y": 30.0,
+            "shareholder_payouts_3y": 90.0,
             "prior_total_debt": 80.0,
             "sbc_adjusted_fcf": 20.0,
             "share_buybacks": 30.0,
@@ -2527,6 +2529,9 @@ class TestSectorDebtRules:
 
         quiet = debt_quality({
             "total_debt": 80.0,
+            "total_debt_3y_ago": 100.0,
+            "sbc_adjusted_fcf_3y": 100.0,
+            "shareholder_payouts_3y": 10.0,
             "prior_total_debt": 120.0,
             "sbc_adjusted_fcf": 50.0,
             "share_buybacks": 5.0,
@@ -2549,6 +2554,9 @@ class TestSectorDebtRules:
                 share_buybacks=30.0,
                 dividends_paid=10.0,
                 sbc_adjusted_fcf=20.0,
+                sbc_adjusted_fcf_3y=30.0,
+                shareholder_payouts_3y=90.0,
+                total_debt_3y_ago=50.0,
                 prior_total_debt=50.0,
                 cash=5.0,
                 debt_current=80.0,
@@ -2730,13 +2738,19 @@ class TestSectorDebtRules:
     def test_wmb_keeps_the_current_midstream_gate_and_requires_debt(self):
         known = run_numeric_screen(
             ["WMB"],
-            lambda ticker: {**_good(leverage=4.2), "ocf_to_dividends": 1.8, "total_debt": 100.0},
+            lambda ticker: {
+                **_good(leverage=4.2, roic=0.0774),
+                "self_funding_2y": 5.0,
+                "total_debt": 100.0,
+                "interest_expense": 2.0,
+                "operating_income": 20.0,
+            },
             config=_cfg(),
             as_of="2026-12-18",
         )
         assert known.passed[0].outcome == "pass"
+        assert known.passed[0].extra["midstream_ccorp"] is True
         assert known.passed[0].extra.get("midstream_lp") is not True
-        assert known.passed[0].extra.get("account_suitability") != "taxable_only"
 
         missing = run_numeric_screen(
             ["WMB"],
@@ -2770,8 +2784,9 @@ class TestSectorDebtRules:
         by_ticker = {row.ticker: row for row in passing.all_rows()}
         for ticker in ("ET", "MPLX"):
             row = by_ticker[ticker]
-            assert row.outcome == "pass"
+            assert row.outcome == "not_investable"
             assert row.sector == "midstream"
+            assert row.extra["universe_status"] == "Not investable"
             assert row.extra["account_suitability"] == "taxable_only"
             assert row.extra["account_suitability_reason"] == "K-1 / UBTI"
             assert row.extra["no_pe"] is True
@@ -2801,10 +2816,13 @@ class TestSectorDebtRules:
             as_of="2026-12-18",
         )
         failed = {row.ticker: row for row in failing.all_rows()}
-        assert failed["ET"].outcome == "fail"
+        assert failed["ET"].outcome == "not_investable"
+        assert failing.data_gap == []
+        assert failing.passed == []
+        assert failing.rejected == []
         assert "4.0000" in " ".join(failed["ET"].reasons)
         assert "4.5000" not in " ".join(failed["ET"].reasons)
-        assert failed["MPLX"].outcome == "fail"
+        assert failed["MPLX"].outcome == "not_investable"
         assert any("unit_count_growth" in reason for reason in failed["MPLX"].reasons)
         assert any("self_funding" in reason for reason in failed["MPLX"].reasons)
         assert any("dcf_coverage" in reason for reason in failed["MPLX"].reasons)
@@ -2821,6 +2839,63 @@ class TestSectorDebtRules:
             config=_cfg(),
             as_of="2026-12-18",
         )
-        assert cut.passed[0].extra["distribution_cut"] is True
-        assert cut.passed[0].extra["distribution_cuts"][0]["source"] == "distribution_per_unit"
+        assert cut.not_investable[0].extra["distribution_cut"] is True
+        assert cut.not_investable[0].extra["distribution_cuts"][0]["source"] == "distribution_per_unit"
+
+    def test_not_investable_status_is_outside_pass_fail_and_data_gap(self):
+        from tradingagents.research.universe import UniverseRow, load_universe, universe_path
+
+        rows = {row.ticker: row for row in load_universe(universe_path(_cfg()))}
+        assert rows["ET"].status == "Not investable"
+        assert rows["MPLX"].status == "Not investable"
+        assert rows["ET"].is_not_investable()
+        assert UniverseRow("ZZZ", "Energy", "Midstream", "not investable", "1").is_not_investable()
+
+        screened = run_numeric_screen(
+            ["ET", "MPLX", "WMB"],
+            lambda ticker: {
+                **_good(leverage=9.0 if ticker == "ET" else 4.0, roic=0.02 if ticker == "ET" else 0.18),
+                "self_funding_2y": 1.0,
+            },
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        by_ticker = {row.ticker: row for row in screened.all_rows()}
+        assert by_ticker["ET"].outcome == "not_investable"
+        assert by_ticker["MPLX"].outcome == "not_investable"
+        assert screened.data_gap == []
+        assert "ET" not in screened.survivors
+        assert "MPLX" not in screened.survivors
+        assert by_ticker["ET"] not in screened.rejected
+        assert by_ticker["WMB"].outcome == "pass"
+
+    def test_midstream_ccorps_share_the_seven_percent_roic_gate(self):
+        def provider(ticker: str) -> dict:
+            roic = 0.06 if ticker == "LNG" else 0.0774
+            return {
+                **_good(leverage=4.2, roic=roic),
+                "self_funding_2y": 4.0,
+                "total_debt": 100.0,
+                "cash": 10.0,
+                "interest_expense": 2.0,
+                "operating_income": 20.0,
+                "ebitda": 30.0,
+            }
+
+        screened = run_numeric_screen(
+            ["WMB", "KMI", "ENB", "LNG"],
+            provider,
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        by_ticker = {row.ticker: row for row in screened.all_rows()}
+        for ticker in ("WMB", "KMI", "ENB"):
+            assert by_ticker[ticker].outcome == "pass"
+            assert by_ticker[ticker].extra["midstream_ccorp"] is True
+            assert by_ticker[ticker].extra["mplx_proxy"] == "MPC"
+            assert "dcf_coverage" in by_ticker[ticker].extra["memo_required_fields"]
+            assert not any("missing dcf" in reason for reason in by_ticker[ticker].reasons)
+        assert by_ticker["LNG"].outcome == "fail"
+        assert any("0.0700" in reason for reason in by_ticker["LNG"].reasons)
+        assert by_ticker["LNG"].extra["midstream_ccorp"] is True
 
