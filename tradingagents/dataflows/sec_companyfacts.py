@@ -1,0 +1,1744 @@
+"""SEC EDGAR XBRL companyfacts for the research screen.
+
+US filers are read from ``data.sec.gov`` companyfacts. The screen computes
+SBC-adjusted free cash flow as operating cash flow minus capex minus stock-based
+compensation. There is no EODHD fundamentals call and no yfinance fallback.
+A ticker with no companyfacts (non-US listing or a symbol the SEC map does
+not know) is reported as ``no fundamentals source``.
+"""
+
+from __future__ import annotations
+
+import calendar
+from collections import Counter
+from datetime import date
+from typing import Any
+
+from tradingagents.dataflows.eodhd import is_foreign_listing
+from tradingagents.dataflows.sec_edgar import SECEdgarUnavailableError, _get, _resolve_cik
+
+NO_FUNDAMENTALS_REASON = "no fundamentals source"
+
+_ANNUAL_FORMS = {"10-K", "10-K/A", "20-F", "20-F/A", "40-F", "40-F/A"}
+
+_OCF = (
+    "NetCashProvidedByUsedInOperatingActivities",
+    "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+)
+_CAPEX = (
+    "PaymentsToAcquirePropertyPlantAndEquipment",
+    "PaymentsToAcquireOtherPropertyPlantAndEquipment",
+    "PaymentsForCapitalImprovements",
+    "PaymentsToAcquireProductiveAssets",
+    # Successor used after filers stop reporting PaymentsToAcquireProductiveAssets
+    # (VZ: the productive-assets tag ends in 2018; this one is current).
+    "PaymentsToAcquireOtherProductiveAssets",
+)
+_SBC = (
+    "ShareBasedCompensation",
+    "AllocatedShareBasedCompensationExpense",
+    "AdjustmentsForSharebasedPayments",
+)
+# EmployeeStockOwnershipPlanESOPCompensationExpense is an ESOP line, not
+# aggregate ASC 718 SBC. Verizon's companyfacts still report it ($666m in
+# FY2025) after ShareBasedCompensation stopped in FY2016 ($400m). The only
+# other current line, EmployeeBenefitsAndShareBasedCompensationNoncash
+# ($1.025b in FY2025), mixes benefits with share-based pay. Neither tag is
+# used as generic SBC.
+_OP_INCOME = ("OperatingIncomeLoss",)
+_GROSS_PROFIT = ("GrossProfit",)
+_OPERATING_EXPENSES = ("OperatingExpenses",)
+_COSTS_AND_EXPENSES = ("CostsAndExpenses",)
+_DA = (
+    "DepreciationDepletionAndAmortization",
+    "DepreciationAndAmortization",
+    # Post-ASC 842 successor. WMT's older D&A tags stop in FY2019.
+    "DepreciationAmortizationAndAccretionNet",
+    "Depreciation",
+)
+_TAX = ("IncomeTaxExpenseBenefit",)
+_PRETAX = (
+    "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+    "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
+)
+_NET_INCOME = (
+    "NetIncomeLoss",
+    "ProfitLoss",
+    # Booking's ProfitLoss stops in FY2015. Net income available to common
+    # continues, and it is the figure the latest common FCF years use.
+    "NetIncomeLossAvailableToCommonStockholdersBasic",
+)
+_EQUITY = (
+    "StockholdersEquity",
+    "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+)
+_GOODWILL = ("Goodwill",)
+_INTANGIBLES = (
+    "IntangibleAssetsNetExcludingGoodwill",
+    "FiniteLivedIntangibleAssetsNet",
+)
+_CASH = (
+    "CashAndCashEquivalentsAtCarryingValue",
+    "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+)
+# Current portion is one concept. Short-term borrowings and finance leases
+# are added beside it. Commercial paper is left out so it is not stacked
+# on top of ShortTermBorrowings.
+_LONG_TERM_NONCURRENT = ("LongTermDebtNoncurrent",)
+_LONG_TERM_CURRENT = ("LongTermDebtCurrent", "DebtCurrent")
+_CAPITAL_LEASE_DEBT = ("LongTermDebtAndCapitalLeaseObligations",)
+_CAPITAL_LEASE_DEBT_CURRENT = (
+    "LongTermDebtAndCapitalLeaseObligationsCurrent",
+    "LongTermDebtCurrent",
+    "DebtCurrent",
+)
+# Combined long-term and short-term total. Used only when the split tags
+# are not current, and not added on top of ShortTermBorrowings.
+_COMBINED_DEBT = ("DebtLongtermAndShorttermCombinedAmount",)
+_LONG_TERM_FALLBACK = ("LongTermDebt", "Borrowings")
+# Totals used when the noncurrent split is no longer filed. Each is one
+# stock, not added on top of the current portion.
+_DEBT_AND_CAPITAL_LEASE = (
+    "DebtAndCapitalLeaseObligations",
+    "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
+)
+_DEBT_INSTRUMENT_CARRYING = ("DebtInstrumentCarryingAmount",)
+_SHORT_TERM = ("ShortTermBorrowings", "OtherShortTermBorrowings")
+_CONVERTIBLE_NONCURRENT = (
+    "ConvertibleLongTermNotesPayable",
+    "ConvertibleNotesPayable",
+    "ConvertibleDebtNoncurrent",
+    "ConvertibleDebt",
+)
+_CONVERTIBLE_CURRENT = ("ConvertibleDebtCurrent",)
+_LOANS_PAYABLE = ("LoansPayable",)
+_SENIOR_NOTES = ("SeniorNotes", "SeniorLongTermNotes", "SeniorNotesNoncurrent")
+_NOTES_PAYABLE = ("NotesPayable",)
+# Alnylam-style royalty monetization. It is a financing liability, added
+# beside convertibles rather than treated as operating debt.
+_ROYALTY_FINANCING = ("LiabilityRelatedToSaleOfFutureRoyalties",)
+_FINANCE_LEASE = ("FinanceLeaseLiability",)
+_FINANCE_LEASE_NONCURRENT = ("FinanceLeaseLiabilityNoncurrent",)
+_FINANCE_LEASE_CURRENT = ("FinanceLeaseLiabilityCurrent",)
+_OPERATING_LEASE = ("OperatingLeaseLiability",)
+_OPERATING_LEASE_NONCURRENT = ("OperatingLeaseLiabilityNoncurrent",)
+_OPERATING_LEASE_CURRENT = ("OperatingLeaseLiabilityCurrent",)
+# True interest-expense tags win over a cash-paid figure. Inside each
+# group the newest annual period wins, so a tag that stopped in an older
+# year does not hide a later tag. InterestIncomeExpense*Net is net interest
+# income (or a mix of income and expense), not interest expense.
+_INTEREST_EXPENSE = (
+    "InterestExpense",
+    "InterestExpenseDebt",
+    "InterestExpenseNonoperating",
+    "InterestExpenseBorrowings",
+    "InterestExpenseNet",
+)
+_INTEREST_FALLBACK = ("InterestPaidNet",)
+_INTEREST = _INTEREST_EXPENSE + _INTEREST_FALLBACK
+_REVENUE = (
+    "RevenueFromContractWithCustomerExcludingAssessedTax",
+    "RevenueFromContractWithCustomerIncludingAssessedTax",
+    "Revenues",
+    "SalesRevenueNet",
+    "Revenue",
+)
+
+# SBC-adjusted FCF margin replaces FCF / net income when earnings are not a
+# usable base. The screen pass line is margin >= min_sbc_adjusted_fcf_margin.
+LOW_EARNINGS_REVENUE_RATIO = 0.02
+MIN_SBC_ADJUSTED_FCF_MARGIN = 0.10
+_DILUTED_SHARES = ("WeightedAverageNumberOfDilutedSharesOutstanding",)
+_EPS = ("EarningsPerShareDiluted",)
+_PPE = ("PropertyPlantAndEquipmentNet",)
+_CURRENT_ASSETS = ("AssetsCurrent",)
+_CURRENT_LIABILITIES = ("LiabilitiesCurrent",)
+_GAINS = (
+    "GainLossOnSaleOfProperties",
+    "GainLossOnDispositionOfAssets",
+    "GainLossOnSaleOfPropertyPlantEquipment",
+)
+_DIVIDENDS = (
+    "PaymentsOfDividends",
+    "PaymentsOfDividendsCommonStock",
+    "PaymentsOfOrdinaryDividends",
+)
+_CET1 = (
+    "CommonEquityTier1CapitalRatio",
+    "CommonEquityTierOneCapitalRatio",
+    "BankingRegulationCommonEquityTierOneCapitalRatio",
+)
+_NII = ("InterestIncomeExpenseNet",)
+_ASSETS = ("Assets",)
+_LOANS = (
+    "LoansAndLeasesReceivableNetReportedAmount",
+    "LoansAndLeasesReceivableNetOfDeferredIncome",
+    "FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLoss",
+    "LoansReceivableNet",
+)
+_DEPOSITS = ("Deposits", "DepositsDomestic", "InterestBearingDeposits")
+
+REIT_AFFO_CHECK = (
+    "FFO proxy is net income + real-estate D&A - gains on property sales "
+    "(source=sec_edgar_proxy). The memo must verify this proxy against the "
+    "company's reported AFFO reconciliation."
+)
+PROXY_SOURCE = "sec_edgar_proxy"
+
+
+def sec_lookup_symbol(ticker: str) -> str | None:
+    """SEC ticker, or None when the symbol is an exchange-qualified foreign listing.
+
+    ``BRK.B`` becomes ``BRK-B``. ``ASML.US`` becomes ``ASML``. ``CSU.TO``
+    has no SEC companyfacts lookup.
+    """
+    symbol = (ticker or "").strip().upper()
+    if not symbol or is_foreign_listing(symbol):
+        return None
+    if "." not in symbol:
+        return symbol
+    head, _, tail = symbol.rpartition(".")
+    if tail == "US":
+        return head
+    return f"{head}-{tail}"
+
+
+# Canadian and other foreign private issuers often file IFRS companyfacts.
+_IFRS_TO_GAAP = {
+    "CashFlowsFromUsedInOperatingActivities": "NetCashProvidedByUsedInOperatingActivities",
+    "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities": "PaymentsToAcquirePropertyPlantAndEquipment",
+    "ExpenseFromSharebasedPaymentTransactionsWithEmployees": "ShareBasedCompensation",
+    "AdjustmentsForSharebasedPayments": "ShareBasedCompensation",
+    "AdjustmentsForDepreciationAndAmortisationExpense": "DepreciationDepletionAndAmortization",
+    "DepreciationAndAmortisationExpense": "DepreciationDepletionAndAmortization",
+    "DepreciationExpense": "Depreciation",
+    "InterestExpenseOnBorrowings": "InterestExpenseBorrowings",
+    "ProfitLossFromOperatingActivities": "OperatingIncomeLoss",
+    "IncomeTaxExpenseContinuingOperations": "IncomeTaxExpenseBenefit",
+    "ProfitLossBeforeTax": "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+    "ProfitLoss": "NetIncomeLoss",
+    "Equity": "StockholdersEquity",
+    "LongtermBorrowings": "LongTermDebtNoncurrent",
+    "CurrentPortionOfLongtermBorrowings": "LongTermDebtCurrent",
+    "CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings": "LongTermDebtCurrent",
+    "Borrowings": "Borrowings",
+    "ShorttermBorrowings": "ShortTermBorrowings",
+    "FinanceCosts": "InterestExpense",
+    "InterestExpense": "InterestExpense",
+    "InterestRevenueExpense": "InterestIncomeExpenseNet",
+    "Assets": "Assets",
+    "Goodwill": "Goodwill",
+    "IntangibleAssetsOtherThanGoodwill": "IntangibleAssetsNetExcludingGoodwill",
+    "Revenue": "Revenue",
+    "CashAndCashEquivalents": "CashAndCashEquivalentsAtCarryingValue",
+    "DilutedEarningsLossPerShare": "EarningsPerShareDiluted",
+    "AdjustedWeightedAverageShares": "WeightedAverageNumberOfDilutedSharesOutstanding",
+    "WeightedAverageShares": "WeightedAverageNumberOfDilutedSharesOutstanding",
+    "PropertyPlantAndEquipment": "PropertyPlantAndEquipmentNet",
+    "DividendsPaidClassifiedAsFinancingActivities": "PaymentsOfDividends",
+    "DividendsPaid": "PaymentsOfDividends",
+}
+
+
+_MANUAL_COVERAGE_FORMS = {"20-F", "40-F"}
+
+
+def annual_filer_form(payload: dict | None) -> str | None:
+    """Current annual form: ``10-K``, ``20-F``, or ``40-F``.
+
+    The newest annual period end decides. A 10-K on that date wins over an
+    older 20-F or 40-F, so a filer that moved onto a 10-K stays in the screen.
+    """
+    facts = (payload or {}).get("facts") if isinstance(payload, dict) else None
+    if not isinstance(facts, dict):
+        return None
+    best = ""
+    forms: set[str] = set()
+    for concepts in facts.values():
+        if not isinstance(concepts, dict):
+            continue
+        for node in concepts.values():
+            units = node.get("units") if isinstance(node, dict) else None
+            if not isinstance(units, dict):
+                continue
+            for rows in units.values():
+                if not isinstance(rows, list):
+                    continue
+                for item in rows:
+                    if not isinstance(item, dict):
+                        continue
+                    form = str(item.get("form") or "")
+                    if form not in _ANNUAL_FORMS:
+                        continue
+                    end = str(item.get("end") or "")[:10]
+                    if not end:
+                        continue
+                    if end > best:
+                        best = end
+                        forms = {form}
+                    elif end == best:
+                        forms.add(form)
+    if forms & {"10-K", "10-K/A"}:
+        return "10-K"
+    if forms & {"20-F", "20-F/A"}:
+        return "20-F"
+    if forms & {"40-F", "40-F/A"}:
+        return "40-F"
+    return None
+
+
+def _latest_annual_end(node: Any) -> str:
+    """Newest annual period end on one companyfacts concept, or ''."""
+    if not isinstance(node, dict):
+        return ""
+    units = node.get("units")
+    if not isinstance(units, dict):
+        return ""
+    best = ""
+    for rows in units.values():
+        if not isinstance(rows, list):
+            continue
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("form") or "") not in _ANNUAL_FORMS:
+                continue
+            end = str(item.get("end") or "")[:10]
+            if end > best:
+                best = end
+    return best
+
+
+def _gaap(payload: dict) -> dict:
+    """US-GAAP facts, with a newer IFRS concept winning tag by tag.
+
+    A 20-F that still carries a stale us-gaap block must not hide the
+    current IFRS operating cash flow, capex, or share-based payment tag.
+    """
+    facts = payload.get("facts") if isinstance(payload, dict) else None
+    if not isinstance(facts, dict):
+        return {}
+    gaap = facts.get("us-gaap") or {}
+    merged = dict(gaap) if isinstance(gaap, dict) else {}
+    ifrs = facts.get("ifrs-full") or {}
+    if not isinstance(ifrs, dict) or not ifrs:
+        return merged
+    for source, target in _IFRS_TO_GAAP.items():
+        incoming = ifrs.get(source)
+        if incoming is None:
+            continue
+        current = merged.get(target)
+        if current is None or _latest_annual_end(incoming) > _latest_annual_end(current):
+            merged[target] = incoming
+    return merged
+
+
+def _series(gaap: dict, tag: str, unit: str) -> list[dict]:
+    node = gaap.get(tag) or {}
+    units = node.get("units") if isinstance(node, dict) else None
+    if not isinstance(units, dict):
+        return []
+    rows = units.get(unit) or []
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def _days(item: dict) -> int | None:
+    start, end = item.get("start"), item.get("end")
+    if not start or not end:
+        return None
+    try:
+        return (date.fromisoformat(str(end)[:10]) - date.fromisoformat(str(start)[:10])).days
+    except ValueError:
+        return None
+
+
+def _annual_flows(rows: list[dict]) -> list[dict]:
+    chosen = []
+    for item in rows:
+        if str(item.get("form") or "") not in _ANNUAL_FORMS:
+            continue
+        span = _days(item)
+        if span is None or not 300 <= span <= 380:
+            continue
+        if item.get("val") is None:
+            continue
+        chosen.append(item)
+    return sorted(chosen, key=lambda item: str(item.get("end") or ""))
+
+
+def _annual_instants(rows: list[dict]) -> list[dict]:
+    chosen = []
+    for item in rows:
+        if str(item.get("form") or "") not in _ANNUAL_FORMS:
+            continue
+        if item.get("start") or not item.get("end") or item.get("val") is None:
+            continue
+        chosen.append(item)
+    return sorted(chosen, key=lambda item: str(item.get("end") or ""))
+
+
+def _money_unit(gaap: dict) -> str:
+    """Reporting currency. USD when the filer publishes it, otherwise the majority unit."""
+    counts: Counter[str] = Counter()
+    for tag in (
+        "NetIncomeLoss",
+        "OperatingIncomeLoss",
+        "StockholdersEquity",
+        "NetCashProvidedByUsedInOperatingActivities",
+    ):
+        node = gaap.get(tag) or {}
+        units = node.get("units") if isinstance(node, dict) else None
+        if not isinstance(units, dict):
+            continue
+        for unit, rows in units.items():
+            if unit in {"shares", "pure"} or str(unit).endswith("/shares"):
+                continue
+            counts[unit] += len(rows) if isinstance(rows, list) else 0
+    if "USD" in counts:
+        return "USD"
+    if not counts:
+        return "USD"
+    return counts.most_common(1)[0][0]
+
+
+def _points_for_tag(gaap: dict, tag: str, *, unit: str, flow: bool) -> list[tuple[str, float]]:
+    rows = _annual_flows(_series(gaap, tag, unit)) if flow else _annual_instants(_series(gaap, tag, unit))
+    points: list[tuple[str, float]] = []
+    for row in rows:
+        try:
+            points.append((str(row["end"])[:10], float(row["val"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return points
+
+
+def _winning_points(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool) -> list[tuple[str, float]]:
+    """Series from the candidate tag whose latest annual period is the newest.
+
+    Preference order does not decide this. A FY2015 tag listed first loses to
+    a FY2025 tag listed later.
+    """
+    best_end = ""
+    best: list[tuple[str, float]] = []
+    for tag in tags:
+        points = _points_for_tag(gaap, tag, unit=unit, flow=flow)
+        if not points:
+            continue
+        if points[-1][0] > best_end:
+            best_end = points[-1][0]
+            best = points
+    return best
+
+
+def _preferred_points(
+    gaap: dict,
+    groups: tuple[tuple[str, ...], ...],
+    *,
+    unit: str,
+    flow: bool,
+) -> list[tuple[str, float]]:
+    """First group that has an annual series. Newest tag wins inside the group."""
+    for tags in groups:
+        points = _winning_points(gaap, tags, unit=unit, flow=flow)
+        if points:
+            return points
+    return []
+
+
+def _interest_points(gaap: dict, *, unit: str) -> list[tuple[str, float]]:
+    """Newest interest series. A stale expense tag does not hide later cash interest paid."""
+    expense = _winning_points(gaap, _INTEREST_EXPENSE, unit=unit, flow=True)
+    fallback = _winning_points(gaap, _INTEREST_FALLBACK, unit=unit, flow=True)
+    if expense and fallback and expense[-1][0] < fallback[-1][0]:
+        return fallback
+    return expense or fallback
+
+
+def _latest_value(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool) -> tuple[float | None, str | None]:
+    points = _winning_points(gaap, tags, unit=unit, flow=flow)
+    if not points:
+        return None, None
+    return points[-1][1], points[-1][0]
+
+
+def _annual_points(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool) -> list[tuple[str, float]]:
+    return _winning_points(gaap, tags, unit=unit, flow=flow)
+
+
+def _merged_annual_points(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool) -> list[tuple[str, float]]:
+    """One point per fiscal year. The candidate whose series runs latest wins a year.
+
+    A tag that stops in an old year still fills years the newer tag does not
+    report. Booking's operating-cash-flow tag skips 2011–2015; the continuing
+    operations tag covers those years, and 2023–2025 stay on the newer tag.
+    """
+    ranked: list[tuple[str, list[tuple[str, float]]]] = []
+    for tag in tags:
+        points = _points_for_tag(gaap, tag, unit=unit, flow=flow)
+        if points:
+            ranked.append((points[-1][0], points))
+    ranked.sort()
+    by_year: dict[str, tuple[str, float]] = {}
+    for _latest, points in ranked:
+        for end, value in points:
+            year = end[:4]
+            prev = by_year.get(year)
+            if prev is None or end >= prev[0]:
+                by_year[year] = (end, value)
+    return [by_year[year] for year in sorted(by_year)]
+
+
+def _latest_tagged(
+    gaap: dict,
+    tags: tuple[str, ...],
+    *,
+    unit: str,
+    flow: bool,
+) -> tuple[float | None, str | None, str | None]:
+    best_end = ""
+    best_val: float | None = None
+    best_tag: str | None = None
+    for tag in tags:
+        points = _points_for_tag(gaap, tag, unit=unit, flow=flow)
+        if not points:
+            continue
+        if points[-1][0] > best_end:
+            best_end = points[-1][0]
+            best_val = points[-1][1]
+            best_tag = tag
+    if best_tag is None:
+        return None, None, None
+    return best_val, best_end, best_tag
+
+
+def _yoy(points: list[tuple[str, float]]) -> float | None:
+    if len(points) < 2 or points[-2][1] == 0:
+        return None
+    return (points[-1][1] - points[-2][1]) / abs(points[-2][1])
+
+
+def _two_year_decline(points: list[tuple[str, float]]) -> bool | None:
+    """True when the latest level is below each of the two prior annual levels."""
+    if len(points) < 3:
+        return None
+    older, middle, latest = points[-3][1], points[-2][1], points[-1][1]
+    return latest < middle < older
+
+
+def _cagr_3y(points: list[tuple[str, float]]) -> float | None:
+    """CAGR from the annual observation three fiscal years before the latest."""
+    if len(points) < 2:
+        return None
+    end_s, end_v = points[-1]
+    try:
+        target = int(end_s[:4]) - 3
+    except ValueError:
+        return None
+    start_v = None
+    for stamp, value in points:
+        if stamp[:4] == str(target):
+            start_v = value
+    if start_v is None or start_v <= 0 or end_v <= 0:
+        return None
+    return (end_v / start_v) ** (1.0 / 3.0) - 1.0
+
+
+def _diluted_eps_growth(points: list[tuple[str, float]]) -> float | None:
+    """Three-year diluted-EPS growth. A negative base year uses the next positive print.
+
+    When the filing has no usable three-year pair, the latest two annual
+    diluted EPS observations are annualized instead of leaving the metric blank.
+    """
+    cagr = _cagr_3y(points)
+    if cagr is not None:
+        return cagr
+    if len(points) < 2:
+        return None
+    end_s, end_v = points[-1]
+    try:
+        end_year = int(end_s[:4])
+    except ValueError:
+        return None
+    target = end_year - 3
+    start_v = None
+    start_year = None
+    for stamp, value in points:
+        try:
+            year = int(stamp[:4])
+        except ValueError:
+            continue
+        if year < target or year >= end_year or value <= 0:
+            continue
+        start_v = value
+        start_year = year
+        break
+    if start_v and end_v > 0 and start_year is not None:
+        years = end_year - start_year
+        if years > 0:
+            return (end_v / start_v) ** (1.0 / years) - 1.0
+    prev_s, prev_v = points[-2]
+    if prev_v == 0:
+        return None
+    try:
+        gap = max(end_year - int(prev_s[:4]), 1)
+    except ValueError:
+        gap = 1
+    if prev_v > 0 and end_v > 0:
+        return (end_v / prev_v) ** (1.0 / gap) - 1.0
+    return (end_v - prev_v) / abs(prev_v)
+
+
+def _by_year(points: list[tuple[str, float]], *, absolute: bool = False) -> dict[str, float]:
+    values: dict[str, float] = {}
+    for stamp, value in points:
+        amount = abs(value) if absolute else value
+        values[stamp[:4]] = amount
+    return values
+
+
+def _aligned(points: list[tuple[str, float]]) -> dict[str, float]:
+    return dict(points)
+
+
+def _stamp(periods: dict[str, str], name: str, *ends: str | None) -> None:
+    dated = [end for end in ends if end]
+    if dated:
+        periods[name] = min(dated)
+
+
+def _spend(value: float | None) -> float | None:
+    """XBRL payment and SBC tags are positive amounts. Subtract that magnitude."""
+    if value is None:
+        return None
+    return abs(float(value))
+
+
+def _coerce_day(value: date | str | None) -> date | None:
+    if value is None:
+        return None
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value)[:10])
+
+
+def _subtract_months(day: date, months: int) -> date:
+    year, month = day.year, day.month - months
+    while month <= 0:
+        month += 12
+        year -= 1
+    last = calendar.monthrange(year, month)[1]
+    return date(year, month, min(day.day, last))
+
+
+def _interest_component(gaap: dict, money: str) -> dict[str, Any]:
+    """Expense tags first, unless cash interest paid is from a later year."""
+    points = _interest_points(gaap, unit=money)
+    if not points:
+        return {"value": None, "period": None, "tag": None}
+    end, value = points[-1]
+    _expense_val, expense_end, expense_tag = _latest_tagged(
+        gaap, _INTEREST_EXPENSE, unit=money, flow=True
+    )
+    _paid_val, paid_end, paid_tag = _latest_tagged(
+        gaap, _INTEREST_FALLBACK, unit=money, flow=True
+    )
+    tag = expense_tag
+    if paid_end and (not expense_end or paid_end > expense_end):
+        tag = paid_tag
+    return {"value": abs(float(value)), "period": end, "tag": tag}
+
+
+def _component(
+    gaap: dict,
+    tags: tuple[str, ...],
+    *,
+    unit: str,
+    flow: bool,
+    absolute: bool = False,
+) -> dict[str, Any]:
+    value, end, tag = _latest_tagged(gaap, tags, unit=unit, flow=flow)
+    if value is not None and absolute:
+        value = abs(float(value))
+    return {"value": value, "period": end, "tag": tag}
+
+
+def debt_components(gaap: dict, money: str) -> dict[str, dict[str, Any]]:
+    """Latest annual observation for each total-debt ingredient."""
+    return {
+        "long_term_noncurrent": _component(gaap, _LONG_TERM_NONCURRENT, unit=money, flow=False),
+        "long_term_current": _component(gaap, _LONG_TERM_CURRENT, unit=money, flow=False),
+        "capital_lease_debt": _component(gaap, _CAPITAL_LEASE_DEBT, unit=money, flow=False),
+        "capital_lease_debt_current": _component(
+            gaap, _CAPITAL_LEASE_DEBT_CURRENT, unit=money, flow=False
+        ),
+        "combined_debt": _component(gaap, _COMBINED_DEBT, unit=money, flow=False),
+        "long_term_fallback": _component(gaap, _LONG_TERM_FALLBACK, unit=money, flow=False),
+        "debt_and_capital_lease": _component(gaap, _DEBT_AND_CAPITAL_LEASE, unit=money, flow=False),
+        "debt_instrument_carrying": _component(
+            gaap, _DEBT_INSTRUMENT_CARRYING, unit=money, flow=False
+        ),
+        "short_term_borrowings": _component(gaap, _SHORT_TERM, unit=money, flow=False),
+        "convertible_noncurrent": _component(gaap, _CONVERTIBLE_NONCURRENT, unit=money, flow=False),
+        "convertible_current": _component(gaap, _CONVERTIBLE_CURRENT, unit=money, flow=False),
+        "loans_payable": _component(gaap, _LOANS_PAYABLE, unit=money, flow=False),
+        "senior_notes": _component(gaap, _SENIOR_NOTES, unit=money, flow=False),
+        "notes_payable": _component(gaap, _NOTES_PAYABLE, unit=money, flow=False),
+        "royalty_financing": _component(gaap, _ROYALTY_FINANCING, unit=money, flow=False),
+        "finance_lease": _component(gaap, _FINANCE_LEASE, unit=money, flow=False),
+        "finance_lease_noncurrent": _component(
+            gaap, _FINANCE_LEASE_NONCURRENT, unit=money, flow=False
+        ),
+        "finance_lease_current": _component(gaap, _FINANCE_LEASE_CURRENT, unit=money, flow=False),
+        "operating_lease": _component(gaap, _OPERATING_LEASE, unit=money, flow=False),
+        "operating_lease_noncurrent": _component(
+            gaap, _OPERATING_LEASE_NONCURRENT, unit=money, flow=False
+        ),
+        "operating_lease_current": _component(
+            gaap, _OPERATING_LEASE_CURRENT, unit=money, flow=False
+        ),
+        "interest_expense": _interest_component(gaap, money),
+        "assets": _component(gaap, _ASSETS, unit=money, flow=False),
+        "equity": _component(gaap, _EQUITY, unit=money, flow=False),
+        "cash": _component(gaap, _CASH, unit=money, flow=False),
+    }
+
+
+def _in_window(period: str | None, cutoff: date | None) -> bool:
+    if not period:
+        return False
+    if cutoff is None:
+        return True
+    try:
+        return date.fromisoformat(str(period)[:10]) >= cutoff
+    except ValueError:
+        return False
+
+
+def _piece(component: dict | None, cutoff: date | None) -> tuple[float | None, str | None]:
+    if not isinstance(component, dict):
+        return None, None
+    value = component.get("value")
+    period = component.get("period")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None, None
+    if not _in_window(None if period is None else str(period), cutoff):
+        return None, None
+    return abs(float(value)), None if period is None else str(period)[:10]
+
+
+def _lease_amount(
+    components: dict[str, dict[str, Any]],
+    cutoff: date | None,
+    *,
+    total_key: str,
+    noncurrent_key: str,
+    current_key: str,
+) -> tuple[float | None, str | None]:
+    """One lease total, or the split, never both."""
+    total, total_period = _piece(components.get(total_key), cutoff)
+    if total is not None:
+        return total, total_period
+    noncurrent, noncurrent_period = _piece(components.get(noncurrent_key), cutoff)
+    current, current_period = _piece(components.get(current_key), cutoff)
+    if noncurrent is None and current is None:
+        return None, None
+    periods = [period for period in (noncurrent_period, current_period) if period]
+    return (noncurrent or 0.0) + (current or 0.0), min(periods) if periods else None
+
+
+def _assemble_total_debt(
+    components: dict[str, dict[str, Any]],
+    cutoff: date | None,
+) -> dict[str, Any]:
+    """Financial debt from the current tags, without stacking alternate totals.
+
+    Preference:
+
+    1. ``LongTermDebtNoncurrent`` plus one current portion.
+    2. ``LongTermDebtAndCapitalLeaseObligations`` plus one current portion.
+       Finance-lease tags are not added again.
+    3. ``DebtLongtermAndShorttermCombinedAmount`` alone. Short-term
+       borrowings are already inside that total.
+    4. ``LongTermDebt`` / IFRS ``Borrowings``, plus short-term borrowings.
+
+    A single finance-lease tag wins over its current/noncurrent split.
+    """
+    periods: list[str] = []
+
+    def piece(key: str) -> tuple[float | None, str | None]:
+        return _piece(components.get(key), cutoff)
+
+    def remember(period: str | None) -> None:
+        if period:
+            periods.append(period)
+
+    noncurrent, noncurrent_period = piece("long_term_noncurrent")
+    current, current_period = piece("long_term_current")
+    capital, capital_period = piece("capital_lease_debt")
+    capital_current, capital_current_period = piece("capital_lease_debt_current")
+    combined, combined_period = piece("combined_debt")
+    fallback, fallback_period = piece("long_term_fallback")
+    debt_and_leases, debt_and_leases_period = piece("debt_and_capital_lease")
+    carrying, carrying_period = piece("debt_instrument_carrying")
+    short_term, short_period = piece("short_term_borrowings")
+    add_finance_lease = True
+    if noncurrent is not None:
+        long_term = noncurrent + (current or 0.0)
+        remember(noncurrent_period)
+        if current is not None:
+            remember(current_period)
+        if short_term is not None:
+            remember(short_period)
+        financial = long_term + (short_term or 0.0)
+    elif capital is not None:
+        long_term = capital + (capital_current or 0.0)
+        remember(capital_period)
+        if capital_current is not None:
+            remember(capital_current_period)
+        if short_term is not None:
+            remember(short_period)
+        financial = long_term + (short_term or 0.0)
+        add_finance_lease = False
+    elif debt_and_leases is not None:
+        # Already includes capital leases and current maturities.
+        financial = debt_and_leases
+        remember(debt_and_leases_period)
+        add_finance_lease = False
+    elif carrying is not None:
+        # Debt instruments only. Finance leases are added beside this total.
+        financial = carrying
+        remember(carrying_period)
+    elif combined is not None:
+        financial = combined
+        remember(combined_period)
+    elif fallback is not None:
+        remember(fallback_period)
+        if short_term is not None:
+            remember(short_period)
+        financial = fallback + (short_term or 0.0)
+    elif current is not None or short_term is not None:
+        if current is not None:
+            remember(current_period)
+        if short_term is not None:
+            remember(short_period)
+        financial = (current or 0.0) + (short_term or 0.0)
+    else:
+        financial = None
+
+    if financial is None:
+        # Convertibles, loans payable, and notes are the debt stock for
+        # issuers that do not file the standard long-term debt tags.
+        # Senior notes and notes payable are alternate totals, so the
+        # larger one is kept instead of adding them together.
+        convertible_nc, convertible_nc_period = piece("convertible_noncurrent")
+        convertible_c, convertible_c_period = piece("convertible_current")
+        loans, loans_period = piece("loans_payable")
+        senior, senior_period = piece("senior_notes")
+        notes, notes_period = piece("notes_payable")
+        royalty, royalty_period = piece("royalty_financing")
+        parts: list[float] = []
+        if convertible_nc is not None or convertible_c is not None:
+            parts.append((convertible_nc or 0.0) + (convertible_c or 0.0))
+            remember(convertible_nc_period)
+            remember(convertible_c_period)
+        if loans is not None:
+            parts.append(loans)
+            remember(loans_period)
+        if senior is not None and notes is not None:
+            parts.append(max(senior, notes))
+            remember(senior_period if senior >= notes else notes_period)
+        elif senior is not None:
+            parts.append(senior)
+            remember(senior_period)
+        elif notes is not None:
+            parts.append(notes)
+            remember(notes_period)
+        if royalty is not None:
+            parts.append(royalty)
+            remember(royalty_period)
+        if parts:
+            financial = sum(parts)
+
+    if add_finance_lease and financial is not None:
+        lease, lease_period = _lease_amount(
+            components,
+            cutoff,
+            total_key="finance_lease",
+            noncurrent_key="finance_lease_noncurrent",
+            current_key="finance_lease_current",
+        )
+        if lease is not None:
+            financial += lease
+            remember(lease_period)
+    elif add_finance_lease and financial is None:
+        lease, lease_period = _lease_amount(
+            components,
+            cutoff,
+            total_key="finance_lease",
+            noncurrent_key="finance_lease_noncurrent",
+            current_key="finance_lease_current",
+        )
+        if lease is not None:
+            financial = lease
+            remember(lease_period)
+
+    return {
+        "total_debt": financial,
+        "debt_period": min(periods) if periods else None,
+    }
+
+
+def _anchor_period(components: dict[str, dict[str, Any]], cutoff: date | None) -> str | None:
+    periods = []
+    for key in ("assets", "equity", "cash"):
+        _amount, period = _piece(components.get(key), cutoff)
+        if period:
+            periods.append(period)
+    return max(periods) if periods else None
+
+
+def _operating_lease_amount(
+    components: dict[str, dict[str, Any]],
+    cutoff: date | None,
+) -> tuple[float | None, str | None]:
+    return _lease_amount(
+        components,
+        cutoff,
+        total_key="operating_lease",
+        noncurrent_key="operating_lease_noncurrent",
+        current_key="operating_lease_current",
+    )
+
+
+_NOTE_KEYS = (
+    "long_term_noncurrent",
+    "long_term_current",
+    "capital_lease_debt",
+    "capital_lease_debt_current",
+    "combined_debt",
+    "long_term_fallback",
+    "debt_and_capital_lease",
+    "debt_instrument_carrying",
+    "short_term_borrowings",
+    "convertible_noncurrent",
+    "convertible_current",
+    "loans_payable",
+    "senior_notes",
+    "notes_payable",
+    "royalty_financing",
+)
+
+
+_DEBT_STOCK_KEYS = (
+    "long_term_noncurrent",
+    "long_term_current",
+    "capital_lease_debt",
+    "capital_lease_debt_current",
+    "combined_debt",
+    "long_term_fallback",
+    "debt_and_capital_lease",
+    "debt_instrument_carrying",
+    "short_term_borrowings",
+    "convertible_noncurrent",
+    "convertible_current",
+    "loans_payable",
+    "senior_notes",
+    "notes_payable",
+    "royalty_financing",
+    "finance_lease",
+    "finance_lease_noncurrent",
+    "finance_lease_current",
+)
+
+
+def _last_debt_observation(components: dict[str, dict[str, Any]]) -> tuple[str | None, str | None]:
+    """Newest debt-stock concept, ignoring the 18-month window."""
+    last_period: str | None = None
+    last_tag: str | None = None
+    for key in _DEBT_STOCK_KEYS:
+        comp = components.get(key) or {}
+        period = comp.get("period")
+        value = comp.get("value")
+        if not period or isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if value == 0:
+            continue
+        stamp = str(period)[:10]
+        if last_period is None or stamp > last_period:
+            last_period = stamp
+            last_tag = str(comp.get("tag") or key)
+    return last_tag, last_period
+
+
+def apply_debt_policy(record: dict[str, Any], as_of: date | str | None = None) -> dict[str, Any]:
+    """Window each debt tag to 18 months and recompute leverage, ROIC, and the rate check.
+
+    Zero debt is assumed only when the balance sheet is current, no debt
+    tag is current, no interest expense is current, and any older debt was
+    under 5% of current assets. Otherwise a missing current debt tag is
+    ``debt_unresolved``. The 2%–12% check uses financial debt before
+    operating leases are added for casinos, retail, restaurants, and hotels.
+    """
+    components = record.get("debt_components")
+    if not isinstance(components, dict):
+        return record
+    day = _coerce_day(as_of)
+    cutoff = _subtract_months(day, 18) if day is not None else None
+    assembled = _assemble_total_debt(components, cutoff)
+    financial = assembled["total_debt"]
+    anchor = _anchor_period(components, cutoff)
+    assumed_zero = False
+    unresolved = False
+    explicit_zero_debt = False
+    discontinued = False
+    last_tag: str | None = None
+    last_period: str | None = None
+    interest, interest_period = _piece(components.get("interest_expense"), cutoff)
+    if financial is None and day is not None and anchor is not None:
+        historical = _assemble_total_debt(components, None)["total_debt"]
+        assets_now, _assets_period = _piece(components.get("assets"), cutoff)
+        no_interest = interest is None or interest == 0
+        if historical is None:
+            small_history = True
+        elif isinstance(assets_now, (int, float)) and assets_now:
+            small_history = float(historical) / float(assets_now) < 0.05
+        else:
+            small_history = False
+        explicit_zero = no_interest and (historical is None or historical == 0)
+        if explicit_zero:
+            financial = 0.0
+            assumed_zero = False
+            explicit_zero_debt = True
+            debt_period = anchor
+        elif no_interest and small_history:
+            financial = 0.0
+            assumed_zero = True
+            debt_period = anchor
+        else:
+            last_tag, last_period = _last_debt_observation(components)
+            discontinued = bool(
+                last_period
+                and cutoff is not None
+                and date.fromisoformat(last_period) < cutoff
+            )
+            if discontinued:
+                unresolved = False
+                debt_period = last_period
+            else:
+                unresolved = True
+                debt_period = assembled["debt_period"]
+    else:
+        debt_period = assembled["debt_period"]
+        last_tag, last_period = None, None
+
+    lease_added = 0.0
+    lease_period = None
+    if record.get("include_operating_leases") is True and financial is not None:
+        lease_amount, lease_period = _operating_lease_amount(components, cutoff)
+        if lease_amount:
+            lease_added = lease_amount
+    total = None if financial is None else float(financial) + lease_added
+
+    updated = dict(record)
+    ends = dict(record.get("period_ends") or {})
+    updated["period_ends"] = ends
+    updated["debt_components"] = components
+    updated["financial_debt"] = financial
+    updated["total_debt"] = total
+    updated["debt"] = total
+    updated["debt_assumed_zero"] = assumed_zero
+    updated["explicit_zero_debt"] = explicit_zero_debt or (financial == 0 and not assumed_zero)
+    updated["debt_unresolved"] = unresolved
+    updated["debt_line_discontinued"] = discontinued
+    if discontinued:
+        updated["last_debt_tag"] = last_tag
+        updated["last_debt_period"] = last_period
+    updated["operating_leases_included_in_debt"] = lease_added > 0
+    updated["operating_lease_liability"] = lease_added if lease_added else None
+    updated["interest_expense"] = interest
+    if interest_period:
+        ends["interest_expense"] = interest_period
+    if lease_period and lease_added:
+        ends["operating_lease_liability"] = lease_period
+
+    cash = updated.get("cash")
+    cash_value = float(cash) if isinstance(cash, (int, float)) and not isinstance(cash, bool) else 0.0
+    net_debt = None if total is None else float(total) - cash_value
+    updated["net_debt"] = net_debt
+    ebitda = updated.get("ebitda")
+    if net_debt is not None and isinstance(ebitda, (int, float)) and not isinstance(ebitda, bool) and ebitda:
+        updated["net_debt_to_ebitda"] = net_debt / float(ebitda)
+        if assumed_zero and anchor:
+            ends["net_debt_to_ebitda"] = anchor
+        elif debt_period:
+            ebitda_end = ends.get("ebitda")
+            ends["net_debt_to_ebitda"] = min(debt_period, ebitda_end) if ebitda_end else debt_period
+    else:
+        updated["net_debt_to_ebitda"] = None
+
+    equity = updated.get("equity")
+    operating_income = updated.get("operating_income")
+    tax_rate = updated.get("tax_rate")
+    if not isinstance(tax_rate, (int, float)) or isinstance(tax_rate, bool):
+        tax_rate = 0.21
+    invested = None
+    roic = None
+    if (
+        total is not None
+        and isinstance(operating_income, (int, float))
+        and not isinstance(operating_income, bool)
+        and isinstance(equity, (int, float))
+        and not isinstance(equity, bool)
+    ):
+        invested = float(equity) + float(total) - cash_value
+        if invested:
+            roic = (float(operating_income) * (1.0 - float(tax_rate))) / invested
+    updated["invested_capital"] = invested
+    updated["roic"] = roic
+    if total is not None and debt_period:
+        ends["debt"] = debt_period
+        ends["total_debt"] = debt_period
+        ends["net_debt"] = debt_period
+
+    implied = None
+    partial = False
+    low_implied = False
+    if (
+        financial is not None
+        and financial > 0
+        and interest is not None
+        and interest > 0
+    ):
+        implied = interest / float(financial)
+        # Both tags are inside the 18-month window. A low coupon is a flag,
+        # not a missing debt line. A rate above 12% still means the stock
+        # looks partial.
+        if implied < 0.02 - 1e-12:
+            low_implied = True
+            partial = False
+        else:
+            partial = implied > 0.12 + 1e-12
+    # A leftover finance lease is not a current borrowings line. Copart,
+    # Ollie's, EMCOR, GE Vernova, and Sprouts still file a lease after the
+    # notes tag stopped, and that lease must not keep them in data_gap.
+    if not assumed_zero and not explicit_zero_debt and cutoff is not None:
+        note_open = False
+        for key in _NOTE_KEYS:
+            amount, _note_period = _piece(components.get(key), cutoff)
+            if amount:
+                note_open = True
+                break
+        note_tag, note_period = _last_debt_observation(
+            {key: components.get(key) for key in _NOTE_KEYS}
+        )
+        if (
+            not note_open
+            and note_period
+            and date.fromisoformat(note_period) < cutoff
+        ):
+            discontinued = True
+            unresolved = False
+            partial = False
+            low_implied = False
+            last_tag, last_period = note_tag, note_period
+            updated["debt_unresolved"] = False
+            updated["debt_line_discontinued"] = True
+            updated["last_debt_tag"] = note_tag
+            updated["last_debt_period"] = note_period
+    updated["implied_interest_rate"] = implied
+    updated["low_implied_rate"] = low_implied
+    updated["debt_tag_partial"] = partial
+    ffo_proxy = updated.get("ffo_proxy")
+    if (
+        isinstance(ffo_proxy, (int, float))
+        and not isinstance(ffo_proxy, bool)
+        and total not in (None, 0)
+    ):
+        updated["ffo_to_debt"] = float(ffo_proxy) / float(total)
+        sources = dict(updated.get("sources") or {})
+        sources["ffo_to_debt"] = PROXY_SOURCE
+        updated["sources"] = sources
+        ffo_end = ends.get("ffo_proxy") or debt_period
+        if ffo_end:
+            ends["ffo_to_debt"] = ffo_end
+    else:
+        updated["ffo_to_debt"] = None
+    if as_of is not None and day is not None:
+        updated["debt_policy_as_of"] = day.isoformat()
+    return _apply_operating_capital_roic(updated)
+
+
+def _apply_operating_capital_roic(record: dict[str, Any]) -> dict[str, Any]:
+    """Replace ROIC when equity or invested capital is not positive.
+
+    Buyback compounders can report negative equity. Return on operating
+    capital is NOPAT divided by net PP&E plus net working capital.
+    Net working capital is max(0, non-cash current assets minus non-debt
+    current liabilities). If that sum is not positive, the denominator is
+    net PP&E alone when that balance is positive.
+    """
+    equity = record.get("equity")
+    invested = record.get("invested_capital")
+    negative_equity = isinstance(equity, (int, float)) and not isinstance(equity, bool) and equity <= 0
+    negative_invested = (
+        isinstance(invested, (int, float)) and not isinstance(invested, bool) and invested <= 0
+    )
+    record["roic_operating_capital"] = False
+    if not (negative_equity or negative_invested):
+        return record
+    operating_income = record.get("operating_income")
+    if not isinstance(operating_income, (int, float)) or isinstance(operating_income, bool):
+        return record
+    tax_rate = record.get("tax_rate")
+    if not isinstance(tax_rate, (int, float)) or isinstance(tax_rate, bool):
+        tax_rate = 0.21
+    nopat = float(operating_income) * (1.0 - float(tax_rate))
+    ppe = record.get("net_ppe")
+    current_assets = record.get("current_assets")
+    current_liabilities = record.get("current_liabilities")
+    cash = record.get("cash") if isinstance(record.get("cash"), (int, float)) else 0.0
+    short_term = record.get("short_term_debt")
+    short_term = float(short_term) if isinstance(short_term, (int, float)) else 0.0
+    nwc = None
+    if (
+        isinstance(current_assets, (int, float))
+        and not isinstance(current_assets, bool)
+        and isinstance(current_liabilities, (int, float))
+        and not isinstance(current_liabilities, bool)
+    ):
+        nwc = max(0.0, (float(current_assets) - float(cash)) - (float(current_liabilities) - short_term))
+    ppe_value = float(ppe) if isinstance(ppe, (int, float)) and not isinstance(ppe, bool) else None
+    denominator = None
+    basis = None
+    if ppe_value is not None and ppe_value > 0 and nwc is not None and ppe_value + nwc > 0:
+        denominator = ppe_value + nwc
+        basis = "net_ppe_plus_nwc"
+    elif ppe_value is not None and ppe_value > 0:
+        denominator = ppe_value
+        basis = "net_ppe"
+    if denominator is None:
+        return record
+    record["roic"] = nopat / denominator
+    record["roic_operating_capital"] = True
+    record["operating_capital"] = denominator
+    record["operating_capital_denominator"] = basis
+    record["net_working_capital"] = nwc
+    record["nopat"] = nopat
+    return record
+
+
+def parse_companyfacts(
+    payload: dict | None,
+    *,
+    prior_close: float | None = None,
+    as_of: date | str | None = None,
+) -> dict[str, Any]:
+    """Build the screen record from one companyfacts document.
+
+    ``sbc_adjusted_fcf`` is operating cash flow minus capex minus SBC.
+    Market cap and FCF yield use ``prior_close`` times diluted shares.
+    Missing companyfacts (no us-gaap facts) returns the skip reason.
+    """
+    payload = payload or {}
+    gaap = _gaap(payload)
+    if not gaap:
+        return {
+            "unavailable": NO_FUNDAMENTALS_REASON,
+            "source": "sec_edgar_companyfacts",
+        }
+    money = _money_unit(gaap)
+    period_ends: dict[str, str] = {}
+
+    def take(tags: tuple[str, ...], *, unit: str, flow: bool, spend: bool = False) -> tuple[float | None, str | None]:
+        value, end = _latest_value(gaap, tags, unit=unit, flow=flow)
+        if spend:
+            value = _spend(value)
+        return value, end
+
+    def keep(name: str, value: float | None, end: str | None) -> float | None:
+        if value is not None and end:
+            period_ends[name] = end
+        return value
+
+    def _by_fiscal_year(tags: tuple[str, ...], *, flow: bool) -> dict[str, tuple[str, float]]:
+        chosen: dict[str, tuple[str, float]] = {}
+        for stamp, value in _merged_annual_points(gaap, tags, unit=money, flow=flow):
+            chosen[stamp[:4]] = (stamp, value)
+        return chosen
+
+    # Each input already uses the newest candidate tag. FCF is then the newest
+    # fiscal year that has all three inputs, so a leftover old tag cannot be
+    # divided into a newer net-income year.
+    latest_ocf, latest_ocf_end = take(_OCF, unit=money, flow=True)
+    latest_capex, latest_capex_end = take(_CAPEX, unit=money, flow=True)
+    if latest_capex is not None:
+        latest_capex = abs(latest_capex)
+    latest_sbc, latest_sbc_end = take(_SBC, unit=money, flow=True)
+    if latest_sbc is not None:
+        latest_sbc = abs(latest_sbc)
+    ocf_years = _by_fiscal_year(_OCF, flow=True)
+    capex_years = _by_fiscal_year(_CAPEX, flow=True)
+    sbc_years = _by_fiscal_year(_SBC, flow=True)
+    ni_years = _by_fiscal_year(_NET_INCOME, flow=True)
+    shared_fcf_years = sorted(set(ocf_years) & set(capex_years) & set(sbc_years))
+    ocf = capex = sbc = sbc_adjusted_fcf = None
+    ocf_end = capex_end = sbc_end = None
+    net_income, ni_end = take(_NET_INCOME, unit=money, flow=True)
+    fcf_conversion = None
+    fcf_conversion_years = 0
+    if shared_fcf_years:
+        year = shared_fcf_years[-1]
+        ocf_end, ocf = ocf_years[year]
+        capex_end, capex = capex_years[year]
+        capex = abs(capex)
+        sbc_end, sbc = sbc_years[year]
+        sbc = abs(sbc)
+        sbc_adjusted_fcf = ocf - capex - sbc
+    # Conversion is the sum of aligned FCF over the sum of net income for up
+    # to the last three fiscal years that have all four inputs. Fewer than
+    # three aligned years still produce a ratio from the years that exist.
+    # A year with zero net income is skipped. The displayed FCF stays the
+    # latest year that has OCF, capex, and SBC.
+    aligned_income_years = [
+        year
+        for year in shared_fcf_years
+        if year in ni_years and ni_years[year][1] not in (None, 0)
+    ]
+    conversion_window = aligned_income_years[-3:]
+    if conversion_window:
+        fcf_sum = 0.0
+        ni_sum = 0.0
+        for year in conversion_window:
+            fcf_sum += ocf_years[year][1] - abs(capex_years[year][1]) - abs(sbc_years[year][1])
+            ni_sum += ni_years[year][1]
+        if ni_sum != 0:
+            fcf_conversion = fcf_sum / ni_sum
+            fcf_conversion_years = len(conversion_window)
+            period_ends["fcf_conversion"] = ni_years[conversion_window[-1]][0]
+    ocf = keep("operating_cash_flow", ocf, ocf_end)
+    capex = keep("capex", capex, capex_end)
+    sbc = keep("stock_based_compensation", sbc, sbc_end)
+    net_income = keep("net_income", net_income, ni_end)
+    if sbc_adjusted_fcf is not None and ocf_end and capex_end and sbc_end:
+        period_ends["sbc_adjusted_fcf"] = min(ocf_end, capex_end, sbc_end)
+    if latest_ocf_end:
+        period_ends["latest_operating_cash_flow"] = latest_ocf_end
+    if latest_capex_end:
+        period_ends["latest_capex"] = latest_capex_end
+    if latest_sbc_end:
+        period_ends["latest_sbc"] = latest_sbc_end
+    if fcf_conversion is not None and "fcf_conversion" not in period_ends and ni_end:
+        period_ends["fcf_conversion"] = ni_end
+
+    operating_income, oi_end = take(_OP_INCOME, unit=money, flow=True)
+    depreciation, da_end = take(_DA, unit=money, flow=True)
+    pretax_for_ebit, pretax_for_ebit_end = take(_PRETAX, unit=money, flow=True)
+    interest_points = _interest_points(gaap, unit=money)
+    interest_for_ebit = abs(interest_points[-1][1]) if interest_points else None
+    interest_for_ebit_end = interest_points[-1][0] if interest_points else None
+    gross_profit, gross_end = take(_GROSS_PROFIT, unit=money, flow=True)
+    operating_expenses, opex_end = take(_OPERATING_EXPENSES, unit=money, flow=True)
+    costs_and_expenses, costs_end = take(_COSTS_AND_EXPENSES, unit=money, flow=True)
+    revenue_for_ebit, revenue_for_ebit_end = take(_REVENUE, unit=money, flow=True)
+    # GAAP EBIT when OperatingIncomeLoss is missing or older than the current
+    # statement period. Order: pretax income + interest expense, then gross
+    # profit minus operating expenses, then revenue minus costs and expenses.
+    # The substitute is used only when its period is newer than the reported
+    # operating income (Biogen's OperatingIncomeLoss stops in FY2021).
+    ebit_fallback = False
+    ebit_fallback_method = None
+    current_ends = [end for end in (pretax_for_ebit_end, revenue_for_ebit_end, ni_end) if end]
+    current_period = max(current_ends) if current_ends else None
+    oi_is_stale = operating_income is None or (
+        bool(oi_end) and bool(current_period) and oi_end < current_period
+    )
+
+    def _fallback_candidate(value: float | None, end: str | None) -> tuple[float, str] | None:
+        if value is None or not end:
+            return None
+        if operating_income is not None and oi_end and end <= oi_end:
+            return None
+        return float(value), end
+
+    if oi_is_stale:
+        candidates: list[tuple[str, tuple[float, str] | None]] = []
+        if pretax_for_ebit is not None and interest_for_ebit is not None:
+            dated = [end for end in (pretax_for_ebit_end, interest_for_ebit_end) if end]
+            if dated:
+                candidates.append((
+                    "pretax_plus_interest",
+                    _fallback_candidate(
+                        float(pretax_for_ebit) + float(interest_for_ebit),
+                        min(dated),
+                    ),
+                ))
+        if gross_profit is not None and operating_expenses is not None and opex_end and gross_end:
+            candidates.append((
+                "gross_profit_minus_operating_expenses",
+                _fallback_candidate(float(gross_profit) - abs(float(operating_expenses)), min(gross_end, opex_end)),
+            ))
+        if revenue_for_ebit is not None and costs_and_expenses is not None and costs_end and revenue_for_ebit_end:
+            candidates.append((
+                "revenue_minus_costs_and_expenses",
+                _fallback_candidate(
+                    float(revenue_for_ebit) - abs(float(costs_and_expenses)),
+                    min(revenue_for_ebit_end, costs_end),
+                ),
+            ))
+        for method, chosen in candidates:
+            if chosen is None:
+                continue
+            operating_income, oi_end = chosen
+            ebit_fallback = True
+            ebit_fallback_method = method
+            break
+    operating_income = keep("operating_income", operating_income, oi_end)
+    depreciation = keep("depreciation", depreciation, da_end)
+    ebitda = None
+    if operating_income is not None and depreciation is not None:
+        ebitda = operating_income + abs(depreciation)
+        _stamp(period_ends, "ebitda", oi_end, da_end)
+        _stamp(period_ends, "depreciation", da_end)
+
+    tax, _tax_end = take(_TAX, unit=money, flow=True)
+    pretax, _pretax_end = take(_PRETAX, unit=money, flow=True)
+    if tax is not None and pretax not in (None, 0):
+        tax_rate = min(max(tax / pretax, 0.0), 0.5)
+    else:
+        tax_rate = 0.21
+
+    equity, equity_end = take(_EQUITY, unit=money, flow=False)
+    cash, cash_end = take(_CASH, unit=money, flow=False)
+    assets, assets_end = take(_ASSETS, unit=money, flow=False)
+    equity = keep("equity", equity, equity_end)
+    cash = keep("cash", cash, cash_end)
+    assets = keep("assets", assets, assets_end)
+    net_ppe, net_ppe_end = take(_PPE, unit=money, flow=False)
+    current_assets, current_assets_end = take(_CURRENT_ASSETS, unit=money, flow=False)
+    current_liabilities, current_liabilities_end = take(_CURRENT_LIABILITIES, unit=money, flow=False)
+    current_portion, _current_portion_end = take(("LongTermDebtCurrent", "DebtCurrent"), unit=money, flow=False)
+    borrowings, _borrowings_end = take(("ShortTermBorrowings", "OtherShortTermBorrowings"), unit=money, flow=False)
+    lease_current, _lease_current_end = take(("FinanceLeaseLiabilityCurrent",), unit=money, flow=False)
+    short_term_debt = sum(
+        abs(float(part))
+        for part in (current_portion, borrowings, lease_current)
+        if isinstance(part, (int, float)) and not isinstance(part, bool)
+    )
+    if cash is None:
+        cash = 0.0
+    # Composite debt, ROIC, and the interest-rate check are applied once the
+    # record exists. See apply_debt_policy.
+    components = debt_components(gaap, money)
+
+    goodwill, _gw_end = take(_GOODWILL, unit=money, flow=False)
+    intangibles, _int_end = take(_INTANGIBLES, unit=money, flow=False)
+    goodwill = goodwill or 0.0
+    intangibles = intangibles or 0.0
+    tangible_book = None
+    if equity is not None:
+        tangible_book = equity - goodwill - intangibles
+
+    roe = net_income / equity if net_income is not None and equity not in (None, 0) else None
+    rotce = (
+        net_income / tangible_book
+        if net_income is not None and tangible_book not in (None, 0)
+        else None
+    )
+    if rotce is not None:
+        _stamp(period_ends, "rotce", ni_end, equity_end)
+    cet1, cet1_end = take(_CET1, unit="pure", flow=False)
+    if cet1 is None:
+        cet1, cet1_end = take(_CET1, unit="pure", flow=True)
+    if cet1 is not None and cet1 > 1.5:
+        cet1 = cet1 / 100.0
+    cet1 = keep("cet1", cet1, cet1_end)
+
+    shares, shares_end = take(_DILUTED_SHARES, unit="shares", flow=True)
+    shares = keep("diluted_shares", shares, shares_end)
+    market_cap = None
+    price_to_tangible_book = None
+    fcf_yield = None
+    if prior_close is not None and shares not in (None, 0):
+        market_cap = float(prior_close) * float(shares)
+        if tangible_book not in (None, 0):
+            price_to_tangible_book = market_cap / tangible_book
+        if sbc_adjusted_fcf is not None and market_cap:
+            fcf_yield = sbc_adjusted_fcf / market_cap
+
+    eps_series = _annual_points(gaap, _EPS, unit=f"{money}/shares", flow=True)
+    eps = eps_series[-1][1] if eps_series else None
+    # Utilities gate: 3-year CAGR of diluted EPS, not a one-year change.
+    eps_growth = _diluted_eps_growth(eps_series)
+    ppe_series = _annual_points(gaap, _PPE, unit=money, flow=False)
+    rate_base_growth = _cagr_3y(ppe_series)
+
+    dividends, div_end = take(_DIVIDENDS, unit=money, flow=True, spend=True)
+    dividends = keep("dividends_paid", dividends, div_end)
+    revenue, revenue_end = take(_REVENUE, unit=money, flow=True)
+    revenue = keep("revenue", revenue, revenue_end)
+    sbc_adjusted_fcf_margin = None
+    fcf_quality_basis = "fcf_conversion"
+    low_earnings = isinstance(net_income, (int, float)) and (
+        net_income <= 0
+        or (
+            isinstance(revenue, (int, float))
+            and revenue > 0
+            and net_income < LOW_EARNINGS_REVENUE_RATIO * revenue
+        )
+    )
+    if low_earnings and sbc_adjusted_fcf is not None and isinstance(revenue, (int, float)) and revenue > 0:
+        sbc_adjusted_fcf_margin = sbc_adjusted_fcf / revenue
+        fcf_quality_basis = "sbc_adjusted_fcf_margin"
+        fcf_conversion = None
+        period_ends.pop("fcf_conversion", None)
+        if period_ends.get("sbc_adjusted_fcf"):
+            period_ends["sbc_adjusted_fcf_margin"] = period_ends["sbc_adjusted_fcf"]
+    ocf_to_dividends = None
+    if ocf is not None and dividends not in (None, 0):
+        ocf_to_dividends = ocf / dividends
+        _stamp(period_ends, "ocf_to_dividends", ocf_end, div_end)
+    if ppe_series:
+        period_ends["rate_base_growth"] = ppe_series[-1][0]
+    if eps_series:
+        period_ends["eps_growth"] = eps_series[-1][0]
+
+    ni_by_end = _aligned(_annual_points(gaap, _NET_INCOME, unit=money, flow=True))
+    da_by_end = _aligned(_annual_points(gaap, _DA, unit=money, flow=True))
+    gain_by_end = _aligned(_annual_points(gaap, _GAINS, unit=money, flow=True))
+    share_by_end = _aligned(_annual_points(gaap, _DILUTED_SHARES, unit="shares", flow=True))
+    ffo_points: list[tuple[str, float]] = []
+    ffo_share_points: list[tuple[str, float]] = []
+    for stamp in sorted(set(ni_by_end) & set(da_by_end)):
+        ffo_value = ni_by_end[stamp] + abs(da_by_end[stamp]) - gain_by_end.get(stamp, 0.0)
+        ffo_points.append((stamp, ffo_value))
+        share_count = share_by_end.get(stamp)
+        if share_count not in (None, 0):
+            ffo_share_points.append((stamp, ffo_value / share_count))
+    ffo_proxy = ffo_points[-1][1] if ffo_points else None
+    if ffo_points:
+        period_ends["ffo_proxy"] = ffo_points[-1][0]
+        period_ends["ffo_proxy_yield"] = ffo_points[-1][0]
+    if ffo_share_points:
+        period_ends["ffo_per_share_growth_3y"] = ffo_share_points[-1][0]
+    ffo_per_share_growth_3y = _cagr_3y(ffo_share_points)
+    ffo_proxy_yield = None
+    if ffo_proxy is not None and market_cap not in (None, 0):
+        ffo_proxy_yield = ffo_proxy / market_cap
+
+    nii_points = _annual_points(gaap, _NII, unit=money, flow=True)
+    asset_points = _annual_points(gaap, _ASSETS, unit=money, flow=False)
+    loan_points = _annual_points(gaap, _LOANS, unit=money, flow=False)
+    deposit_points = _annual_points(gaap, _DEPOSITS, unit=money, flow=False)
+    nii_yoy = _yoy(nii_points)
+    nii_3y_cagr = _cagr_3y(nii_points)
+    nii_to_assets = None
+    if nii_points and asset_points and asset_points[-1][1] not in (None, 0):
+        nii_to_assets = nii_points[-1][1] / asset_points[-1][1]
+    nii_declining = _two_year_decline(nii_points)
+    loan_growth_yoy = _yoy(loan_points)
+    deposit_growth_yoy = _yoy(deposit_points)
+
+    debt_stock = _annual_points(
+        gaap,
+        (
+            "DebtLongtermAndShorttermCombinedAmount",
+            "LongTermDebtAndCapitalLeaseObligations",
+            "LongTermDebtNoncurrent",
+            "LongTermDebt",
+        ),
+        unit=money,
+        flow=False,
+    )
+    prior_total_debt = debt_stock[-2][1] if len(debt_stock) >= 2 else None
+    debt_current, _debt_current_end = _latest_value(
+        gaap, ("LongTermDebtCurrent", "DebtCurrent"), unit=money, flow=False
+    )
+    debt_due_year2, _year2_end = _latest_value(
+        gaap,
+        ("LongTermDebtMaturitiesRepaymentsOfPrincipalInYearTwo",),
+        unit=money,
+        flow=False,
+    )
+    if debt_due_year2 is None:
+        debt_due_year2, _year2_end = _latest_value(
+            gaap,
+            ("LongTermDebtMaturitiesRepaymentsOfPrincipalInYearTwo",),
+            unit=money,
+            flow=True,
+        )
+    buybacks, _buyback_end = _latest_value(
+        gaap,
+        ("PaymentsForRepurchaseOfCommonStock", "PaymentsForRepurchaseOfEquity"),
+        unit=money,
+        flow=True,
+    )
+    share_buybacks = abs(buybacks) if buybacks is not None else None
+    distribution_points = _annual_points(
+        gaap,
+        ("CommonStockDividendsPerShareCashPaid", "CommonStockDividendsPerShareDeclared"),
+        unit=f"{money}/shares",
+        flow=True,
+    )
+    distribution_per_unit_history = [
+        {"year": int(stamp[:4]), "amount": amount}
+        for stamp, amount in distribution_points
+        if stamp[:4].isdigit()
+    ]
+    unit_points = _annual_points(
+        gaap,
+        (
+            "CommonUnitsOutstanding",
+            "LimitedPartnerUnitsOutstanding",
+            "CommonLimitedPartnerUnitsOutstanding",
+        ),
+        unit="shares",
+        flow=False,
+    )
+    unit_count_growth = _yoy(unit_points)
+    ocf_years = _by_year(_annual_points(gaap, _OCF, unit=money, flow=True))
+    capex_years = _by_year(_annual_points(gaap, _CAPEX, unit=money, flow=True), absolute=True)
+    sbc_years = _by_year(_annual_points(gaap, _SBC, unit=money, flow=True), absolute=True)
+    buyback_years = _by_year(
+        _annual_points(
+            gaap,
+            ("PaymentsForRepurchaseOfCommonStock", "PaymentsForRepurchaseOfEquity"),
+            unit=money,
+            flow=True,
+        ),
+        absolute=True,
+    )
+    dividend_years = _by_year(_annual_points(gaap, _DIVIDENDS, unit=money, flow=True), absolute=True)
+    fcf_years = sorted(set(ocf_years) & set(capex_years) & set(sbc_years))
+    sbc_adjusted_fcf_3y = None
+    shareholder_payouts_3y = None
+    if len(fcf_years) >= 3:
+        window = fcf_years[-3:]
+        sbc_adjusted_fcf_3y = sum(
+            ocf_years[year] - capex_years[year] - sbc_years[year] for year in window
+        )
+        shareholder_payouts_3y = sum(
+            buyback_years.get(year, 0.0) + dividend_years.get(year, 0.0) for year in window
+        )
+    self_funding_2y = None
+    funding_years = sorted(set(ocf_years) & set(capex_years))
+    if len(funding_years) >= 2:
+        window = funding_years[-2:]
+        self_funding_2y = sum(
+            ocf_years[year] - capex_years[year] - dividend_years.get(year, 0.0)
+            for year in window
+        ) / 2.0
+    total_debt_3y_ago = None
+    if debt_stock:
+        try:
+            target_year = str(int(debt_stock[-1][0][:4]) - 3)
+        except ValueError:
+            target_year = ""
+        for stamp, value in debt_stock:
+            if stamp[:4] == target_year:
+                total_debt_3y_ago = value
+
+    sources: dict[str, str] = {}
+    for key, value in (
+        ("rate_base_growth", rate_base_growth),
+        ("eps_growth", eps_growth),
+        ("ebitda", ebitda),
+        ("ffo_proxy", ffo_proxy),
+        ("ffo_proxy_yield", ffo_proxy_yield),
+        ("ffo_per_share_growth_3y", ffo_per_share_growth_3y),
+        ("ocf_to_dividends", ocf_to_dividends),
+        ("nii_to_assets", nii_to_assets),
+    ):
+        if value is not None:
+            sources[key] = PROXY_SOURCE
+
+    record = {
+        "source": "sec_edgar_companyfacts",
+        "currency": money,
+        "operating_cash_flow": ocf,
+        "capex": capex,
+        "stock_based_compensation": sbc,
+        "latest_operating_cash_flow": latest_ocf,
+        "latest_capex": latest_capex,
+        "latest_sbc": latest_sbc,
+        "sbc_adjusted_fcf": sbc_adjusted_fcf,
+        "fcf_conversion": fcf_conversion,
+        "fcf_conversion_years": fcf_conversion_years,
+        "annual_form": annual_filer_form(payload),
+        "sbc_adjusted_fcf_margin": sbc_adjusted_fcf_margin,
+        "fcf_quality_basis": fcf_quality_basis,
+        "fcf_yield": fcf_yield,
+        "net_income": net_income,
+        "operating_income": operating_income,
+        "ebit_fallback": ebit_fallback,
+        "ebit_fallback_method": ebit_fallback_method,
+        "ebitda": ebitda,
+        "equity": equity,
+        "tangible_book": tangible_book,
+        "cash": cash,
+        "net_ppe": net_ppe,
+        "current_assets": current_assets,
+        "current_liabilities": current_liabilities,
+        "short_term_debt": short_term_debt or None,
+        "assets": assets,
+        "tax_rate": tax_rate,
+        "debt_components": components,
+        "diluted_shares": shares,
+        "prior_close": prior_close,
+        "market_cap": market_cap,
+        "roe": roe,
+        "rotce": rotce,
+        "price_to_tangible_book": price_to_tangible_book,
+        "eps": eps,
+        "eps_growth": eps_growth,
+        "rate_base_growth": rate_base_growth,
+        "ocf_to_dividends": ocf_to_dividends,
+        "dividends_paid": dividends,
+        "revenue": revenue,
+        "ffo_proxy": ffo_proxy,
+        "ffo_proxy_yield": ffo_proxy_yield,
+        "ffo_per_share_growth_3y": ffo_per_share_growth_3y,
+        "sources": sources,
+        "reit_affo_check": REIT_AFFO_CHECK if ffo_proxy is not None else None,
+        "cet1": cet1,
+        "nii_yoy": nii_yoy,
+        "nii_3y_cagr": nii_3y_cagr,
+        "nii_to_assets": nii_to_assets,
+        "nii_declining": nii_declining,
+        "loan_growth_yoy": loan_growth_yoy,
+        "deposit_growth_yoy": deposit_growth_yoy,
+        "prior_total_debt": prior_total_debt,
+        "total_debt_3y_ago": total_debt_3y_ago,
+        "sbc_adjusted_fcf_3y": sbc_adjusted_fcf_3y,
+        "shareholder_payouts_3y": shareholder_payouts_3y,
+        "self_funding_2y": self_funding_2y,
+        "debt_current": debt_current,
+        "debt_due_year2": debt_due_year2,
+        "share_buybacks": share_buybacks,
+        "distribution_per_unit_history": distribution_per_unit_history,
+        "unit_count_growth": unit_count_growth,
+        "period_ends": period_ends,
+    }
+    return apply_debt_policy(record, as_of)
+
+
+def fetch_companyfacts(ticker: str) -> dict:
+    """GET companyfacts for one SEC ticker. Raises when the filer is absent."""
+    symbol = sec_lookup_symbol(ticker)
+    if symbol is None:
+        raise SECEdgarUnavailableError(NO_FUNDAMENTALS_REASON)
+    try:
+        cik = _resolve_cik(symbol)
+    except SECEdgarUnavailableError as exc:
+        if "not found in SEC EDGAR" in str(exc):
+            raise SECEdgarUnavailableError(NO_FUNDAMENTALS_REASON) from exc
+        raise
+    url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
+    try:
+        body = _get(url).json()
+    except SECEdgarUnavailableError as exc:
+        if "404" in str(exc):
+            raise SECEdgarUnavailableError(NO_FUNDAMENTALS_REASON) from exc
+        raise
+    if not isinstance(body, dict) or not _gaap(body):
+        raise SECEdgarUnavailableError(NO_FUNDAMENTALS_REASON)
+    return body

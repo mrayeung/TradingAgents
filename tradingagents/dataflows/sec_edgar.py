@@ -18,20 +18,22 @@ to the next vendor without interrupting the agent pipeline.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
 from datetime import datetime, timedelta
 from functools import lru_cache
-from typing import Optional
 
 import requests
+
+from tradingagents.dataflows.feed_telemetry import note_live_call
+from tradingagents.runtime.retry_policy import call_with_retry, raise_if_retryable
 
 logger = logging.getLogger(__name__)
 
 _SEC_BASE        = "https://data.sec.gov"
 _SEC_ARCHIVE     = "https://www.sec.gov/Archives/edgar/data"
 _TICKERS_URL     = "https://www.sec.gov/files/company_tickers.json"
-_USER_AGENT      = "TradingAgents research/1.0 (contact: research@example.com)"
 _TIMEOUT         = 20  # seconds per request
 _RATE_DELAY      = 0.12  # 120 ms between requests → stays under 10 req/s
 
@@ -43,25 +45,50 @@ class SECEdgarUnavailableError(Exception):
     """Raised when SEC EDGAR is unreachable — triggers vendor fallback."""
 
 
+def sec_user_agent() -> str:
+    """User-Agent SEC requires on EDGAR requests.
+
+    Set ``SEC_USER_AGENT`` to a contact string. The fallback names the
+    product and does not embed a personal email.
+    """
+    configured = os.environ.get("SEC_USER_AGENT", "").strip()
+    if configured:
+        return configured
+    return "OasisTerminal/1.0 (set SEC_USER_AGENT)"
+
+
 # ---------------------------------------------------------------------------
 # HTTP helper
 # ---------------------------------------------------------------------------
 
-def _get(url: str) -> requests.Response:
-    """GET with required User-Agent and timeout, respecting SEC rate limit."""
+def _request(url: str, headers: dict) -> requests.Response:
+    """GET with the SEC rate gap. Transient HTTP errors are retried; 4xx is not."""
     time.sleep(_RATE_DELAY)
-    try:
-        resp = requests.get(
-            url,
-            headers={"User-Agent": _USER_AGENT, "Accept": "application/json"},
-            timeout=_TIMEOUT,
-        )
+
+    def attempt() -> requests.Response:
+        note_live_call("sec_edgar")
+        resp = requests.get(url, headers=headers, timeout=_TIMEOUT)
+        raise_if_retryable(resp)
         resp.raise_for_status()
         return resp
+
+    try:
+        return call_with_retry(attempt)
     except requests.HTTPError as e:
-        raise SECEdgarUnavailableError(f"SEC EDGAR HTTP error {e.response.status_code} for {url}") from e
+        code = getattr(getattr(e, "response", None), "status_code", "unknown")
+        raise SECEdgarUnavailableError(f"SEC EDGAR HTTP error {code} for {url}") from e
+    except SECEdgarUnavailableError:
+        raise
     except Exception as e:
         raise SECEdgarUnavailableError(f"SEC EDGAR request failed: {e}") from e
+
+
+def _get(url: str) -> requests.Response:
+    """GET with required User-Agent and timeout, respecting SEC rate limit."""
+    return _request(
+        url,
+        {"User-Agent": sec_user_agent(), "Accept": "application/json"},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -72,12 +99,7 @@ def _get(url: str) -> requests.Response:
 def _load_ticker_map() -> dict[str, str]:
     """Download and cache the full SEC ticker→CIK map (one call per process)."""
     try:
-        resp = requests.get(
-            _TICKERS_URL,
-            headers={"User-Agent": _USER_AGENT},
-            timeout=_TIMEOUT,
-        )
-        resp.raise_for_status()
+        resp = _request(_TICKERS_URL, {"User-Agent": sec_user_agent()})
         data = resp.json()
         # Format: {"0": {"cik_str": 320193, "ticker": "AAPL", "title": "Apple Inc."}, ...}
         return {
@@ -129,7 +151,7 @@ def _find_recent_filings(
     end_dt   = datetime.strptime(end_date,   "%Y-%m-%d")
 
     results = []
-    for form, date, accession, doc in zip(forms, dates, accessions, primary_docs):
+    for form, date, accession, doc in zip(forms, dates, accessions, primary_docs, strict=False):
         if form not in form_types:
             continue
         try:
@@ -229,13 +251,7 @@ def _fetch_filing_document(cik: str, accession_nodashes: str, primary_doc: str) 
     """Download the primary HTML/text document for a filing."""
     url = f"{_SEC_ARCHIVE}/{int(cik)}/{accession_nodashes}/{primary_doc}"
     try:
-        time.sleep(_RATE_DELAY)
-        resp = requests.get(
-            url,
-            headers={"User-Agent": _USER_AGENT},
-            timeout=_TIMEOUT,
-        )
-        resp.raise_for_status()
+        resp = _request(url, {"User-Agent": sec_user_agent()})
         content = resp.text
         # Strip HTML if it's an HTML document
         if "<html" in content[:500].lower() or "<HTML" in content[:500]:

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import yfinance as yf
 
+from tradingagents.dataflows.feed_telemetry import note_live_call
 
 SECTOR_VALUATION_FRAMEWORKS: dict[str, dict] = {
     "Technology": {
@@ -130,7 +131,7 @@ def _fmt_num(val: float | None, decimals: int = 1, suffix: str = "") -> str:
         return "N/A"
     try:
         f = float(val)
-        if not (f == f):  # NaN check
+        if f != f:  # NaN check
             return "N/A"
         return f"{f:.{decimals}f}{suffix}"
     except (TypeError, ValueError):
@@ -138,14 +139,40 @@ def _fmt_num(val: float | None, decimals: int = 1, suffix: str = "") -> str:
 
 
 def _fmt_pct(val: float | None) -> str:
-    """Format a decimal fraction as a percentage string."""
+    """Format a decimal fraction (0.08 = 8%) as a percentage string."""
     if val is None:
         return "N/A"
     try:
         f = float(val)
-        if not (f == f):
+        if f != f:
             return "N/A"
         return f"{f * 100:.1f}%"
+    except (TypeError, ValueError):
+        return "N/A"
+
+
+def _fmt_already_pct(val: float | None) -> str:
+    """Format a value yfinance already returns in percent units (0.44 = 0.44%)."""
+    if val is None:
+        return "N/A"
+    try:
+        f = float(val)
+        if f != f:
+            return "N/A"
+        return f"{f:.2f}%"
+    except (TypeError, ValueError):
+        return "N/A"
+
+
+def _fmt_debt_to_equity(val: float | None) -> str:
+    """yfinance ``debtToEquity`` is percent (150.5 = 150.5% = 1.505x)."""
+    if val is None:
+        return "N/A"
+    try:
+        f = float(val)
+        if f != f:
+            return "N/A"
+        return f"{f / 100:.1f}x"
     except (TypeError, ValueError):
         return "N/A"
 
@@ -167,19 +194,15 @@ def _fmt_mktcap(val: float | None) -> str:
         return "N/A"
 
 
-def get_current_multiples(ticker: str) -> str:
-    """
-    Return current valuation multiples + sector-appropriate framework guidance.
+def format_current_multiples(ticker: str, info: dict | None) -> str:
+    """Format one yfinance ``info`` dict. Does not fetch.
 
-    Pulls data from yfinance .info and returns a formatted Markdown string
-    with three sections:
-      1. Company overview (sector, industry, mkt cap)
-      2. Valuation multiples table
-      3. Sector framework: which metrics to focus on and why
+    Ratios (P/E, EV/EBITDA, margins' inputs that are already multiples) are
+    shown as-is. Growth, margins, ROE, and ROA are decimal fractions.
+    ``dividendYield`` and ``debtToEquity`` are already percent, so yield is
+    not multiplied by 100 and debt/equity is divided by 100 before the ``x``.
     """
-    stock = yf.Ticker(ticker)
-    info = stock.info or {}
-
+    info = info or {}
     company_name = info.get("longName") or info.get("shortName") or ticker
     sector = info.get("sector") or "Unknown"
     industry = info.get("industry") or "Unknown"
@@ -204,7 +227,7 @@ def get_current_multiples(ticker: str) -> str:
         f"| Price / Sales (TTM) | {_fmt_num(info.get('priceToSalesTrailingTwelveMonths'), 1, 'x')} |",
         f"| Price / Book | {_fmt_num(info.get('priceToBook'), 1, 'x')} |",
         f"| PEG Ratio | {_fmt_num(info.get('pegRatio'), 2, 'x')} |",
-        f"| Dividend Yield | {_fmt_pct(info.get('dividendYield'))} |",
+        f"| Dividend Yield | {_fmt_already_pct(info.get('dividendYield'))} |",
         f"| Beta | {_fmt_num(info.get('beta'), 2)} |",
         "",
         "### Growth & Profitability",
@@ -217,7 +240,7 @@ def get_current_multiples(ticker: str) -> str:
         f"| Net Profit Margin | {_fmt_pct(info.get('profitMargins'))} |",
         f"| Return on Equity | {_fmt_pct(info.get('returnOnEquity'))} |",
         f"| Return on Assets | {_fmt_pct(info.get('returnOnAssets'))} |",
-        f"| Debt / Equity | {_fmt_num(info.get('debtToEquity'), 1, 'x')} |",
+        f"| Debt / Equity | {_fmt_debt_to_equity(info.get('debtToEquity'))} |",
         f"| Free Cash Flow | {_fmt_mktcap(info.get('freeCashflow'))} |",
         "",
         "### Sector Valuation Framework",
@@ -229,6 +252,22 @@ def get_current_multiples(ticker: str) -> str:
     ]
 
     return "\n".join(lines)
+
+
+def get_current_multiples(ticker: str) -> str:
+    """
+    Return current valuation multiples + sector-appropriate framework guidance.
+
+    Pulls data from yfinance .info and returns a formatted Markdown string
+    with three sections:
+      1. Company overview (sector, industry, mkt cap)
+      2. Valuation multiples table
+      3. Sector framework: which metrics to focus on and why
+    """
+    note_live_call("yfinance")
+    stock = yf.Ticker(ticker)
+    info = stock.info or {}
+    return format_current_multiples(ticker, info)
 
 
 def get_historical_multiples(ticker: str, years: int = 3) -> str:
@@ -243,6 +282,7 @@ def get_historical_multiples(ticker: str, years: int = 3) -> str:
 
     Returns a Markdown table. Missing data rows are shown as N/A.
     """
+    note_live_call("yfinance")
     stock = yf.Ticker(ticker)
     info = stock.info or {}
 
@@ -372,6 +412,7 @@ def get_peer_multiples(peer_tickers: list[str]) -> str:
     rows = []
     for ticker in peer_tickers:
         try:
+            note_live_call("yfinance")
             info = yf.Ticker(ticker).info or {}
             if not info.get("shortName") and not info.get("longName"):
                 continue  # empty — ticker not found

@@ -8,10 +8,9 @@ Workflow:
   4. Write structured valuation report with verdict (Rich / Fair / Cheap)
 """
 
-import json
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 
-from langchain_core.messages import HumanMessage, SystemMessage
-
+from tradingagents.agents.utils.analyst_turn import invoke_analyst
 from tradingagents.agents.utils.valuation_tools import (
     get_peer_comparables,
     get_valuation_metrics,
@@ -26,10 +25,11 @@ def create_valuation_analyst(llm):
         trade_date: str = state["trade_date"]
 
         tools = [get_valuation_metrics, get_peer_comparables]
-        llm_with_tools = llm.bind_tools(tools)
 
-        system_prompt = SystemMessage(
-            content="""You are a sell-side equity research analyst specializing in fundamental valuation.
+        system_message = f"""You are a sell-side equity research analyst specializing in fundamental valuation.
+
+The company is {ticker}. The analysis date is {trade_date}. Treat that date as 'now'.
+Continue from the conversation in the messages, including prior tool calls and tool results.
 
 Your task is to write a rigorous **Valuation** section for an equity research report.
 You must answer three questions:
@@ -99,26 +99,22 @@ Fill in the key sector-appropriate multiples. Use ↑ / ↓ / = for direction.
 TONE: Analytical, precise, sell-side quality. Use specific numbers everywhere.
 Do NOT write generic statements like "the stock appears fairly valued." Show the math.
 """
-        )
 
-        human_prompt = HumanMessage(
-            content=(
-                f"Please perform a complete valuation analysis for **{ticker}** "
-                f"as of **{trade_date}**.\n\n"
-                f"Follow the workflow: call get_valuation_metrics first, then identify "
-                f"peers, call get_peer_comparables, then write the full valuation report."
-            )
+        prompt = ChatPromptTemplate.from_messages(
+            [
+                ("system", "{system_message}"),
+                MessagesPlaceholder(variable_name="messages"),
+            ]
         )
-
-        messages = [system_prompt, human_prompt]
-        result = llm_with_tools.invoke(messages)
+        prompt = prompt.partial(system_message=system_message)
+        result = invoke_analyst(llm, prompt, state["messages"], tools)
 
         report = ""
         if not result.tool_calls:
             report = result.content
 
         return {
-            "messages": messages + [result],
+            "messages": [result],
             "valuation_report": report,
         }
 

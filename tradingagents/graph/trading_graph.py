@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 import yfinance as yf
-from langgraph.prebuilt import ToolNode
 
 # Import the abstract tool methods from agent_utils
 from tradingagents.agents.utils.agent_utils import (
@@ -28,16 +27,25 @@ from tradingagents.agents.utils.agent_utils import (
     get_verified_market_snapshot,
     resolve_instrument_identity,
 )
+from tradingagents.agents.utils.memory import TradingMemoryLog
 from tradingagents.agents.utils.valuation_tools import (
     get_peer_comparables,
     get_valuation_metrics,
 )
-from tradingagents.agents.utils.memory import TradingMemoryLog
 from tradingagents.dataflows.config import set_config
 from tradingagents.dataflows.utils import safe_ticker_component
 from tradingagents.default_config import DEFAULT_CONFIG
+from tradingagents.graph.tool_logging import LoggingToolNode
 from tradingagents.llm_clients import create_llm_client
+from tradingagents.llm_clients.agent_models import AgentLLMFactory
 from tradingagents.reporting import write_report_tree
+from tradingagents.research.flags import (
+    assert_desk_agents_allowed,
+    grading_enabled,
+    grading_horizons,
+    resolve_selected_analysts,
+    use_parallel_analysts,
+)
 
 from .checkpointer import checkpoint_step, clear_checkpoint, get_checkpointer, thread_id
 from .conditional_logic import ConditionalLogic
@@ -47,6 +55,33 @@ from .setup import GraphSetup
 from .signal_processing import SignalProcessor
 
 logger = logging.getLogger(__name__)
+
+
+def _config_of(graph) -> dict | None:
+    """The graph's config dict, or None for legacy callers and spec-mocks.
+
+    Tests invoke ``_resolve_pending_entries`` on ``MagicMock(spec=TradingAgentsGraph)``.
+    That spec has no ``config`` attribute, and a spec mock raises rather than
+    inventing one. No config means the historical grading path.
+    """
+    try:
+        config = object.__getattribute__(graph, "config")
+    except AttributeError:
+        return None
+    return config if isinstance(config, dict) else None
+
+
+def _publish_research_decision(final_state: dict) -> None:
+    """Surface the research memo as the decision when the desk PM did not run.
+
+    The per-name Portfolio Manager is off in the research terminal, so
+    ``final_trade_decision`` would otherwise stay empty. Downstream readers
+    (signal processor, desk adapter, saved state) keep using that field.
+    """
+    if not isinstance(final_state, dict):
+        return
+    if not final_state.get("final_trade_decision"):
+        final_state["final_trade_decision"] = final_state.get("investment_plan", "") or ""
 
 
 def _coerce_max_retries(value):
@@ -116,38 +151,49 @@ class TradingAgentsGraph:
         if self.callbacks:
             llm_kwargs["callbacks"] = self.callbacks
 
-        deep_client = create_llm_client(
-            provider=self.config["llm_provider"],
-            model=self.config["deep_think_llm"],
-            base_url=self.config.get("backend_url"),
-            **llm_kwargs,
-        )
-        quick_client = create_llm_client(
-            provider=self.config["llm_provider"],
-            model=self.config["quick_think_llm"],
-            base_url=self.config.get("backend_url"),
-            **llm_kwargs,
-        )
+        # Per-agent models (config/agent_models.yaml). When configured, every slot
+        # comes from the YAML and the config's quick/deep/debate models are not
+        # built at all (building them would call OpenRouter for model IDs the
+        # YAML replaced, e.g. a default gpt-5.5, and 404).
+        self.agent_models = AgentLLMFactory.from_config(self.config, self._agent_base_kwargs())
+        if self.agent_models is not None:
+            self.quick_thinking_llm = self.agent_models.slot_llm("quick")
+            self.deep_thinking_llm = self.agent_models.slot_llm("deep")
+            self.debate_llm = self.agent_models.slot_llm("debate")
+            logger.info(self.agent_models.summary())
+        else:
+            deep_client = create_llm_client(
+                provider=self.config["llm_provider"],
+                model=self.config["deep_think_llm"],
+                base_url=self.config.get("backend_url"),
+                **llm_kwargs,
+            )
+            quick_client = create_llm_client(
+                provider=self.config["llm_provider"],
+                model=self.config["quick_think_llm"],
+                base_url=self.config.get("backend_url"),
+                **llm_kwargs,
+            )
 
-        # ── Debate LLM (bull/bear/risk analysts) ──────────────────────────────
-        # Falls back to quick_think settings if no dedicated debate config is set.
-        # Debate nodes get plain kwargs only — no reasoning-effort / thinking-level
-        # flags (those belong on the deep model, not fast advocates).
-        debate_provider = self.config.get("debate_llm_provider") or self.config["llm_provider"]
-        debate_model    = self.config.get("debate_llm_model")    or self.config["quick_think_llm"]
-        debate_url      = self.config.get("debate_backend_url")  or self.config.get("backend_url")
-        debate_kwargs   = {"callbacks": self.callbacks} if self.callbacks else {}
+            # ── Debate LLM (bull/bear/risk analysts) ──────────────────────────────
+            # Falls back to quick_think settings if no dedicated debate config is set.
+            # Debate nodes get plain kwargs only — no reasoning-effort / thinking-level
+            # flags (those belong on the deep model, not fast advocates).
+            debate_provider = self.config.get("debate_llm_provider") or self.config["llm_provider"]
+            debate_model    = self.config.get("debate_llm_model")    or self.config["quick_think_llm"]
+            debate_url      = self.config.get("debate_backend_url")  or self.config.get("backend_url")
+            debate_kwargs   = {"callbacks": self.callbacks} if self.callbacks else {}
 
-        debate_client = create_llm_client(
-            provider=debate_provider,
-            model=debate_model,
-            base_url=debate_url,
-            **debate_kwargs,
-        )
+            debate_client = create_llm_client(
+                provider=debate_provider,
+                model=debate_model,
+                base_url=debate_url,
+                **debate_kwargs,
+            )
 
-        self.deep_thinking_llm = deep_client.get_llm()
-        self.quick_thinking_llm = quick_client.get_llm()
-        self.debate_llm = debate_client.get_llm()
+            self.deep_thinking_llm = deep_client.get_llm()
+            self.quick_thinking_llm = quick_client.get_llm()
+            self.debate_llm = debate_client.get_llm()
 
 
         self.memory_log = TradingMemoryLog(self.config)
@@ -156,9 +202,12 @@ class TradingAgentsGraph:
         self.tool_nodes = self._create_tool_nodes()
 
         # Initialize components
+        guards = self.config.get("agent_guardrails") or {}
         self.conditional_logic = ConditionalLogic(
             max_debate_rounds=self.config["max_debate_rounds"],
             max_risk_discuss_rounds=self.config["max_risk_discuss_rounds"],
+            max_tool_calls=int(guards.get("max_tool_calls", 10)),
+            max_identical_tool_calls=int(guards.get("max_identical_tool_calls", 3)),
         )
         self.graph_setup = GraphSetup(
             self.quick_thinking_llm,
@@ -166,13 +215,16 @@ class TradingAgentsGraph:
             self.debate_llm,
             self.tool_nodes,
             self.conditional_logic,
+            agent_llm=self.agent_models.llm if self.agent_models is not None else None,
         )
 
         self.propagator = Propagator(
             max_recur_limit=self.config.get("max_recur_limit", 100),
         )
-        self.reflector = Reflector(self.quick_thinking_llm)
-        self.signal_processor = SignalProcessor(self.quick_thinking_llm)
+        self.reflector = Reflector(self._agent_llm("reflection", self.quick_thinking_llm))
+        self.signal_processor = SignalProcessor(
+            self._agent_llm("signal_processing", self.quick_thinking_llm)
+        )
 
         # State tracking
         self.curr_state = None
@@ -180,19 +232,41 @@ class TradingAgentsGraph:
         self.log_states_dict = {}  # date to full state dict
 
         # Graph-shape-affecting run choices, kept for the checkpoint signature.
-        self.selected_analysts = tuple(selected_analysts)
+        # Research mode rewrites the historical analyst default and drops
+        # agents whose flags are off. The agent modules are still imported.
+        assert_desk_agents_allowed(self.config)
+        self.selected_analysts = tuple(resolve_selected_analysts(selected_analysts, self.config))
 
         # Set up the graph: keep the workflow for recompilation with a checkpointer.
         debate_mode = str(self.config.get("debate_mode", "5"))
-        parallel_analysts = bool(self.config.get("parallel_analysts", True))
+        parallel_analysts = use_parallel_analysts(
+            self.config, bool(self.config.get("parallel_analysts", True))
+        )
         self.workflow = self.graph_setup.setup_graph(
-            selected_analysts,
+            self.selected_analysts,
             debate_mode=debate_mode,
             parallel_analysts=parallel_analysts,
+            config=self.config,
         )
         self.graph = self.workflow.compile()
         self._checkpointer_ctx = None
         self._resuming = False
+
+    def _agent_base_kwargs(self) -> dict[str, Any]:
+        """Kwargs shared by every per-agent client (callbacks, retries, max_tokens)."""
+        kwargs: dict[str, Any] = {}
+        if self.callbacks:
+            kwargs["callbacks"] = self.callbacks
+        if self.config.get("llm_max_retries") is not None:
+            kwargs["max_retries"] = _coerce_max_retries(self.config["llm_max_retries"])
+        if self.config.get("max_tokens") is not None:
+            kwargs["max_tokens"] = _coerce_max_tokens(self.config["max_tokens"])
+        return kwargs
+
+    def _agent_llm(self, agent: str, slot_llm: Any) -> Any:
+        if self.agent_models is None:
+            return slot_llm
+        return self.agent_models.llm(agent)
 
     def _get_provider_kwargs(self) -> dict[str, Any]:
         """Get provider-specific kwargs for LLM client creation."""
@@ -238,10 +312,10 @@ class TradingAgentsGraph:
 
         return kwargs
 
-    def _create_tool_nodes(self) -> dict[str, ToolNode]:
+    def _create_tool_nodes(self) -> dict[str, LoggingToolNode]:
         """Create tool nodes for different data sources using abstract methods."""
         return {
-            "market": ToolNode(
+            "market": LoggingToolNode(
                 [
                     # Core stock data tools
                     get_stock_data,
@@ -253,7 +327,7 @@ class TradingAgentsGraph:
                     get_verified_market_snapshot,
                 ]
             ),
-            "market_technician": ToolNode(
+            "market_technician": LoggingToolNode(
                 [
                     # Same price/indicator tools; the analyst focuses on macro/
                     # breadth/intermarket/volume structure rather than the indicator sweep.
@@ -261,13 +335,13 @@ class TradingAgentsGraph:
                     get_indicators,
                 ]
             ),
-            "social": ToolNode(
+            "social": LoggingToolNode(
                 [
                     # News tools for social media analysis
                     get_news,
                 ]
             ),
-            "news": ToolNode(
+            "news": LoggingToolNode(
                 [
                     # News and insider information
                     get_news,
@@ -277,7 +351,7 @@ class TradingAgentsGraph:
                     get_prediction_markets,
                 ]
             ),
-            "fundamentals": ToolNode(
+            "fundamentals": LoggingToolNode(
                 [
                     # Fundamental analysis tools
                     get_fundamentals,
@@ -286,7 +360,7 @@ class TradingAgentsGraph:
                     get_income_statement,
                 ]
             ),
-            "valuation": ToolNode([get_valuation_metrics, get_peer_comparables]),
+            "valuation": LoggingToolNode([get_valuation_metrics, get_peer_comparables]),
         }
 
     def _resolve_benchmark(self, ticker: str) -> str:
@@ -366,6 +440,12 @@ class TradingAgentsGraph:
     def _resolve_pending_entries(self, ticker: str) -> None:
         """Resolve pending log entries for ticker at the start of a new run.
 
+        Returns immediately when T+5 / T+20 grading is disabled. The fetch
+        and reflection code below is unchanged for the legacy single-horizon
+        path. With ``grading_horizons`` set (the research-terminal opt-in),
+        both windows are written into the one reflection so the pending
+        entry is still consumed once.
+
         Fetches returns for each same-ticker pending entry, generates reflections,
         then writes all updates in a single atomic batch write to avoid redundant I/O.
         Skips entries whose price data is not yet available (too recent or delisted).
@@ -373,6 +453,10 @@ class TradingAgentsGraph:
         Trade-off: only same-ticker entries are resolved per run.  Entries for
         other tickers accumulate until that ticker is run again.
         """
+        horizons = grading_horizons(_config_of(self))
+        if horizons is not None and not horizons:
+            return
+
         pending = [e for e in self.memory_log.get_pending_entries() if e["ticker"] == ticker]
         if not pending:
             return
@@ -380,17 +464,41 @@ class TradingAgentsGraph:
         benchmark = self._resolve_benchmark(ticker)
         updates = []
         for entry in pending:
-            raw, alpha, days, resolution_date = self._fetch_returns(
-                ticker, entry["date"], benchmark=benchmark,
-            )
-            if raw is None:
-                continue  # price not available yet — try again next run
-            reflection = self.reflector.reflect_on_final_decision(
-                final_decision=entry.get("decision", ""),
-                raw_return=raw,
-                alpha_return=alpha,
-                benchmark_name=benchmark,
-            )
+            if horizons is None:
+                raw, alpha, days, resolution_date = self._fetch_returns(
+                    ticker, entry["date"], benchmark=benchmark,
+                )
+                if raw is None:
+                    continue  # price not available yet — try again next run
+                reflection = self.reflector.reflect_on_final_decision(
+                    final_decision=entry.get("decision", ""),
+                    raw_return=raw,
+                    alpha_return=alpha,
+                    benchmark_name=benchmark,
+                )
+            else:
+                legs = []
+                primary = None
+                for horizon in horizons:
+                    raw, alpha, days, resolution_date = self._fetch_returns(
+                        ticker, entry["date"], holding_days=horizon, benchmark=benchmark,
+                    )
+                    if raw is None:
+                        legs.append(f"T+{horizon}: outcome not yet knowable")
+                        continue
+                    legs.append(f"T+{horizon}: raw {raw:+.1%}, alpha {alpha:+.1%}")
+                    if primary is None:
+                        primary = (raw, alpha, days, resolution_date)
+                if primary is None:
+                    continue
+                raw, alpha, days, resolution_date = primary
+                reflection = self.reflector.reflect_on_final_decision(
+                    final_decision=entry.get("decision", ""),
+                    raw_return=raw,
+                    alpha_return=alpha,
+                    benchmark_name=benchmark,
+                )
+                reflection = reflection.rstrip() + "\n" + "\n".join(legs)
             updates.append({
                 "ticker": ticker,
                 "trade_date": entry["date"],
@@ -411,8 +519,15 @@ class TradingAgentsGraph:
         memory-log entries on ``ticker`` without running a full analysis. Hosts
         (e.g. a UI's periodic "refresh outcomes" action) call this on a schedule
         so decisions that were too recent to score at analysis time get resolved
-        later. Thin wrapper over :meth:`_resolve_pending_entries`.
+        later. Thin wrapper over :meth:`_resolve_pending_entries`. A disabled
+        T+5 / T+20 flag returns without reading or writing the log.
         """
+        if not grading_enabled(_config_of(self)):
+            logger.info(
+                "T+5/T+20 grading is disabled; not writing TradingMemoryLog outcomes for %s",
+                ticker,
+            )
+            return
         self._resolve_pending_entries(ticker)
 
     def resolve_all_pending(self) -> list[str]:
@@ -421,7 +536,11 @@ class TradingAgentsGraph:
         Returns the sorted list of tickers that were successfully resolved. One
         ticker's failure (e.g. a transient LLM error) does not abort the batch —
         the rest are still processed and the failed ticker is retried next run.
+        Returns an empty list while T+5 / T+20 grading is disabled.
         """
+        if not grading_enabled(_config_of(self)):
+            logger.info("T+5/T+20 grading is disabled; skipping TradingMemoryLog outcome sweep")
+            return []
         tickers = sorted({e["ticker"] for e in self.memory_log.get_pending_entries()})
         resolved = []
         for ticker in tickers:
@@ -468,8 +587,30 @@ class TradingAgentsGraph:
             f"risk={self.config['max_risk_discuss_rounds']}",
             f"advocate_mode={self.config.get('debate_mode', '5')}",
             f"parallel_analysts={str(self.config.get('parallel_analysts', True)).lower()}",
+            f"terminal={self.config.get('terminal_mode', 'legacy')}",
             f"asset={asset_type}",
         ])
+
+    def _research_source(self, company_name: str) -> dict:
+        """Verified SEC + EOD record for a research run. Empty on the desk."""
+        from tradingagents.research.flags import terminal_mode
+        from tradingagents.research.metrics import load_verified_metrics
+        from tradingagents.research.numeric_screen import flag_missing_bank_cet1
+        from tradingagents.research.universe import load_universe
+
+        if terminal_mode(self.config) != "research":
+            return {}
+        record = load_verified_metrics(company_name)
+        sector = None
+        try:
+            symbol = company_name.strip().upper()
+            for row in load_universe(config=self.config):
+                if row.ticker == symbol:
+                    sector = row.screen_sector()
+                    break
+        except (FileNotFoundError, ValueError):
+            sector = None
+        return flag_missing_bank_cet1(record, sector=sector)
 
     def propagate(self, company_name, trade_date, asset_type: str = "stock"):
         """Run the trading agents graph for a company on a specific date.
@@ -489,8 +630,10 @@ class TradingAgentsGraph:
         """
         self.ticker = company_name
 
-        # Resolve any pending memory-log entries for this ticker before the pipeline runs.
-        self._resolve_pending_entries(company_name)
+        # T+5 / T+20 grading. Off in the research terminal; the method is the
+        # same one the desk used, and it runs again when the flag is on.
+        if grading_enabled(_config_of(self)):
+            self._resolve_pending_entries(company_name)
 
         with self.checkpoint_scope(company_name, trade_date, asset_type) as thread_id_value:
             return self._run_graph(
@@ -593,7 +736,8 @@ class TradingAgentsGraph:
         self.ticker = company_name
 
         # Realize prior pending outcomes first (parity with propagate()).
-        self._resolve_pending_entries(company_name)
+        if grading_enabled(_config_of(self)):
+            self._resolve_pending_entries(company_name)
 
         # Point-in-time memory gate (parity with _run_graph / #1251).
         past_context = self.memory_log.get_past_context(
@@ -606,6 +750,7 @@ class TradingAgentsGraph:
             asset_type=asset_type,
             past_context=past_context,
             instrument_context=instrument_context,
+            source_fundamentals=self._research_source(company_name),
         )
         # Pass the graph's callbacks so tool-execution stats are tracked, mirroring
         # the CLI streaming path (LLM stats come via the LLM constructor callbacks).
@@ -618,14 +763,16 @@ class TradingAgentsGraph:
             yield chunk
 
         self.curr_state = final_state
+        _publish_research_decision(final_state)
 
         # Side effects the raw stream path would otherwise skip (see _run_graph).
         self._log_state(trade_date, final_state)
-        self.memory_log.store_decision(
-            ticker=company_name,
-            trade_date=trade_date,
-            final_trade_decision=final_state["final_trade_decision"],
-        )
+        if grading_enabled(_config_of(self)):
+            self.memory_log.store_decision(
+                ticker=company_name,
+                trade_date=trade_date,
+                final_trade_decision=final_state.get("final_trade_decision", ""),
+            )
 
     def _run_graph(self, company_name, trade_date, asset_type: str = "stock",
                    checkpoint_thread_id: str | None = None):
@@ -644,6 +791,7 @@ class TradingAgentsGraph:
             asset_type=asset_type,
             past_context=past_context,
             instrument_context=instrument_context,
+            source_fundamentals=self._research_source(company_name),
         )
         args = self.propagator.get_graph_args()
 
@@ -678,21 +826,23 @@ class TradingAgentsGraph:
 
         # Store current state for reflection.
         self.curr_state = final_state
+        _publish_research_decision(final_state)
 
         # Log state to disk.
         self._log_state(trade_date, final_state)
 
-        # Store decision for deferred reflection on the next same-ticker run.
-        self.memory_log.store_decision(
-            ticker=company_name,
-            trade_date=trade_date,
-            final_trade_decision=final_state["final_trade_decision"],
-        )
+        # T+5 / T+20 grading into TradingMemoryLog. Skipped while the flag is off.
+        if grading_enabled(_config_of(self)):
+            self.memory_log.store_decision(
+                ticker=company_name,
+                trade_date=trade_date,
+                final_trade_decision=final_state.get("final_trade_decision", ""),
+            )
 
         # Clear checkpoint on successful completion to avoid stale state.
         self.clear_checkpoint_on_success(company_name, trade_date, asset_type)
 
-        return final_state, self.process_signal(final_state["final_trade_decision"])
+        return final_state, self.process_signal(final_state.get("final_trade_decision", ""))
 
     def _log_state(self, trade_date, final_state):
         """Log the final state to a JSON file."""
@@ -714,7 +864,8 @@ class TradingAgentsGraph:
                     "judge_decision"
                 ],
             },
-            "trader_investment_decision": final_state["trader_investment_plan"],
+            "trader_investment_decision": final_state.get("trader_investment_plan", ""),
+            "fact_check_report": final_state.get("fact_check_report", ""),
             "risk_debate_state": {
                 "aggressive_history": final_state["risk_debate_state"]["aggressive_history"],
                 "conservative_history": final_state["risk_debate_state"]["conservative_history"],
@@ -723,7 +874,7 @@ class TradingAgentsGraph:
                 "judge_decision": final_state["risk_debate_state"]["judge_decision"],
             },
             "investment_plan": final_state["investment_plan"],
-            "final_trade_decision": final_state["final_trade_decision"],
+            "final_trade_decision": final_state.get("final_trade_decision", ""),
         }
 
         # Save to file. Reject ticker values that would escape the

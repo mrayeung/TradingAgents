@@ -102,17 +102,84 @@ class ResearchPlan(BaseModel):
             "including position sizing guidance consistent with the rating."
         ),
     )
+    # One-page research memo. Optional so plans produced before these fields
+    # existed, and providers that omit them, still validate.
+    moat_call: str = Field(
+        default="",
+        description=(
+            "Moat call: none, narrow, or wide, plus the evidence that decides it. "
+            "Empty when the run is not a research-terminal memo."
+        ),
+    )
+    fair_value_low: float | None = Field(
+        default=None,
+        description="Low end of the fair-value range in the quote currency.",
+    )
+    fair_value_high: float | None = Field(
+        default=None,
+        description="High end of the fair-value range in the quote currency.",
+    )
+    key_debate: str = Field(
+        default="",
+        description="The single bull-versus-bear disagreement that decides the rating.",
+    )
+    kill_criteria: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Two or three measurable kill criteria. Each names a metric, a "
+            "direction, and a threshold a later quarterly check can evaluate."
+        ),
+    )
+    cash_runway: str | None = Field(
+        default=None,
+        description="Catalyst lane only: cash runway. Omit for a quality memo.",
+    )
+    event_date: str | None = Field(
+        default=None,
+        description="Catalyst lane only: event date (YYYY-MM-DD).",
+    )
+    implied_odds: str | None = Field(
+        default=None,
+        description="Catalyst lane only: implied odds of the event.",
+    )
+
+    @field_validator("fair_value_low", "fair_value_high", mode="before")
+    @classmethod
+    def _nullish_fair_value(cls, v):
+        return _coerce_optional_float(v)
 
 
 def render_research_plan(plan: ResearchPlan) -> str:
     """Render a ResearchPlan to markdown for storage and the trader's prompt context."""
-    return "\n".join([
+    parts = [
         f"**Recommendation**: {plan.recommendation.value}",
         "",
         f"**Rationale**: {plan.rationale}",
         "",
         f"**Strategic Actions**: {plan.strategic_actions}",
-    ])
+    ]
+    memo_bits = []
+    if plan.moat_call:
+        memo_bits.append(f"**Moat call**: {plan.moat_call}")
+    if plan.fair_value_low is not None or plan.fair_value_high is not None:
+        low = "n/a" if plan.fair_value_low is None else plan.fair_value_low
+        high = "n/a" if plan.fair_value_high is None else plan.fair_value_high
+        memo_bits.append(f"**Fair-value range**: {low} – {high}")
+    if plan.key_debate:
+        memo_bits.append(f"**Key debate**: {plan.key_debate}")
+    if plan.kill_criteria:
+        lines = "\n".join(f"- {item}" for item in plan.kill_criteria)
+        memo_bits.append(f"**Kill criteria**:\n{lines}")
+    if plan.cash_runway or plan.event_date or plan.implied_odds:
+        memo_bits.append(
+            "**Catalyst**: "
+            f"runway {plan.cash_runway or 'n/a'}; "
+            f"event {plan.event_date or 'n/a'}; "
+            f"implied odds {plan.implied_odds or 'n/a'}"
+        )
+    if memo_bits:
+        parts.extend(["", *memo_bits])
+    return "\n".join(parts)
 
 
 # ---------------------------------------------------------------------------

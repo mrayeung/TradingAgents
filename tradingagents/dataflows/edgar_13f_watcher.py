@@ -19,17 +19,43 @@ Cron (daily during filing windows):
 
 import argparse
 import json
-import os
 import re
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 import requests
 
+from tradingagents.dataflows.sec_edgar import sec_user_agent
+from tradingagents.runtime.retry_policy import (
+    CircuitOpenError,
+    call_with_retry,
+    raise_if_retryable,
+)
+
 # ─────────────────────────────────────────────────────────────
 # CONFIGURATION
 # ─────────────────────────────────────────────────────────────
+
+def _edgar_get(url: str, timeout: int):
+    """GET an EDGAR URL. Transient statuses retry; a 4xx returns as-is."""
+
+    def attempt():
+        resp = requests.get(url, headers={"User-Agent": sec_user_agent()}, timeout=timeout)
+        raise_if_retryable(resp)
+        return resp
+
+    try:
+        return call_with_retry(attempt)
+    except CircuitOpenError as exc:
+        print(f"  [WARN] {exc}")
+
+        class _Skipped:
+            status_code = 503
+            text = ""
+
+        return _Skipped()
+
 
 WATCHED_CIKS = {
     "0001067983": "Berkshire Hathaway",
@@ -53,7 +79,7 @@ EDGAR_EFTS_URL = "https://efts.sec.gov/LATEST/search-index"
 EDGAR_SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
 EDGAR_FILING_URL = "https://www.sec.gov/Archives/edgar/data/{cik}/{accession_clean}/{doc}"
 
-HEADERS = {"User-Agent": "Oasis Terminal allan.yeung@gmail.com"}  # SEC requires a real User-Agent
+# SEC requires a User-Agent. Set SEC_USER_AGENT; see sec_user_agent().
 
 # ─────────────────────────────────────────────────────────────
 # SEEN FILINGS LOG
@@ -77,7 +103,7 @@ def get_latest_13f(cik: str) -> dict | None:
     Returns: { accession_number, filing_date, document_url } or None
     """
     url = EDGAR_SUBMISSIONS_URL.format(cik=cik.lstrip("0"))
-    resp = requests.get(url, headers=HEADERS, timeout=15)
+    resp = _edgar_get(url, 15)
     if resp.status_code != 200:
         print(f"  [WARN] Could not fetch submissions for CIK {cik}: {resp.status_code}")
         return None
@@ -124,19 +150,19 @@ def fetch_holdings(cik: str, accession_number: str, primary_doc: str) -> list[di
             accession_clean=accession_clean,
             doc=doc_name
         )
-        resp = requests.get(doc_url, headers=HEADERS, timeout=20)
+        resp = _edgar_get(doc_url, 20)
         if resp.status_code == 200 and "<informationTable" in resp.text:
             return _parse_holdings_xml(resp.text)
 
     # Fallback: fetch the filing index to find the XML
     index_url = f"https://www.sec.gov/Archives/edgar/data/{cik_clean}/{accession_clean}/{accession_number}-index.htm"
-    resp = requests.get(index_url, headers=HEADERS, timeout=15)
+    resp = _edgar_get(index_url, 15)
     if resp.status_code == 200:
         # Find XML document link in the index
         match = re.search(r'href="([^"]+\.xml)"', resp.text, re.IGNORECASE)
         if match:
             xml_url = "https://www.sec.gov" + match.group(1)
-            resp = requests.get(xml_url, headers=HEADERS, timeout=20)
+            resp = _edgar_get(xml_url, 20)
             if resp.status_code == 200:
                 return _parse_holdings_xml(resp.text)
 
@@ -158,7 +184,7 @@ def _parse_holdings_xml(xml_text: str) -> list[dict]:
 
     holdings = []
     for entry in root.findall(".//infoTable"):
-        def get(tag):
+        def get(tag, entry=entry):
             el = entry.find(tag)
             return el.text.strip() if el is not None and el.text else ""
 
@@ -287,7 +313,7 @@ def process_cik(cik: str, institution: str, seen: dict) -> dict | None:
 
     filing = get_latest_13f(cik)
     if not filing:
-        print(f"  No 13F found.")
+        print("  No 13F found.")
         return None
 
     accession = filing["accession_number"]
@@ -302,7 +328,7 @@ def process_cik(cik: str, institution: str, seen: dict) -> dict | None:
     # Fetch current holdings
     current_holdings = fetch_holdings(cik, accession, filing["primary_document"])
     if not current_holdings:
-        print(f"  [WARN] No holdings parsed.")
+        print("  [WARN] No holdings parsed.")
         return None
 
     print(f"  Parsed {len(current_holdings)} positions.")
@@ -384,7 +410,7 @@ def main():
     if results:
         print(f"\n✅  Processed {len(results)} new filing(s).")
     else:
-        print(f"\n  No new filings found across watched institutions.")
+        print("\n  No new filings found across watched institutions.")
 
 if __name__ == "__main__":
     main()

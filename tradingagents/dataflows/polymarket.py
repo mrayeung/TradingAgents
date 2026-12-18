@@ -15,6 +15,8 @@ from datetime import datetime, timezone
 
 import requests
 
+from tradingagents.runtime.retry_policy import call_with_retry, raise_if_retryable
+
 logger = logging.getLogger(__name__)
 
 GAMMA_BASE = "https://gamma-api.polymarket.com"
@@ -27,11 +29,15 @@ DEFAULT_LIMIT = 6
 
 
 def _request(path: str, params: dict) -> dict:
-    response = requests.get(
-        f"{GAMMA_BASE}/{path}", params=params, timeout=REQUEST_TIMEOUT
-    )
-    response.raise_for_status()
-    return response.json()
+    def attempt():
+        response = requests.get(
+            f"{GAMMA_BASE}/{path}", params=params, timeout=REQUEST_TIMEOUT
+        )
+        raise_if_retryable(response)
+        response.raise_for_status()
+        return response
+
+    return call_with_retry(attempt).json()
 
 
 def _parse_json_list(value) -> list:

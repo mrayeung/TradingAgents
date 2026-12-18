@@ -6,6 +6,197 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Breaking changes within the 0.x line are called out explicitly.
 
+## [Unreleased]
+
+### Added
+
+- **Three-tier research lane.** Tier 0 is the code screen. Tier 1 is one
+  Flash memo per passer. Tier 2 promotes the top 3 per sector plus
+  materiality and catalyst hits. The research clock is 00:30 PT with
+  concurrency 8. The desk stays at 05:30 and 12:30 PT.
+
+- **Valuation report, clause-bounded fact check, and 28 names.** Bull,
+  Bear, and the Research Manager see `valuation_report`. Fact check binds
+  a number to the nearest label in the same clause. The universe adds 28
+  names (449). `PCAR` uses the captive-finance exclusion. `RCI` and
+  `LNVGY` are manual coverage. `MNST` is debt-free as of 2026-12-18.
+  `NVR` uses a $910m FY2025 10-K debt override. Ranking caps ROIC at 100%.
+
+- **High-reasoning reports and feed telemetry.** High-reasoning nodes
+  get a 16384-token completion cap, and an empty `length` stop retries
+  once at a lower effort. Finnhub, SEC, Yahoo, Google News, and EODHD
+  share the per-run feed counters. EODHD error text redacts `api_token`.
+
+- **Debt-free allowlist.** Dated entries (`CPRT`, `EME`, `SFM`) zero
+  funded debt. `EME` keeps finance leases. `SFM` keeps the lease-adjusted
+  retail leverage. `MNST` stays pending and in review.
+
+- **Operating-capital ROIC and financials debt skip.** Negative equity or
+  invested capital uses NOPAT over net PP&E plus net working capital, flagged
+  `roic_operating_capital`. Financials skip every corporate debt check.
+  Current `SeniorNotes` and `LiabilityRelatedToSaleOfFutureRoyalties` count
+  as debt.
+
+- **Screen debt lines, EBIT fallback, and SEC contact.** A current low
+  coupon is `low_implied_rate`, not a data gap. `InterestIncomeExpense*Net`
+  is not interest expense. A debt tag that stopped more than 18 months ago
+  is `debt_line_discontinued` and routes to review. Stale operating income
+  falls back to pretax plus interest. Capex, operating cash flow, and FCF
+  alignment use the newest period across candidate tags. `DE` and `FWONK`
+  are manual coverage. SEC requests read `SEC_USER_AGENT`.
+
+- **Valuation units, forced analyst reports, and immaterial SBC.**
+  Dividend yield and debt/equity keep yfinance's percent units. A tool
+  cap writes the analyst report with tools unbound. `get_macro_indicators`
+  is hidden without `FRED_API_KEY`. Research fundamentals are one complete
+  SEC record. Fact check pairs a metric label with its own number. Non-tech
+  names with no current material SBC line use SBC = 0
+  (`sbc_not_separately_reported`).
+
+- **10-K screen versus manual coverage.** A filer whose latest annual
+  form is a 20-F or 40-F is `manual coverage` and needs a second source.
+  It is outside pass, fail, and the data-gap rate. A current 10-K stays in
+  the screen. FCF conversion is a three-year sum of aligned years, and the
+  low-earnings FCF margin floor is 10%. ESOP expense is not generic SBC.
+  A stale interest-expense tag does not hide a later net interest tag.
+
+- **Offline graph test.** A scripted chat model and stubbed tools run the
+  research lane and the trading-desk lane with no network. The test checks
+  the nodes, tool payloads on the next turn, the identical-call stop, and
+  non-zero cost and token accounting.
+
+- **Tool nodes are invoked, not called.** The per-agent budget wrapper
+  enters a LangGraph `ToolNode` through `invoke`, so `tools_fundamentals`
+  no longer raises `TypeError: LoggingToolNode object is not callable`.
+
+- **LLM invoke retry no longer calls `super()` inside a lambda.** The
+  bound parent `invoke` is captured first, in all five chat clients.
+  A reported `usage.cost` is added to the agent budget. When that field is
+  absent, spend is tokens times the pinned model price and `cost_estimated`
+  is set. Each agent also has a token cap. Missing cost is not recorded as `$0`.
+
+- **Shared retry policy and agent guardrails.** LLM and data calls retry
+  only transient HTTP 429 and 500–504, timeouts, and connection errors, with
+  backoff of 1s/2s/4s/8s plus jitter, four attempts, and `Retry-After`.
+  HTTP 400, 401, 402, 403, and 404 fail on the first attempt. Five
+  consecutive transient failures open a circuit breaker. Client SDKs use
+  `llm_max_retries=0`. Each agent stops after 10 tool calls or 3 identical
+  calls, and tool name, arguments, and payload are logged. Valuation keeps
+  `state["messages"]` across tool turns. OpenRouter `reasoning_details` is
+  passed back on the next tool turn. `TERMINAL_MODE=trading_desk` turns on
+  the trader, the three risk debators, and the portfolio manager.
+
+- **Per-input tag freshness and earnings-light FCF.** Capex, SBC, and
+  depreciation use the newest candidate tag, and FCF conversion is computed
+  only when FCF and net income share a fiscal year. When net income is at
+  or below zero, or under 2% of revenue, the gate is SBC-adjusted FCF margin
+  greater than zero. Midstream, utilities, telecom, and REITs cover interest
+  with EBITDA at 3x. A midstream self-funding deficit is review at or under
+  4.0x net debt/EBITDA and a fail above that.
+
+- **Not investable names and the midstream C-corp gate.** `ET` and `MPLX`
+  are `Not investable` in the universe and stay out of pass, fail, and the
+  data-gap rate. `WMB`, `KMI`, `ENB`, and `LNG` use ROIC of at least 7%,
+  net debt/EBITDA of at most 4.5x, and a two-year self-funding average.
+  DCF coverage is memo-only. `MPC` is recorded as the C-corp proxy for `MPLX`.
+
+- **Sector debt rules and midstream LPs.** Thresholds live in
+  `config/sector_debt_rules.yaml`. Tech may carry zero debt. Other sectors
+  treat a missing debt tag as a data gap unless the filing reports zero or
+  the name is on a dated allowlist. Debt-required sectors rank on the ROIC
+  minus after-tax cost-of-debt spread. `ET` and `MPLX` use the limited
+  partnership gates (self-funding, DCF coverage as a memo when it is not in
+  XBRL, 4.0x leverage, unit growth, no P/E, taxable accounts). Midstream
+  C-corps stay on the current gate. A filer with no SEC companyfacts is
+  `excluded`.
+
+- **EODHD prior-close cache.** Same-day repeats read an on-disk cache and
+  do not call EODHD again. Each run records call count, endpoint family
+  (`/eod/`, `/eod-bulk-last-day/`, FX pairs), and `price_source` on every
+  row. There is no default price fallback.
+
+- **Debt tags, lease debt, and utility FFO.** Combined debt
+  (`DebtLongtermAndShorttermCombinedAmount`), capital-lease obligations,
+  and nonoperating interest are read without stacking alternate totals.
+  Zero debt is assumed only when there is no current debt tag, no current
+  interest, and any older debt was under 5% of assets. Casinos, retail,
+  restaurants, and hotels add operating leases to debt after the interest
+  check. Utilities gate on FFO / total debt of at least 12% instead of a
+  5.5x net-debt cap; a proxy within 2 percentage points is `review`.
+
+- **Debt composition, CET1 memos, and proxy review.** Total debt sums the
+  current long-term pieces, short-term borrowings, and finance leases.
+  An interest rate outside 2%–12% is `debt_tag_partial` (a data gap). A
+  current balance sheet with no current debt tag is zero debt only when
+  the tighter rule above holds. Missing bank CET1 is memo-required; a
+  reported CET1 below 10% still fails. A proxy rate within 2 percentage
+  points of its threshold is `review`. The dry-run prints that bucket
+  and per-sector counts.
+
+- **Bank valuation tiers.** Justified P/TBV is `(ROTCE - g) / (COE - g)`.
+  Cheap and fair banks rank by the lowest price-to-justified multiple.
+  A rich multiple still passes the hard gates but is left out of the
+  new-buy rank. NII trend and fast loan growth are flags, not gates.
+
+- **Period, FX, banks, and sector ranks.** Companyfacts picks the newest
+  annual tag across aliases, and a required period older than 18 months is
+  a data gap. Non-USD filings are converted with the EODHD forex rate on
+  the prior-close date before price ratios. A missing universe file raises.
+  Banks are gated on ROTCE above 13% and CET1, with price to tangible book
+  used only to rank. The dry-run ranks passes inside each sector.
+
+- **Screen outcomes and sector proxies.** Missing inputs, including an
+  unpriced prior close, are `data_gap` and stay out of the rejected log.
+  Utilities use a 3-year CAGR of PP&E net and diluted EPS. REITs gate on an
+  FFO proxy and a 6.5 net-debt cap, and the memo is told to check the proxy
+  against reported AFFO. Midstream replaces FCF conversion with operating
+  cash flow over dividends paid of at least 1.5. Proxy fields are tagged
+  `source=sec_edgar_proxy`.
+
+- **SEC companyfacts plus EODHD prior close.** The numeric screen reads US
+  fundamentals from SEC EDGAR XBRL companyfacts (SBC-adjusted FCF is
+  operating cash flow minus capex minus SBC) and the prior close from the
+  EODHD EOD endpoint. EODHD `/fundamentals` and yfinance fundamentals are
+  not used. A name with no companyfacts is skipped as `no fundamentals source`.
+  The same record is what fact check and the research memo tools read.
+  `research --dry-run` prints elapsed time and a 421-name extrapolation.
+
+- **Universe sector map, EODHD symbols, and a screen dry-run.** The numeric
+  screen reads `tab` and `cluster` from `config/universe.csv` and applies
+  the financials, utilities, REIT, midstream, and commodities overrides
+  without a manual sector tag. Royalty clusters pass the commodities
+  price-taker rule. EODHD symbols gain `.US` when they have no exchange,
+  and `BRK.B` becomes `BRK-B.US`. `tradingagents research --dry-run` screens
+  without an LLM. `TERMINAL_MODE=desk` (or `OASIS_TERMINAL_MODE`) pins the
+  process to the trading desk.
+
+- **Master universe and research cadence.** `config/universe.csv`
+  (`ticker,tab,cluster,status,basket`) is the default list for the numeric
+  screen and the batch portfolio manager. `POST /research/one-off` screens
+  one ad-hoc name and can append it. Research mode reprices FCF yields daily
+  in code (`daily_code_only_reprice`, no LLM) and writes a new memo only on
+  an earnings date or a dated catalyst (`event_driven_memo`). The 5:30 AM PT
+  and 12:30 PM PT LLM clock is `trading_desk_twice_daily` and stays off
+  unless trading-desk mode is opted in.
+
+- **Research-screen gates.** SBC-adjusted FCF must be positive and FCF
+  conversion must clear a configurable floor; ROIC must be above 10%.
+  FCF yield ranks names and is not a hard cut. Financials, utilities,
+  REITs, midstream, and commodities use sector overrides. Entries are
+  tranches tied to dated catalysts. Omitted config stays in research
+  mode, and trading-desk agents require an explicit opt-in. Cash-target
+  weights are marked as proposals until backtested. The quarterly job
+  runs the first Monday on or after the 20th.
+
+- **Stock-picking research terminal.** The default graph is a one-batch
+  research run: numeric SBC-adjusted FCF / ROIC / net-debt screen (Basket 2
+  and FDA names skip the FCF cut), Fundamentals + Valuation + News (News
+  absorbs the Sentiment and Market briefs), bull/bear memo, deterministic
+  fact check, and a batch portfolio manager. Quant HMM sets a portfolio
+  cash target from the index regime and does not apply the READY gate.
+  Per-agent and per-loop flags default the trading-desk agents, trigger
+  loops, and T+5 / T+20 memory grading to off without removing their code.
+
 ## [0.4.0] — 2026-08-31
 
 Look-ahead and point-in-time fixes across the data and memory layers, clearer

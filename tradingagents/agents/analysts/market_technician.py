@@ -15,6 +15,7 @@ from tradingagents.agents.utils.agent_utils import (
     get_language_instruction,
     get_stock_data,
 )
+from tradingagents.agents.utils.analyst_turn import invoke_analyst
 
 _TECHNICIAN_PROMPT = """Act as an institutional Chartered Market Technician (CMT) and Macro Strategist. Your edge is the MACRO-TECHNICAL layer that single-name indicator analysis misses — market breadth, monetary-policy regime, intermarket/recession signals, and institutional volume structure — used to identify structural market tops and regime shifts. Analyze the current state of the broad market (S&P 500 / NYSE) and its implications for: [INSERT TICKER OR SECTOR]
 
@@ -87,8 +88,7 @@ def create_market_technician(llm):
         prompt = prompt.partial(current_date=current_date)
         prompt = prompt.partial(instrument_context=instrument_context)
 
-        chain = prompt | llm.bind_tools(tools)
-        result = chain.invoke(state["messages"])
+        result = invoke_analyst(llm, prompt, state["messages"], tools)
 
         report = ""
         if len(result.tool_calls) == 0:

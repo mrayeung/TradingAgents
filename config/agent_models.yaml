@@ -1,0 +1,36 @@
+# Per-agent model routing. Turn on with:
+#   TRADINGAGENTS_AGENT_MODELS=config/agent_models.yaml
+#
+# Every agent uses its slot (quick / debate / deep) unless overridden below.
+# Resolution, later wins: slot -> lane slot -> agent -> lane agent.
+# Lane comes from TERMINAL_MODE: "research" (default) or "trading_desk" (desk).
+#
+# Hosts are picked daily by tradingagents/llm_clients/openrouter_routing.py
+# (ZDR only, uptime >= 99%, fastest 25%, then cheapest). Don't add ":nitro".
+#
+# Reasoning: off | minimal | low | medium | high | xhigh  (quote "off": YAML reads off as false)
+# Pinned snapshots keep results comparable; bump them deliberately after an eval.
+
+provider: openrouter
+
+slots:
+  quick:  {model: deepseek/deepseek-v4.1-flash-1214, reasoning: "off"}
+  debate: {model: deepseek/deepseek-v4.1-flash-1214, reasoning: low}
+  deep:   {model: deepseek/deepseek-v4-pro-0813, reasoning: high}
+
+agents:
+  fundamentals_analyst: {reasoning: low}
+  portfolio_manager:
+    model: google/gemini-4-neon-20261118
+    fallback_models: [openai/gpt-6.2-sol-20261117]
+    reasoning: high
+  # Eval challengers, enable only if they win the 20-name blind test:
+  # bear_researcher:      {model: <Kimi K3.1 ID>}
+  # conservative_debator: {model: <Kimi K3.1 ID>}
+
+lanes:
+  desk:
+    deep: {reasoning: "off"}
+    agents:
+      fundamentals_analyst: {reasoning: "off"}
+      portfolio_manager: {reasoning: low}

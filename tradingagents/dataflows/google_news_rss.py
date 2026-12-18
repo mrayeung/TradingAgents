@@ -18,6 +18,8 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
 
+from tradingagents.dataflows.feed_telemetry import note_live_call
+
 logger = logging.getLogger(__name__)
 
 _HEADERS = {"User-Agent": "TradingAgents/1.0 (research tool; contact@example.com)"}
@@ -39,8 +41,9 @@ def _fetch_rss(url: str) -> list:
     except ImportError:
         raise GoogleNewsUnavailableError(
             "feedparser not installed — run: pip install feedparser"
-        )
+        ) from None
     try:
+        note_live_call("google_news")
         req = urllib.request.Request(url, headers=_HEADERS)
         with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
             content = resp.read()

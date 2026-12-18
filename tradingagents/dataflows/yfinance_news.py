@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 import yfinance as yf
 from dateutil.relativedelta import relativedelta
 
+from tradingagents.dataflows.feed_telemetry import note_live_call
+
 from .config import get_config
 from .date_window import in_window
 from .stockstats_utils import yf_retry
@@ -83,6 +85,7 @@ def get_news_yfinance(
     canonical = normalize_symbol(ticker)
     resolved = "" if canonical == ticker else f" (resolved to {canonical})"
     try:
+        note_live_call("yfinance")
         stock = yf.Ticker(canonical)
         news = yf_retry(lambda: stock.get_news(count=article_limit))
 
@@ -150,6 +153,7 @@ def get_global_news_yfinance(
 
     try:
         for query in search_queries:
+            note_live_call("yfinance")
             search = yf_retry(lambda q=query: yf.Search(
                 query=q,
                 news_count=limit,

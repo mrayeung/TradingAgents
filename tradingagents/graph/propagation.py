@@ -22,6 +22,7 @@ class Propagator:
         asset_type: str = "stock",
         past_context: str = "",
         instrument_context: str = "",
+        source_fundamentals: dict | None = None,
     ) -> dict[str, Any]:
         """Create the initial state for the agent graph.
 
@@ -66,8 +67,14 @@ class Propagator:
             "market_technician_report": "",
             "quantitative_report": "",
             "fundamentals_report": "",
+            "valuation_report": "",
             "sentiment_report": "",
             "news_report": "",
+            "investment_plan": "",
+            "trader_investment_plan": "",
+            "final_trade_decision": "",
+            "fact_check_report": "",
+            "source_fundamentals": dict(source_fundamentals or {}),
         }
 
     def get_graph_args(self, callbacks: list | None = None) -> dict[str, Any]:

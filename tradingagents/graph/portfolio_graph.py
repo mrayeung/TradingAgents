@@ -38,6 +38,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from tradingagents.llm_clients.agent_models import AgentLLMFactory
+
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -151,25 +153,37 @@ class PortfolioGraph:
         if self.callbacks:
             llm_kwargs["callbacks"] = self.callbacks
 
-        deep_client = create_llm_client(
-            provider=self.config["llm_provider"],
-            model=self.config["deep_think_llm"],
-            base_url=self.config.get("backend_url"),
-            **llm_kwargs,
+        agent_models = AgentLLMFactory.from_config(
+            self.config, {"callbacks": self.callbacks} if self.callbacks else None
         )
-        quick_client = create_llm_client(
-            provider=self.config["llm_provider"],
-            model=self.config["quick_think_llm"],
-            base_url=self.config.get("backend_url"),
-            **llm_kwargs,
-        )
-        self.deep_llm = deep_client.get_llm()
-        self.quick_llm = quick_client.get_llm()
+        if agent_models is not None:
+            # YAML routing on: don't build the config's default models (they 404).
+            self.deep_llm = agent_models.slot_llm("deep")
+            self.quick_llm = agent_models.slot_llm("quick")
+            construction_llm = agent_models.llm("portfolio_construction")
+            rebalancing_llm = agent_models.llm("rebalancing")
+        else:
+            deep_client = create_llm_client(
+                provider=self.config["llm_provider"],
+                model=self.config["deep_think_llm"],
+                base_url=self.config.get("backend_url"),
+                **llm_kwargs,
+            )
+            quick_client = create_llm_client(
+                provider=self.config["llm_provider"],
+                model=self.config["quick_think_llm"],
+                base_url=self.config.get("backend_url"),
+                **llm_kwargs,
+            )
+            self.deep_llm = deep_client.get_llm()
+            self.quick_llm = quick_client.get_llm()
+            construction_llm = self.deep_llm
+            rebalancing_llm = self.quick_llm
 
         # Portfolio-specific agents
         self.screener = MomentumQualityScreener(self.config)
-        self.construction_agent = create_portfolio_construction_agent(self.deep_llm)
-        self.rebalancing_agent = create_rebalancing_agent(self.quick_llm)
+        self.construction_agent = create_portfolio_construction_agent(construction_llm)
+        self.rebalancing_agent = create_rebalancing_agent(rebalancing_llm)
 
         # Lazy-import TradingAgentsGraph to avoid circular imports
         self._trading_graph_cls = None

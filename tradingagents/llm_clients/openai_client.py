@@ -7,8 +7,15 @@ from urllib.parse import urlparse
 from langchain_core.messages import AIMessage
 from langchain_openai import ChatOpenAI
 
+from tradingagents.runtime.retry_policy import call_with_retry
+
 from .api_key_env import get_api_key_env
-from .base_client import BaseLLMClient, normalize_content
+from .base_client import (
+    BaseLLMClient,
+    lower_reasoning_effort,
+    normalize_content,
+    truncated_empty,
+)
 from .capabilities import get_capabilities
 from .validators import validate_model
 
@@ -33,7 +40,59 @@ class NormalizedChatOpenAI(ChatOpenAI):
     """
 
     def invoke(self, input, config=None, **kwargs):
-        return normalize_content(super().invoke(input, config, **kwargs))
+        # Bind super() here. A zero-arg super() inside the lambda raises
+        # RuntimeError because the lambda has no __class__ cell.
+        parent_invoke = super().invoke
+        result = normalize_content(
+            call_with_retry(lambda: parent_invoke(input, config, **kwargs))
+        )
+        if not truncated_empty(result):
+            return result
+        extra = dict(getattr(self, "extra_body", None) or {})
+        reasoning = dict(extra.get("reasoning") or {})
+        current = reasoning.get("effort") or getattr(self, "reasoning_effort", None)
+        lowered = lower_reasoning_effort(None if current is None else str(current))
+        retry_kwargs = dict(kwargs)
+        if reasoning or getattr(self, "extra_body", None):
+            reasoning["effort"] = lowered
+            reasoning["enabled"] = True
+            extra["reasoning"] = reasoning
+            retry_kwargs["extra_body"] = extra
+        else:
+            retry_kwargs["reasoning_effort"] = lowered
+        return normalize_content(
+            call_with_retry(lambda: parent_invoke(input, config, **retry_kwargs))
+        )
+
+    def _get_request_payload(self, input_, *, stop=None, **kwargs):
+        """Re-attach OpenRouter ``reasoning_details`` on later tool turns."""
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        outgoing = payload.get("messages", [])
+        for message_dict, message in zip(outgoing, _input_to_messages(input_), strict=False):
+            if not isinstance(message, AIMessage):
+                continue
+            details = message.additional_kwargs.get("reasoning_details")
+            if details is not None:
+                message_dict["reasoning_details"] = details
+        return payload
+
+    def _create_chat_result(self, response, generation_info=None):
+        """Keep OpenRouter ``reasoning_details`` on the assistant message."""
+        chat_result = super()._create_chat_result(response, generation_info)
+        response_dict = (
+            response
+            if isinstance(response, dict)
+            else response.model_dump(
+                exclude={"choices": {"__all__": {"message": {"parsed"}}}}
+            )
+        )
+        for generation, choice in zip(
+            chat_result.generations, response_dict.get("choices", []), strict=False
+        ):
+            details = choice.get("message", {}).get("reasoning_details")
+            if details is not None:
+                generation.message.additional_kwargs["reasoning_details"] = details
+        return chat_result
 
     def with_structured_output(self, schema, *, method=None, **kwargs):
         caps = get_capabilities(self.model_name)
@@ -257,6 +316,47 @@ def _is_native_openai_base_url(base_url: str | None) -> bool:
     return host == "api.openai.com" or host.endswith(".openai.com")
 
 
+def _openrouter_reasoning(level: str | None) -> dict | None:
+    """Map a reasoning level to OpenRouter's unified ``reasoning`` object."""
+    if not level:
+        return None
+    if level == "off":
+        return {"enabled": False}
+    return {"effort": level}
+
+
+def _openrouter_extra_body(
+    model: str,
+    extra_body: dict | None = None,
+    reasoning: str | None = None,
+    fallback_models: list[str] | None = None,
+) -> dict:
+    """Attach the day's host routing (always ZDR), reasoning and backup models.
+
+    The routing file is refreshed when stale unless
+    TRADINGAGENTS_OPENROUTER_AUTO_ROUTING=0; a failed refresh keeps the last
+    file, and with no file the request still goes out with zdr=true. Backup
+    models go in OpenRouter's ``models`` list, tried in order if the primary
+    errors.
+    """
+    from . import openrouter_routing as routing
+
+    fallbacks = [m for m in (fallback_models or []) if m and m != model]
+    if os.environ.get("TRADINGAGENTS_OPENROUTER_AUTO_ROUTING", "1") != "0":
+        routing.ensure_routing([model, *fallbacks])
+    body = dict(extra_body or {})
+    prefs = routing.provider_prefs_for(model)
+    prefs.update(body.get("provider") or {})
+    prefs["zdr"] = True
+    body["provider"] = prefs
+    reasoning_body = _openrouter_reasoning(reasoning)
+    if reasoning_body is not None:
+        body.setdefault("reasoning", reasoning_body)
+    if fallbacks:
+        body["models"] = [model, *fallbacks]
+    return body
+
+
 class OpenAIClient(BaseLLMClient):
     """Client for OpenAI, Ollama, OpenRouter, and xAI providers.
 
@@ -331,6 +431,14 @@ class OpenAIClient(BaseLLMClient):
             if key == "reasoning_effort" and not _supports_reasoning_effort(self.model):
                 continue
             llm_kwargs[key] = self.kwargs[key]
+
+        if self.provider == "openrouter":
+            llm_kwargs["extra_body"] = _openrouter_extra_body(
+                self.model,
+                self.kwargs.get("extra_body"),
+                reasoning=self.kwargs.get("openrouter_reasoning"),
+                fallback_models=self.kwargs.get("fallback_models"),
+            )
 
         # The subclass (provider quirks) comes from the registry spec.
         return chat_cls(**llm_kwargs)

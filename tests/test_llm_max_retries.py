@@ -1,8 +1,8 @@
 """Configurable LLM SDK retry budget (#1090/#1091).
 
-A single transient 429 burst used to kill an otherwise-healthy multi-agent run
-because each provider SDK's max_retries (default 2) was not exposed. This adds an
-opt-in llm_max_retries knob forwarded to every provider chat client.
+Client SDKs are constructed with llm_max_retries=0 so they do not stack a
+second retry loop on the shared policy. An explicit None is not forwarded.
+A TRADINGAGENTS_LLM_MAX_RETRIES override is still coerced and forwarded.
 """
 from __future__ import annotations
 
@@ -87,14 +87,15 @@ def _reload_with_env(monkeypatch, **overrides):
 
 
 @pytest.mark.unit
-def test_default_is_none(monkeypatch):
+def test_default_is_zero_so_sdk_retries_are_not_stacked(monkeypatch):
     dc = _reload_with_env(monkeypatch)
-    assert dc.DEFAULT_CONFIG["llm_max_retries"] is None
+    assert dc.DEFAULT_CONFIG["llm_max_retries"] == 0
+    kwargs = _bare_graph({"llm_provider": "openai", "llm_max_retries": 0})._get_provider_kwargs()
+    assert kwargs["max_retries"] == 0
 
 
 @pytest.mark.unit
 def test_env_override_sets_config(monkeypatch):
     dc = _reload_with_env(monkeypatch, TRADINGAGENTS_LLM_MAX_RETRIES="8")
-    # None-default key: env value arrives as a string and is coerced downstream.
-    assert dc.DEFAULT_CONFIG["llm_max_retries"] == "8"
+    assert dc.DEFAULT_CONFIG["llm_max_retries"] == 8
     assert _coerce_max_retries(dc.DEFAULT_CONFIG["llm_max_retries"]) == 8

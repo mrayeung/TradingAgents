@@ -1,6 +1,15 @@
 import os
 
 _TRADINGAGENTS_HOME = os.path.join(os.path.expanduser("~"), "tradingagents")
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+
+def _process_terminal_mode() -> str:
+    """Code default, replaced when the process is pinned to the trading desk."""
+    from tradingagents.research.flags import env_terminal_mode
+
+    return env_terminal_mode() or "research"
+
 
 # Single source of truth for env-var → config-key overrides. To expose
 # a new config key for environment-based override, add a row here — no
@@ -123,6 +132,11 @@ DEFAULT_CONFIG = _apply_env_overrides({
     #   "debate_backend_url":  None,
     "debate_llm_provider": None,
     "debate_llm_model":    None,
+
+    # Per-agent models: path to a YAML like config/agent_models.yaml. When set,
+    # it replaces the quick/deep/debate settings above and lets each agent pick
+    # its own model, reasoning level and backup models, per lane (research/desk).
+    "agent_models_path": os.getenv("TRADINGAGENTS_AGENT_MODELS") or None,
     "debate_backend_url":  None,
     # When None, each provider's client falls back to its own default endpoint
     # (api.openai.com for OpenAI, generativelanguage.googleapis.com for Gemini, ...).
@@ -141,10 +155,9 @@ DEFAULT_CONFIG = _apply_env_overrides({
     # variation on models that honor it; reasoning models largely ignore it
     # and no setting makes LLM output bit-identical across runs (see README).
     "temperature": None,
-    # SDK retry budget forwarded to every provider chat client. None leaves each
-    # provider/SDK at its own default (usually 2). Raise it to ride out bursty
-    # 429 throttling on rate-limited deployments instead of aborting a run (#1091).
-    "llm_max_retries": None,
+    # Client SDK retry budget. 0 so the shared retry policy is the only retry
+    # path. A non-zero value stacks a second retry loop on top of that policy.
+    "llm_max_retries": 0,
 # Maximum output tokens per LLM call. OpenRouter (and similar credit-based
     # providers) reserve credits based on max_tokens upfront — not actual usage.
     # DeepSeek V4 Pro defaults to 65,536 which burns credits 8–10× faster than
@@ -277,5 +290,306 @@ DEFAULT_CONFIG = _apply_env_overrides({
         ".SS":  "000001.SS",   # Shanghai (SSE Composite)
         ".SZ":  "399001.SZ",   # Shenzhen (SZSE Component)
         "":     "SPY",         # default for US-listed tickers (no suffix)
+    },
+
+    # -----------------------------------------------------------------------
+    # Stock-picking research terminal
+    # -----------------------------------------------------------------------
+    # ``terminal_mode`` "research" is the product default. "trading_desk"
+    # keeps the historical per-name graph shape when the agent flags below
+    # are also flipped back on. A config that omits the key is still
+    # research unless TERMINAL_MODE or OASIS_TERMINAL_MODE pins the process.
+    # "desk" is the alias for "trading_desk" (the live Render desk).
+    "terminal_mode": _process_terminal_mode(),
+    # Desk agents (trader, risk debators, and the rest of DESK_AGENTS) raise
+    # unless this is true or terminal_mode is "trading_desk".
+    "allow_trading_agents": False,
+    # Master list for the numeric screen and the batch portfolio manager.
+    "universe_file": os.path.join(_REPO_ROOT, "config", "universe.csv"),
+    # Analyst pod for a research run when the caller passes the historical
+    # (market, social, news, fundamentals) default. Sentiment and Market
+    # stay in the repo; their responsibilities are folded into News.
+    "research_analysts": ["fundamentals", "valuation", "news"],
+
+    # One boolean per agent. False skips that node's graph path (or, for
+    # agents with no in-repo runtime, the dispatcher). The modules stay.
+    "agents": {
+        # Research pod and the batch decision path — on.
+        "fundamentals_analyst": True,
+        "valuation_analyst": True,
+        "news_analyst": True,
+        "bull_researcher": True,
+        "bear_researcher": True,
+        "research_manager": True,
+        # Quant HMM stays available, but only as the batch cash overlay.
+        # ``quant_hmm.run_per_ticker`` keeps it off the per-name graph.
+        "quantitative_analyst": True,
+        # Entry timing in the execution handoff, not the research pod.
+        "market_technician": True,
+        # Batch portfolio manager. The per-name LLM node is attached only
+        # when a trading-desk upstream agent is switched back on.
+        "portfolio_manager": True,
+        # Folded into News. Standalone modules remain.
+        "sentiment_analyst": False,
+        "market_analyst": False,
+        # Trading desk — off. Flip to true to put the node back on the graph.
+        "trader": False,
+        "aggressive_debator": False,
+        "conservative_debator": False,
+        "neutral_debator": False,
+        "head_of_trader_desk": False,
+        "parallel_analyst_manager": False,
+        "desk_group_chats": False,
+    },
+
+    # Shared by every agent. Retries count toward the timeout and the cost
+    # budget. Identical tool calls are a logic loop and are not retried.
+    "agent_guardrails": {
+        "max_tool_calls": 10,
+        "max_identical_tool_calls": 3,
+        "timeout_s": 180,
+        "cost_budget_usd": 2.0,
+        # Reservation for an attempt that returns no usage payload. A successful
+        # response uses usage.cost, or tokens times the pinned model price.
+        "usd_per_attempt": 0.0,
+        "token_budget": 250000,
+    },
+
+    # Trading-desk re-entry triggers. Not the analyst tool-call cycle.
+    "loops": {
+        "outer": False,
+        "middle": False,
+        "inner": False,
+    },
+
+    # T+5 / T+20 outcome grading into TradingMemoryLog.
+    "memory_feedback": {
+        "t5_t20_grading": False,
+        "grading_horizons": [5, 20],
+    },
+
+    # News absorbs the standalone Sentiment and Market analyst briefs.
+    "news_fold_in": {
+        "absorb_sentiment": True,
+        "absorb_market": True,
+    },
+
+    # Batch cash overlay. ``enforce_ready_gate`` is the overlay's own READY
+    # switch and defaults off: SPY/QQQ stay NOT READY under the stride floor
+    # because most strides are SIDEWAYS. ``per_ticker_ready_gate`` is the
+    # individual-name switch and also defaults off; the check itself stays
+    # in ``regime_tools._reco_bias``.
+    "quant_hmm": {
+        "mode": "cash_overlay",
+        "benchmark": "SPY",
+        "benchmarks": ["SPY", "QQQ"],
+        "run_per_ticker": False,
+        "enforce_ready_gate": False,
+        "per_ticker_ready_gate": False,
+        # Proposals until backtested. The overlay payload repeats
+        # cash_targets_status so a consumer cannot treat these weights as
+        # a validated cash policy.
+        "cash_targets_status": "proposal_until_backtested",
+        "cash_targets": {
+            "BULL": 0.05,
+            "SIDEWAYS": 0.15,
+            "BEAR": 0.35,
+        },
+        "default_cash_target": 0.15,
+    },
+
+    # Three-tier research lane. Tier 0 is the code screen. Tier 2 takes
+    # the top N passers in each sector plus materiality and catalyst hits.
+    "research_pipeline": {
+        "tier2_top_n_per_sector": 3,
+        "concurrency": 8,
+        "catalyst_window_days": 30,
+        "materiality_score_delta": 0.05,
+        "materiality_roic_delta": 0.02,
+        "materiality_fcf_delta": 0.01,
+        "materiality_leverage_delta": 0.25,
+        "materiality_price_pct": 0.08,
+    },
+
+    # Quality gates. FCF yield is computed (net of SBC) for ranking only
+    # and is not a hard cut. No LLM.
+    "numeric_screen": {
+        "enabled": True,
+        "vendor": "eodhd",
+        "min_fcf_conversion": 0.70,
+        "min_roic": 0.10,
+        "max_net_debt_to_ebitda": 3.0,
+        "revisit_days": 90,
+        "catalyst_baskets": ["basket_2", "fda"],
+        # Catalyst names skip the FCF quality gates, not ROIC or leverage.
+        "catalyst_skip_metrics": ["sbc_adjusted_fcf", "fcf_conversion"],
+        "sector_overrides": {
+            "financials": {
+                # ROTCE is the hard gate. Missing CET1 is memo-required.
+                # A reported CET1 below 10% still fails. Rich P/TBV stays a
+                # pass but is left out of the new-buy rank.
+                "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic", "net_debt_to_ebitda"],
+                "min_rotce": 0.13,
+                "min_cet1": 0.10,
+                "cost_of_equity": 0.11,
+                "growth": 0.04,
+                "loan_deposit_spread": 0.05,
+            },
+            "utilities": {
+                # rate_base_growth is the 3-year CAGR of PP&E net.
+                # eps_growth is the 3-year CAGR of diluted EPS.
+                # ffo_to_debt replaces the 5.5x net-debt cap.
+                "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic", "net_debt_to_ebitda"],
+                "min_rate_base_growth": 0.03,
+                "min_eps_growth": 0.03,
+                "min_ffo_to_debt": 0.12,
+            },
+            "reits": {
+                # FFO proxy yield and 3-year FFO/share growth. Cap is 6.5.
+                "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic"],
+                "min_ffo_proxy_yield": 0.04,
+                "min_ffo_per_share_growth_3y": 0.0,
+                "max_net_debt_to_ebitda": 6.5,
+            },
+            "midstream": {
+                # Distribution cover replaces FCF conversion.
+                "skip": ["fcf_conversion"],
+                "min_ocf_to_dividends": 1.5,
+                "max_net_debt_to_ebitda": 4.5,
+            },
+            "commodities": {
+                "royalty_only": True,
+            },
+        },
+    },
+
+    "fact_check": {
+        "enabled": True,
+        "relative_tolerance": 0.05,
+        "absolute_tolerance": 0.005,
+        "block_on_mismatch": True,
+    },
+
+    "batch_pm": {
+        "enabled": True,
+        "max_names_per_cluster": 2,
+        "correlation_cap": 0.8,
+        "speculative_sleeve_cap": 0.25,
+        "min_rating": "Overweight",
+    },
+
+    "execution": {
+        "enabled": True,
+        "require_user_approval": True,
+        "ibkr_approve_then_send": True,
+        "max_name_weight": 0.08,
+        "max_names": 15,
+        # Technician is the handoff timing step, not a research-pod analyst.
+        "include_technician_in_research_graph": False,
+    },
+
+    "thesis_tracker": {
+        "enabled": True,
+        "quarterly_kill_check": True,
+        "review_after_days": 365,
+        "rejected_log_path": os.path.join(_TRADINGAGENTS_HOME, "memory", "rejected_names.jsonl"),
+    },
+
+    "schedules": {
+        "on_demand": {
+            "enabled": True,
+            "cadence": "on_demand",
+            "use_llm": True,
+            "cron": None,
+            "timezone": "America/New_York",
+            "description": "When a name is added",
+            "steps": [
+                "numeric_screen",
+                "analyst_memos",
+                "fact_check",
+                "batch_pm_ranked_buy_list",
+            ],
+        },
+        "daily_code_only_reprice": {
+            "enabled": True,
+            "cadence": "daily",
+            "use_llm": False,
+            "cron": "0 6 * * *",
+            "timezone": "America/New_York",
+            "buy_fcf_yield_threshold": 0.05,
+            "description": "Code-only FCF reprice and threshold or kill-criterion flags",
+            "steps": [
+                "reprice_fcf_yields",
+                "flag_buy_threshold",
+                "flag_triggered_kill_criteria",
+            ],
+        },
+        "event_driven_memo": {
+            "enabled": True,
+            "cadence": "event",
+            "use_llm": True,
+            "cron": None,
+            "timezone": "America/New_York",
+            "description": (
+                "New LLM memo only when a Holding or Candidate reports earnings "
+                "or has a dated catalyst"
+            ),
+            "steps": ["llm_memo_for_event"],
+        },
+        "weekly_monday_preopen": {
+            "enabled": True,
+            "cadence": "weekly",
+            "cron": "30 8 * * 1",
+            "timezone": "America/New_York",
+            "description": "Monday 08:30 America/New_York, before the 09:30 open",
+            "steps": [
+                "reprice_fcf_yields",
+                "flag_triggered_kill_criteria",
+                "refresh_catalysts_30d",
+            ],
+        },
+        "quarterly_post_earnings_13f": {
+            "enabled": True,
+            "cadence": "quarterly",
+            "cron": "30 8 20-26 2,5,8,11 1",
+            "timezone": "America/New_York",
+            "months": [2, 5, 8, 11],
+            "day": 20,
+            "weekday": 0,
+            "description": (
+                "First Monday on or after the 20th of Feb, May, Aug, and Nov, "
+                "after earnings and 13F season"
+            ),
+            "steps": [
+                "full_rescreen",
+                "memos_for_new_candidates",
+            ],
+        },
+        "research_nightly": {
+            "enabled": True,
+            "cadence": "nightly",
+            "use_llm": True,
+            "timezone": "America/Los_Angeles",
+            "times": ["00:30"],
+            "cron": "30 0 * * *",
+            "concurrency": 8,
+            "description": "00:30 America/Los_Angeles. Tier 0 code screen, Tier 1 Flash triage, Tier 2 promotion.",
+            "steps": [
+                "tier0_code_screen",
+                "tier1_flash_triage",
+                "tier2_promote",
+            ],
+        },
+        "trading_desk_twice_daily": {
+            "enabled": False,
+            "requires_trading_desk": True,
+            "cadence": "twice_daily",
+            "use_llm": True,
+            "timezone": "America/Los_Angeles",
+            "times": ["05:30", "12:30"],
+            "cron": ["30 5 * * 1-5", "30 12 * * 1-5"],
+            "description": "5:30 AM PT pre-open and 12:30 PM PT early afternoon",
+            "steps": ["trading_desk_llm_pass"],
+        },
     },
 })

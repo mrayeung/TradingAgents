@@ -5,6 +5,8 @@ import pandas as pd
 import yfinance as yf
 from dateutil.relativedelta import relativedelta
 
+from tradingagents.dataflows.feed_telemetry import note_live_call
+
 from .stockstats_utils import (
     StockstatsUtils,
     _assert_ohlcv_not_stale,
@@ -26,6 +28,7 @@ def get_YFin_data_online(
 
     # Resolve broker/forex symbols to Yahoo's convention (XAUUSD+ -> GC=F).
     canonical = normalize_symbol(symbol)
+    note_live_call("yfinance")
     ticker = yf.Ticker(canonical)
 
     # yfinance treats ``end`` as EXCLUSIVE, so it would drop the requested
@@ -278,6 +281,7 @@ def get_fundamentals(
     """Get company fundamentals overview from yfinance."""
     canonical = normalize_symbol(ticker)
     try:
+        note_live_call("yfinance")
         ticker_obj = yf.Ticker(canonical)
         info = yf_retry(lambda: ticker_obj.info)
 
@@ -346,6 +350,7 @@ def get_balance_sheet(
     """Get balance sheet data from yfinance."""
     canonical = normalize_symbol(ticker)
     try:
+        note_live_call("yfinance")
         ticker_obj = yf.Ticker(canonical)
 
         if freq.lower() == "quarterly":
@@ -381,6 +386,7 @@ def get_cashflow(
     """Get cash flow data from yfinance."""
     canonical = normalize_symbol(ticker)
     try:
+        note_live_call("yfinance")
         ticker_obj = yf.Ticker(canonical)
 
         if freq.lower() == "quarterly":
@@ -416,6 +422,7 @@ def get_income_statement(
     """Get income statement data from yfinance."""
     canonical = normalize_symbol(ticker)
     try:
+        note_live_call("yfinance")
         ticker_obj = yf.Ticker(canonical)
 
         if freq.lower() == "quarterly":
@@ -449,6 +456,7 @@ def get_insider_transactions(
     """Get insider transactions data from yfinance."""
     canonical = normalize_symbol(ticker)
     try:
+        note_live_call("yfinance")
         ticker_obj = yf.Ticker(canonical)
         data = yf_retry(lambda: ticker_obj.insider_transactions)
 

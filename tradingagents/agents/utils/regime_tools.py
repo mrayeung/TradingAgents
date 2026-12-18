@@ -46,10 +46,16 @@ def _parse_ohlc(raw: str):
     return c, h, l
 
 
-def _reco_bias(res) -> str:
+def _reco_bias(res, enforce_ready_gate: bool = True) -> str:
     """Map the Markov 2.0 calculation to an explicit, extractable recommendation
-    aligned with the engine's 5-tier rating language."""
-    if not res.ready:
+    aligned with the engine's 5-tier rating language.
+
+    ``enforce_ready_gate`` keeps the historical per-ticker behavior: a NOT READY
+    result withholds any tilt. The research terminal passes False
+    (``quant_hmm.per_ticker_ready_gate``) so an individual name is not blocked
+    by the stride floor. The READY check itself stays in this function.
+    """
+    if enforce_ready_gate and not res.ready:
         return "NEUTRAL — data not ready (insufficient history); no quantitative tilt"
     if not res.has_edge or res.position == 0:
         return "NEUTRAL — no quantitative edge over the base rate; do not tilt on this"
@@ -58,7 +64,13 @@ def _reco_bias(res) -> str:
     return "UNDERWEIGHT bias — quantitative regime edge favors reducing/short over the horizon"
 
 
-def _format_report(symbol: str, curr_date: str, res, cfg: MarkovConfig) -> str:
+def _format_report(
+    symbol: str,
+    curr_date: str,
+    res,
+    cfg: MarkovConfig,
+    enforce_ready_gate: bool = True,
+) -> str:
     P = res.P_stride
     diag_stride = float(np.diag(res.P_stride).mean())
     diag_legacy = float(np.diag(res.P_overlap).mean())
@@ -72,7 +84,7 @@ def _format_report(symbol: str, curr_date: str, res, cfg: MarkovConfig) -> str:
     lines = [
         f"## Markov 2.0 Regime Analysis — {symbol} (as of {curr_date})",
         "",
-        f"### Quantitative recommendation: {_reco_bias(res)}",
+        f"### Quantitative recommendation: {_reco_bias(res, enforce_ready_gate)}",
         "",
         f"- **Current regime:** {res.regime_name}",
         f"- **Projection horizon:** ~{h} trading days (one matrix step). The edge lives "
@@ -162,7 +174,17 @@ def compute_regime_report(
         )
 
     res = analyze(closes, cfg, highs, lows)
-    return _format_report(symbol, curr_date, res, cfg)
+    # The per-ticker READY gate stays in ``_reco_bias``. It is on unless the
+    # research-terminal config explicitly turns ``per_ticker_ready_gate`` off.
+    from tradingagents.research.flags import per_ticker_ready_gate
+
+    try:
+        from tradingagents.dataflows.config import get_config
+
+        gate = per_ticker_ready_gate(get_config())
+    except Exception:
+        gate = True
+    return _format_report(symbol, curr_date, res, cfg, enforce_ready_gate=gate)
 
 
 @tool

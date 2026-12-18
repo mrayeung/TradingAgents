@@ -1,0 +1,79 @@
+ticker,tab,cluster,status,basket
+SPY,Index & Countries,US broad,Watch,1
+VOO,Index & Countries,US broad,Watch,1
+QQQ,Index & Countries,US broad,Watch,1
+DIA,Index & Countries,US broad,Watch,1
+IWM,Index & Countries,US broad,Watch,1
+MDY,Index & Countries,US broad,Watch,1
+RSP,Index & Countries,US broad,Watch,1
+VTI,Index & Countries,US broad,Watch,1
+QUAL,Index & Countries,US quality factor,Candidate,1
+MOAT,Index & Countries,US quality factor,Candidate,1
+COWZ,Index & Countries,US quality factor,Candidate,1
+SCHD,Index & Countries,US quality factor,Watch,1
+XLK,Index & Countries,US sectors,Watch,1
+SMH,Index & Countries,US sectors,Watch,1
+XLC,Index & Countries,US sectors,Watch,1
+XLV,Index & Countries,US sectors,Core,1
+XBI,Index & Countries,US sectors,Watch,1
+XLF,Index & Countries,US sectors,Watch,1
+XLI,Index & Countries,US sectors,Watch,1
+ITA,Index & Countries,US sectors,Watch,1
+XLE,Index & Countries,US sectors,Watch,1
+XLU,Index & Countries,US sectors,Watch,1
+XLP,Index & Countries,US sectors,Watch,1
+XLY,Index & Countries,US sectors,Watch,1
+XLB,Index & Countries,US sectors,Watch,1
+XLRE,Index & Countries,US sectors,Watch,1
+ACWI,Index & Countries,Global,Watch,1
+VXUS,Index & Countries,Global,Watch,1
+VEA,Index & Countries,Global,Watch,1
+EFA,Index & Countries,Global,Watch,1
+VWO,Index & Countries,Global,Watch,1
+EEM,Index & Countries,Global,Watch,1
+VGK,Index & Countries,Europe,Watch,1
+EZU,Index & Countries,Europe,Watch,1
+EWU,Index & Countries,Europe,Watch,1
+EWG,Index & Countries,Europe,Watch,1
+EWQ,Index & Countries,Europe,Watch,1
+EWL,Index & Countries,Europe,Watch,1
+EWI,Index & Countries,Europe,Watch,1
+EWP,Index & Countries,Europe,Watch,1
+EWN,Index & Countries,AI chip supply chain,Watch,1
+EWD,Index & Countries,Europe,Watch,1
+EPOL,Index & Countries,Europe,Watch,1
+GREK,Index & Countries,Europe,Watch,1
+EWJ,Index & Countries,Asia developed,Watch,1
+DXJ,Index & Countries,Asia developed,Watch,1
+EWA,Index & Countries,Commodity exporters,Watch,1
+EWS,Index & Countries,Asia developed,Watch,1
+EWH,Index & Countries,China,Watch,1
+EWT,Index & Countries,AI chip supply chain,Watch,1
+EWY,Index & Countries,AI chip supply chain,Watch,1
+MCHI,Index & Countries,China,Watch,1
+FXI,Index & Countries,China,Watch,1
+KWEB,Index & Countries,China,Watch,1
+INDA,Index & Countries,EM growth,Watch,1
+EIDO,Index & Countries,EM growth,Watch,1
+VNM,Index & Countries,EM growth,Watch,1
+EPHE,Index & Countries,EM growth,Watch,1
+THD,Index & Countries,EM growth,Watch,1
+EWM,Index & Countries,EM growth,Watch,1
+EWC,Index & Countries,Commodity exporters,Watch,1
+EWW,Index & Countries,Americas,Watch,1
+EWZ,Index & Countries,Commodity exporters,Watch,1
+ARGT,Index & Countries,Americas,Watch,1
+ECH,Index & Countries,Commodity exporters,Watch,1
+KSA,Index & Countries,Commodity exporters,Watch,1
+EIS,Index & Countries,EM growth,Watch,1
+EZA,Index & Countries,Commodity exporters,Watch,1
+TUR,Index & Countries,EM growth,Watch,1
+SGOV,Index & Countries,Cash and bonds,Watch,1
+VBIL,Index & Countries,Cash and bonds,Core,1
+IEF,Index & Countries,Cash and bonds,Watch,1
+TLT,Index & Countries,Cash and bonds,Watch,1
+AGG,Index & Countries,Cash and bonds,Watch,1
+GLDM,Index & Countries,Real assets,Core,1
+AFK,Index & Countries,Commodity exporters,Watch,1
+SLV,Index & Countries,Real assets,Watch,1
+IBIT,Index & Countries,Real assets,Core,1
