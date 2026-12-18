@@ -21,6 +21,7 @@ commodities.
 
 from __future__ import annotations
 
+import calendar
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -59,6 +60,7 @@ _MIN_GATES = {
     "min_ffo_proxy_yield": "ffo_proxy_yield",
     "min_ffo_per_share_growth_3y": "ffo_per_share_growth_3y",
     "min_ocf_to_dividends": "ocf_to_dividends",
+    "min_cet1": "cet1",
 }
 _MAX_GATES = {
     "max_price_to_tangible_book": "price_to_tangible_book",
@@ -68,11 +70,10 @@ _MAX_GATES = {
 def _default_sector_overrides() -> dict[str, dict]:
     return {
         "financials": {
-            # ROE, ROTCE, and price / tangible book. Not ROIC or leverage.
+            # ROTCE and CET1 are the hard gates. P/TBV ranks against ROTCE.
             "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic", "net_debt_to_ebitda"],
-            "min_roe": 0.10,
-            "min_rotce": 0.10,
-            "max_price_to_tangible_book": 2.0,
+            "min_rotce": 0.13,
+            "min_cet1": 0.10,
         },
         "utilities": {
             "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic"],
@@ -330,13 +331,64 @@ def _evaluate(
 
 
 def _is_data_gap(reason: str) -> bool:
-    """Missing inputs are a review item. A breached threshold is a rejection."""
+    """Missing or stale inputs are a review item. A breached threshold is a rejection."""
     text = reason.strip().lower()
     return (
         text.startswith("missing ")
+        or text.startswith("stale ")
         or text == NO_FUNDAMENTALS_REASON
         or text.startswith("data fetch failed")
     )
+
+
+def _subtract_months(day: date, months: int) -> date:
+    year, month = day.year, day.month - months
+    while month <= 0:
+        month += 12
+        year -= 1
+    last = calendar.monthrange(year, month)[1]
+    return date(year, month, min(day.day, last))
+
+
+def _required_metrics(sector: str | None, cuts: dict, *, catalyst: bool) -> list[str]:
+    override = {}
+    if sector:
+        override = (cuts.get("sector_overrides") or {}).get(sector) or {}
+    skip = {str(name) for name in override.get("skip") or []}
+    if catalyst:
+        skip |= {str(name) for name in cuts.get("catalyst_skip_metrics") or []}
+    keys = [
+        metric
+        for metric in ("sbc_adjusted_fcf", "fcf_conversion", "roic", "net_debt_to_ebitda")
+        if metric not in skip
+    ]
+    for cfg_key, metric in _MIN_GATES.items():
+        if cfg_key in override:
+            keys.append(metric)
+    return keys
+
+
+def _stale_reasons(metrics: dict[str, Any], keys: list[str], as_of: date) -> list[str]:
+    """Required inputs older than 18 months are a data gap, not a pass or a fail."""
+    ends = metrics.get("period_ends") or {}
+    if not isinstance(ends, dict):
+        return []
+    cutoff = _subtract_months(as_of, 18)
+    reasons = []
+    for key in keys:
+        stamp = ends.get(key)
+        if not stamp:
+            continue
+        try:
+            period = date.fromisoformat(str(stamp)[:10])
+        except ValueError:
+            continue
+        if period < cutoff:
+            reasons.append(
+                f"stale {key} period {str(stamp)[:10]} is older than 18 months "
+                f"before {as_of.isoformat()}"
+            )
+    return reasons
 
 
 def _outcome(reasons: list[str]) -> str:
@@ -405,6 +457,11 @@ def run_numeric_screen(
             reasons = [fetch_error]
         else:
             reasons = _evaluate(raw, catalyst=catalyst, cuts=cuts, sector=sector)
+            reasons = list(reasons) + _stale_reasons(
+                raw,
+                _required_metrics(sector, cuts, catalyst=catalyst),
+                day,
+            )
         extra = {
             key: value
             for key, value in raw.items()
@@ -433,3 +490,43 @@ def run_numeric_screen(
             rejected.append(row)
 
     return ScreenResult(passed=passed, rejected=rejected, data_gap=data_gap, as_of=day.isoformat())
+
+
+def sector_rank_score(row: ScreenRow) -> float | None:
+    """Sector score for ranking passes. P/TBV is not a financials hard cut."""
+    sector = row.sector or "industrial"
+    if sector == "financials":
+        rotce = row.extra.get("rotce")
+        book = row.extra.get("price_to_tangible_book")
+        if isinstance(rotce, (int, float)) and isinstance(book, (int, float)) and book:
+            return float(rotce) / float(book)
+        return None
+    if sector == "reits":
+        value = row.extra.get("ffo_proxy_yield")
+    elif sector == "utilities":
+        value = row.extra.get("eps_growth")
+    else:
+        value = row.fcf_yield
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def rank_passes_by_sector(rows: list[ScreenRow]) -> list[tuple[str, list[ScreenRow]]]:
+    """Rank passing names inside each sector. Higher score first."""
+    groups: dict[str, list[ScreenRow]] = {}
+    for row in rows:
+        if row.outcome != "pass":
+            continue
+        groups.setdefault(row.sector or "industrial", []).append(row)
+    ranked = []
+    for sector in sorted(groups):
+        ordered = sorted(
+            groups[sector],
+            key=lambda row: (
+                -(sector_rank_score(row) if sector_rank_score(row) is not None else float("-inf")),
+                row.ticker,
+            ),
+        )
+        ranked.append((sector, ordered))
+    return ranked

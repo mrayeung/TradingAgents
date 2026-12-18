@@ -37,6 +37,8 @@ def normalize_eodhd_symbol(ticker: str) -> str:
     symbol = (ticker or "").strip().upper()
     if not symbol:
         return symbol
+    if symbol.endswith(".FOREX"):
+        return symbol
     if "." in symbol:
         head, _, tail = symbol.rpartition(".")
         if tail in _EXCHANGE_SUFFIXES:
@@ -208,24 +210,26 @@ def parse_fundamentals(payload: dict | None) -> dict[str, Any]:
     }
 
 
-def fetch_prior_close(
-    ticker: str,
+def fetch_eod_bar(
+    symbol: str,
     api_token: str | None = None,
     *,
+    on_date: str | None = None,
     base_url: str = "https://eodhd.com/api",
     timeout: float = 30.0,
     session: requests.Session | None = None,
-) -> float | None:
-    """Latest completed EOD close. Returns None when ``EODHD_API_KEY`` is unset.
+) -> dict[str, Any] | None:
+    """One EOD bar: ``{"close", "date"}``. None when the key or the bar is missing.
 
-    The request is ``/eod/{SYMBOL}``. The fundamentals endpoint is not used.
+    ``symbol`` may be an equity ticker or a ``PAIR.FOREX`` code. The request
+    is always ``/eod/``, never ``/fundamentals``.
     """
     token = api_token or os.environ.get("EODHD_API_KEY") or ""
     if not token:
         return None
-    symbol = normalize_eodhd_symbol(ticker)
-    url = f"{base_url.rstrip('/')}/eod/{symbol}"
-    end = date.today()
+    coded = normalize_eodhd_symbol(symbol)
+    url = f"{base_url.rstrip('/')}/eod/{coded}"
+    end = date.fromisoformat(on_date[:10]) if on_date else date.today()
     start = end - timedelta(days=14)
     client = session or requests
     response = client.get(
@@ -242,21 +246,70 @@ def fetch_prior_close(
     )
     response.raise_for_status()
     body = response.json()
-    rows = body if isinstance(body, list) else []
-    today = end.isoformat()
+    rows = [row for row in body if isinstance(row, dict) and row.get("close") is not None] if isinstance(body, list) else []
+    if not rows:
+        return None
+    target = on_date[:10] if on_date else None
     chosen = None
     for row in rows:
-        if not isinstance(row, dict) or row.get("close") is None:
-            continue
-        if row.get("date") == today:
-            continue
-        chosen = row
-        break
+        stamp = str(row.get("date") or "")
+        if target and stamp <= target:
+            chosen = row
+            break
+        if not target and stamp != end.isoformat():
+            chosen = row
+            break
     if chosen is None:
-        for row in rows:
-            if isinstance(row, dict) and row.get("close") is not None:
-                chosen = row
-                break
-    if chosen is None:
+        chosen = rows[0]
+    return {"close": float(chosen["close"]), "date": str(chosen.get("date") or "")}
+
+
+def fetch_fx_to_usd(
+    reporting_currency: str,
+    on_date: str | None,
+    api_token: str | None = None,
+    *,
+    session: requests.Session | None = None,
+) -> dict[str, Any] | None:
+    """USD value of one unit of ``reporting_currency`` on ``on_date``.
+
+    Tries ``EURUSD.FOREX`` first, then the inverse ``USDEUR.FOREX``.
+    """
+    code = reporting_currency.strip().upper()
+    if code == "USD":
+        return {"fx_rate": 1.0, "fx_pair": "USDUSD", "fx_date": on_date}
+    direct = fetch_eod_bar(f"{code}USD.FOREX", api_token, on_date=on_date, session=session)
+    if direct and direct["close"]:
+        return {"fx_rate": direct["close"], "fx_pair": f"{code}USD.FOREX", "fx_date": direct["date"]}
+    inverse = fetch_eod_bar(f"USD{code}.FOREX", api_token, on_date=on_date, session=session)
+    if inverse and inverse["close"]:
+        return {
+            "fx_rate": 1.0 / inverse["close"],
+            "fx_pair": f"USD{code}.FOREX",
+            "fx_date": inverse["date"],
+        }
+    return None
+
+
+def fetch_prior_close(
+    ticker: str,
+    api_token: str | None = None,
+    *,
+    base_url: str = "https://eodhd.com/api",
+    timeout: float = 30.0,
+    session: requests.Session | None = None,
+) -> float | None:
+    """Latest completed EOD close. Returns None when ``EODHD_API_KEY`` is unset.
+
+    The request is ``/eod/{SYMBOL}``. The fundamentals endpoint is not used.
+    """
+    bar = fetch_eod_bar(
+        ticker,
+        api_token,
+        base_url=base_url,
+        timeout=timeout,
+        session=session,
+    )
+    if bar is None:
         return None
-    return float(chosen["close"])
+    return float(bar["close"])

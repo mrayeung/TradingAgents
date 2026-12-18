@@ -51,11 +51,35 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def universe_path(config: dict | None = None) -> Path:
+def universe_candidates(config: dict | None = None) -> list[Path]:
+    """Places a master list may live: configured path, CWD, then the repo copy."""
     configured = (config or {}).get("universe_file")
+    found: list[Path] = []
     if configured:
-        return Path(configured)
-    return _repo_root() / "config" / "universe.csv"
+        raw = Path(configured)
+        if raw.is_absolute():
+            found.append(raw)
+        else:
+            found.append(Path.cwd() / raw)
+            found.append(_repo_root() / raw)
+    else:
+        found.append(Path.cwd() / "config" / "universe.csv")
+        found.append(_repo_root() / "config" / "universe.csv")
+    return found
+
+
+def universe_path(config: dict | None = None) -> Path:
+    """Resolve ``config/universe.csv``. Missing files raise; there is no empty fallback."""
+    looked = []
+    for path in universe_candidates(config):
+        looked.append(str(path))
+        if path.exists():
+            return path.resolve()
+    raise FileNotFoundError(
+        "config/universe.csv was not found. Looked in: "
+        + "; ".join(looked)
+        + ". Refusing to screen without the master list."
+    )
 
 
 @dataclass(frozen=True)
@@ -122,10 +146,12 @@ def _row_from_mapping(raw: dict[str, str]) -> UniverseRow:
 
 
 def load_universe(path: str | Path | None = None, config: dict | None = None) -> list[UniverseRow]:
-    """Read the master list. A missing file is an empty universe."""
+    """Read the master list. A missing file raises ``FileNotFoundError``."""
     csv_path = Path(path) if path else universe_path(config)
     if not csv_path.exists():
-        return []
+        raise FileNotFoundError(
+            f"{csv_path} was not found. Refusing to screen without the master list."
+        )
     with csv_path.open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle)
         header = tuple(reader.fieldnames or ())

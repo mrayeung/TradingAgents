@@ -11,7 +11,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from tradingagents.dataflows.eodhd import fetch_prior_close
+from tradingagents.dataflows.eodhd import fetch_eod_bar, fetch_fx_to_usd
 from tradingagents.dataflows.sec_companyfacts import (
     NO_FUNDAMENTALS_REASON,
     fetch_companyfacts,
@@ -79,11 +79,77 @@ def format_verified_metrics(record: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_FX_RATIOS = ("fcf_yield", "price_to_tangible_book", "ffo_proxy_yield")
+_FX_AMOUNTS = (
+    "sbc_adjusted_fcf",
+    "ffo_proxy",
+    "tangible_book",
+    "operating_cash_flow",
+    "net_income",
+    "ebitda",
+    "eps",
+    "equity",
+    "debt",
+    "cash",
+    "net_debt",
+    "capex",
+    "stock_based_compensation",
+)
+
+
+def apply_listing_fx(
+    record: dict[str, Any],
+    *,
+    price_currency: str = "USD",
+    fx_rate: float | None = None,
+    fx_pair: str | None = None,
+    fx_date: str | None = None,
+) -> dict[str, Any]:
+    """Convert filer-currency amounts into the listing currency before price ratios.
+
+    Growth rates stay as-is. When a rate is required and missing, the
+    price-linked ratios are cleared so currencies are not mixed.
+    """
+    reporting = str(record.get("currency") or price_currency).upper()
+    record["reporting_currency"] = reporting
+    record["price_currency"] = price_currency
+    record["fx_rate"] = None
+    record["fx_pair"] = None
+    record["fx_date"] = None
+    if reporting == price_currency:
+        record["fx_status"] = "not_required"
+        return record
+    if fx_rate in (None, 0):
+        record["fx_status"] = "unavailable"
+        for key in _FX_RATIOS:
+            record[key] = None
+        return record
+    record["fx_status"] = "converted"
+    record["fx_rate"] = float(fx_rate)
+    record["fx_pair"] = fx_pair
+    record["fx_date"] = fx_date
+    for key in _FX_AMOUNTS:
+        value = record.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            record[key] = float(value) * float(fx_rate)
+    market_cap = record.get("market_cap")
+    if isinstance(record.get("sbc_adjusted_fcf"), (int, float)) and market_cap:
+        record["fcf_yield"] = record["sbc_adjusted_fcf"] / market_cap
+    if isinstance(record.get("tangible_book"), (int, float)) and record["tangible_book"] and market_cap:
+        record["price_to_tangible_book"] = market_cap / record["tangible_book"]
+    if isinstance(record.get("ffo_proxy"), (int, float)) and market_cap:
+        record["ffo_proxy_yield"] = record["ffo_proxy"] / market_cap
+    return record
+
+
 def load_verified_metrics(
     ticker: str,
     *,
     facts: dict | None = None,
     prior_close: float | None = None,
+    prior_close_date: str | None = None,
+    fx_rate: float | None = None,
+    fx_pair: str | None = None,
     use_cache: bool = True,
 ) -> dict[str, Any]:
     """Return the shared record for ``ticker``.
@@ -127,18 +193,31 @@ def load_verified_metrics(
     timings["companyfacts_s"] = time.perf_counter() - started
 
     price = prior_close
+    price_date = prior_close_date
     if price is None:
         priced = time.perf_counter()
-        price = fetch_prior_close(key)
+        bar = fetch_eod_bar(key)
         timings["eod_s"] = time.perf_counter() - priced
-
+        if bar:
+            price = bar["close"]
+            price_date = bar["date"]
     record = parse_companyfacts(document, prior_close=price)
     record["ticker"] = key
+    record["prior_close_date"] = price_date
     record["timings"] = timings
     if record.get("unavailable") == NO_FUNDAMENTALS_REASON:
         if use_cache:
             _CACHE[key] = record
         return record
+    reporting = str(record.get("currency") or "USD").upper()
+    rate, pair, fx_date = fx_rate, fx_pair, price_date
+    if reporting != "USD" and rate is None and price is not None:
+        quoted = fetch_fx_to_usd(reporting, price_date)
+        if quoted:
+            rate = quoted["fx_rate"]
+            pair = quoted["fx_pair"]
+            fx_date = quoted["fx_date"]
+    apply_listing_fx(record, fx_rate=rate, fx_pair=pair, fx_date=fx_date)
     record["price_source"] = "eodhd_eod" if price is not None else "eodhd_eod_unavailable"
     if use_cache:
         _CACHE[key] = record

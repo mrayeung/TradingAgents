@@ -10,6 +10,13 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Period, FX, banks, and sector ranks.** Companyfacts picks the newest
+  annual tag across aliases, and a required period older than 18 months is
+  a data gap. Non-USD filings are converted with the EODHD forex rate on
+  the prior-close date before price ratios. A missing universe file raises.
+  Banks are gated on ROTCE above 13% and CET1, with price to tangible book
+  used only to rank. The dry-run ranks passes inside each sector.
+
 - **Screen outcomes and sector proxies.** Missing inputs, including an
   unpriced prior close, are `data_gap` and stay out of the rejected log.
   Utilities use a 3-year CAGR of PP&E net and diluted EPS. REITs gate on an

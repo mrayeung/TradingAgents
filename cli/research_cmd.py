@@ -9,7 +9,12 @@ from typing import Annotated
 import typer
 
 from tradingagents.default_config import DEFAULT_CONFIG
-from tradingagents.research.numeric_screen import ScreenResult, run_numeric_screen
+from tradingagents.research.numeric_screen import (
+    ScreenResult,
+    rank_passes_by_sector,
+    run_numeric_screen,
+    sector_rank_score,
+)
 from tradingagents.research.universe import append_universe_row, load_universe, universe_path
 
 
@@ -44,16 +49,21 @@ def format_dry_run(result: ScreenResult, *, source: str, timing: dict | None = N
         yield_text = "-" if row.fcf_yield is None else f"{row.fcf_yield:.4f}"
         detail = "" if row.passed else "; ".join(row.reasons)
         lines.append(f"{row.ticker:<12}{sector:<14}{status:<8}{yield_text:>10}  {detail}")
-    ranked = sorted(
-        (row for row in result.passed if row.fcf_yield is not None),
-        key=lambda row: (-float(row.fcf_yield), row.ticker),
-    )
-    rank_text = ", ".join(f"{row.ticker} {row.fcf_yield:.4f}" for row in ranked) or "(none)"
     lines.append(
         f"passed {len(result.passed)}  failed {len(result.rejected)}  "
         f"data_gap {len(result.data_gap)}"
     )
-    lines.append(f"fcf_yield rank: {rank_text}")
+    lines.append("sector rank:")
+    grouped = rank_passes_by_sector(result.passed)
+    if not grouped:
+        lines.append("  (none)")
+    for sector, ordered in grouped:
+        parts = []
+        for index, row in enumerate(ordered, start=1):
+            score = sector_rank_score(row)
+            score_text = "-" if score is None else f"{score:.4f}"
+            parts.append(f"{index} {row.ticker} {score_text}")
+        lines.append(f"  {sector}: " + ", ".join(parts))
     if timing:
         lines.append(
             "elapsed_s {elapsed_s:.3f}  universe_s {universe_s:.3f}  "

@@ -395,10 +395,10 @@ DEFAULT_CONFIG = _apply_env_overrides({
         "catalyst_skip_metrics": ["sbc_adjusted_fcf", "fcf_conversion"],
         "sector_overrides": {
             "financials": {
+                # ROTCE and CET1 are the hard gates. P/TBV ranks against ROTCE.
                 "skip": ["sbc_adjusted_fcf", "fcf_conversion", "roic", "net_debt_to_ebitda"],
-                "min_roe": 0.10,
-                "min_rotce": 0.10,
-                "max_price_to_tangible_book": 2.0,
+                "min_rotce": 0.13,
+                "min_cet1": 0.10,
             },
             "utilities": {
                 # rate_base_growth is the 3-year CAGR of PP&E net.

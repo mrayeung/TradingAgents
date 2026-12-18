@@ -68,6 +68,11 @@ _DIVIDENDS = (
     "PaymentsOfDividendsCommonStock",
     "PaymentsOfOrdinaryDividends",
 )
+_CET1 = (
+    "CommonEquityTier1CapitalRatio",
+    "CommonEquityTierOneCapitalRatio",
+    "BankingRegulationCommonEquityTierOneCapitalRatio",
+)
 
 REIT_AFFO_CHECK = (
     "FFO proxy is net income + real-estate D&A - gains on property sales "
@@ -202,45 +207,44 @@ def _money_unit(gaap: dict) -> str:
     return counts.most_common(1)[0][0]
 
 
-def _latest_value(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool) -> float | None:
-    for tag in tags:
-        rows = _annual_flows(_series(gaap, tag, unit)) if flow else _annual_instants(_series(gaap, tag, unit))
-        if rows:
-            try:
-                return float(rows[-1]["val"])
-            except (TypeError, ValueError):
-                continue
-    return None
+def _points_for_tag(gaap: dict, tag: str, *, unit: str, flow: bool) -> list[tuple[str, float]]:
+    rows = _annual_flows(_series(gaap, tag, unit)) if flow else _annual_instants(_series(gaap, tag, unit))
+    points: list[tuple[str, float]] = []
+    for row in rows:
+        try:
+            points.append((str(row["end"])[:10], float(row["val"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return points
 
 
-def _latest_two(gaap: dict, tags: tuple[str, ...], *, unit: str) -> list[float]:
+def _winning_points(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool) -> list[tuple[str, float]]:
+    """Series from the candidate tag whose latest annual period is the newest.
+
+    Preference order does not decide this. A FY2015 tag listed first loses to
+    a FY2025 tag listed later.
+    """
+    best_end = ""
+    best: list[tuple[str, float]] = []
     for tag in tags:
-        rows = _annual_flows(_series(gaap, tag, unit))
-        if len(rows) >= 2:
-            try:
-                return [float(rows[-2]["val"]), float(rows[-1]["val"])]
-            except (TypeError, ValueError):
-                continue
-        if len(rows) == 1:
-            try:
-                return [float(rows[-1]["val"])]
-            except (TypeError, ValueError):
-                continue
-    return []
+        points = _points_for_tag(gaap, tag, unit=unit, flow=flow)
+        if not points:
+            continue
+        if points[-1][0] > best_end:
+            best_end = points[-1][0]
+            best = points
+    return best
+
+
+def _latest_value(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool) -> tuple[float | None, str | None]:
+    points = _winning_points(gaap, tags, unit=unit, flow=flow)
+    if not points:
+        return None, None
+    return points[-1][1], points[-1][0]
 
 
 def _annual_points(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool) -> list[tuple[str, float]]:
-    for tag in tags:
-        rows = _annual_flows(_series(gaap, tag, unit)) if flow else _annual_instants(_series(gaap, tag, unit))
-        points: list[tuple[str, float]] = []
-        for row in rows:
-            try:
-                points.append((str(row["end"])[:10], float(row["val"])))
-            except (KeyError, TypeError, ValueError):
-                continue
-        if points:
-            return points
-    return []
+    return _winning_points(gaap, tags, unit=unit, flow=flow)
 
 
 def _cagr_3y(points: list[tuple[str, float]]) -> float | None:
@@ -265,6 +269,12 @@ def _aligned(points: list[tuple[str, float]]) -> dict[str, float]:
     return dict(points)
 
 
+def _stamp(periods: dict[str, str], name: str, *ends: str | None) -> None:
+    dated = [end for end in ends if end]
+    if dated:
+        periods[name] = min(dated)
+
+
 def _spend(value: float | None) -> float | None:
     """XBRL payment and SBC tags are positive amounts. Subtract that magnitude."""
     if value is None:
@@ -287,43 +297,69 @@ def parse_companyfacts(payload: dict | None, *, prior_close: float | None = None
             "source": "sec_edgar_companyfacts",
         }
     money = _money_unit(gaap)
+    period_ends: dict[str, str] = {}
 
-    ocf = _latest_value(gaap, _OCF, unit=money, flow=True)
-    capex = _spend(_latest_value(gaap, _CAPEX, unit=money, flow=True))
-    sbc = _spend(_latest_value(gaap, _SBC, unit=money, flow=True))
+    def take(tags: tuple[str, ...], *, unit: str, flow: bool, spend: bool = False) -> tuple[float | None, str | None]:
+        value, end = _latest_value(gaap, tags, unit=unit, flow=flow)
+        if spend:
+            value = _spend(value)
+        return value, end
+
+    def keep(name: str, value: float | None, end: str | None) -> float | None:
+        if value is not None and end:
+            period_ends[name] = end
+        return value
+
+    ocf, ocf_end = take(_OCF, unit=money, flow=True)
+    capex, capex_end = take(_CAPEX, unit=money, flow=True, spend=True)
+    sbc, sbc_end = take(_SBC, unit=money, flow=True, spend=True)
+    ocf = keep("operating_cash_flow", ocf, ocf_end)
+    capex = keep("capex", capex, capex_end)
+    sbc = keep("stock_based_compensation", sbc, sbc_end)
     sbc_adjusted_fcf = None
     if ocf is not None and capex is not None and sbc is not None:
         sbc_adjusted_fcf = ocf - capex - sbc
 
-    net_income = _latest_value(gaap, _NET_INCOME, unit=money, flow=True)
+    net_income, ni_end = take(_NET_INCOME, unit=money, flow=True)
+    net_income = keep("net_income", net_income, ni_end)
     fcf_conversion = None
     if sbc_adjusted_fcf is not None and net_income not in (None, 0):
         fcf_conversion = sbc_adjusted_fcf / net_income
+    _stamp(period_ends, "sbc_adjusted_fcf", ocf_end, capex_end, sbc_end)
+    _stamp(period_ends, "fcf_conversion", period_ends.get("sbc_adjusted_fcf"), ni_end)
 
-    operating_income = _latest_value(gaap, _OP_INCOME, unit=money, flow=True)
-    depreciation = _latest_value(gaap, _DA, unit=money, flow=True)
+    operating_income, oi_end = take(_OP_INCOME, unit=money, flow=True)
+    depreciation, da_end = take(_DA, unit=money, flow=True)
+    operating_income = keep("operating_income", operating_income, oi_end)
+    depreciation = keep("depreciation", depreciation, da_end)
     ebitda = None
     if operating_income is not None and depreciation is not None:
         ebitda = operating_income + abs(depreciation)
+        _stamp(period_ends, "ebitda", oi_end, da_end)
+        _stamp(period_ends, "depreciation", da_end)
 
-    tax = _latest_value(gaap, _TAX, unit=money, flow=True)
-    pretax = _latest_value(gaap, _PRETAX, unit=money, flow=True)
+    tax, _tax_end = take(_TAX, unit=money, flow=True)
+    pretax, _pretax_end = take(_PRETAX, unit=money, flow=True)
     if tax is not None and pretax not in (None, 0):
         tax_rate = min(max(tax / pretax, 0.0), 0.5)
     else:
         tax_rate = 0.21
 
-    equity = _latest_value(gaap, _EQUITY, unit=money, flow=False)
-    cash = _latest_value(gaap, _CASH, unit=money, flow=False)
+    equity, equity_end = take(_EQUITY, unit=money, flow=False)
+    cash, cash_end = take(_CASH, unit=money, flow=False)
+    equity = keep("equity", equity, equity_end)
+    cash = keep("cash", cash, cash_end)
     if cash is None:
         cash = 0.0
-    noncurrent = _latest_value(gaap, ("LongTermDebtNoncurrent",), unit=money, flow=False)
-    current_debt = _latest_value(gaap, _DEBT_CURRENT, unit=money, flow=False)
+    noncurrent, noncurrent_end = take(("LongTermDebtNoncurrent",), unit=money, flow=False)
+    current_debt, current_end = take(_DEBT_CURRENT, unit=money, flow=False)
     if noncurrent is not None:
         debt = noncurrent + (current_debt or 0.0)
     else:
         # LongTermDebt already includes the current portion on most filers.
-        debt = _latest_value(gaap, ("LongTermDebt",), unit=money, flow=False)
+        debt, debt_end = take(("LongTermDebt",), unit=money, flow=False)
+        if debt is not None:
+            noncurrent_end = debt_end
         if debt is None:
             debt = current_debt
 
@@ -340,9 +376,12 @@ def parse_companyfacts(payload: dict | None, *, prior_close: float | None = None
     net_debt_to_ebitda = None
     if net_debt is not None and ebitda not in (None, 0):
         net_debt_to_ebitda = net_debt / ebitda
+        _stamp(period_ends, "net_debt_to_ebitda", noncurrent_end, current_end, period_ends.get("ebitda"))
 
-    goodwill = _latest_value(gaap, _GOODWILL, unit=money, flow=False) or 0.0
-    intangibles = _latest_value(gaap, _INTANGIBLES, unit=money, flow=False) or 0.0
+    goodwill, _gw_end = take(_GOODWILL, unit=money, flow=False)
+    intangibles, _int_end = take(_INTANGIBLES, unit=money, flow=False)
+    goodwill = goodwill or 0.0
+    intangibles = intangibles or 0.0
     tangible_book = None
     if equity is not None:
         tangible_book = equity - goodwill - intangibles
@@ -353,8 +392,17 @@ def parse_companyfacts(payload: dict | None, *, prior_close: float | None = None
         if net_income is not None and tangible_book not in (None, 0)
         else None
     )
+    if rotce is not None:
+        _stamp(period_ends, "rotce", ni_end, equity_end)
+    cet1, cet1_end = take(_CET1, unit="pure", flow=False)
+    if cet1 is None:
+        cet1, cet1_end = take(_CET1, unit="pure", flow=True)
+    if cet1 is not None and cet1 > 1.5:
+        cet1 = cet1 / 100.0
+    cet1 = keep("cet1", cet1, cet1_end)
 
-    shares = _latest_value(gaap, _DILUTED_SHARES, unit="shares", flow=True)
+    shares, shares_end = take(_DILUTED_SHARES, unit="shares", flow=True)
+    shares = keep("diluted_shares", shares, shares_end)
     market_cap = None
     price_to_tangible_book = None
     fcf_yield = None
@@ -372,10 +420,16 @@ def parse_companyfacts(payload: dict | None, *, prior_close: float | None = None
     ppe_series = _annual_points(gaap, _PPE, unit=money, flow=False)
     rate_base_growth = _cagr_3y(ppe_series)
 
-    dividends = _spend(_latest_value(gaap, _DIVIDENDS, unit=money, flow=True))
+    dividends, div_end = take(_DIVIDENDS, unit=money, flow=True, spend=True)
+    dividends = keep("dividends_paid", dividends, div_end)
     ocf_to_dividends = None
     if ocf is not None and dividends not in (None, 0):
         ocf_to_dividends = ocf / dividends
+        _stamp(period_ends, "ocf_to_dividends", ocf_end, div_end)
+    if ppe_series:
+        period_ends["rate_base_growth"] = ppe_series[-1][0]
+    if eps_series:
+        period_ends["eps_growth"] = eps_series[-1][0]
 
     ni_by_end = _aligned(_annual_points(gaap, _NET_INCOME, unit=money, flow=True))
     da_by_end = _aligned(_annual_points(gaap, _DA, unit=money, flow=True))
@@ -390,6 +444,11 @@ def parse_companyfacts(payload: dict | None, *, prior_close: float | None = None
         if share_count not in (None, 0):
             ffo_share_points.append((stamp, ffo_value / share_count))
     ffo_proxy = ffo_points[-1][1] if ffo_points else None
+    if ffo_points:
+        period_ends["ffo_proxy"] = ffo_points[-1][0]
+        period_ends["ffo_proxy_yield"] = ffo_points[-1][0]
+    if ffo_share_points:
+        period_ends["ffo_per_share_growth_3y"] = ffo_share_points[-1][0]
     ffo_per_share_growth_3y = _cagr_3y(ffo_share_points)
     ffo_proxy_yield = None
     if ffo_proxy is not None and market_cap not in (None, 0):
@@ -444,6 +503,8 @@ def parse_companyfacts(payload: dict | None, *, prior_close: float | None = None
         "ffo_per_share_growth_3y": ffo_per_share_growth_3y,
         "sources": sources,
         "reit_affo_check": REIT_AFFO_CHECK if ffo_proxy is not None else None,
+        "cet1": cet1,
+        "period_ends": period_ends,
     }
 
 

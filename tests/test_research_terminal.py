@@ -425,16 +425,16 @@ class TestNumericScreen:
         def provider(ticker):
             rows = {
                 "JPM": {
-                    "roe": 0.15,
-                    "rotce": 0.14,
+                    "rotce": 0.16,
+                    "cet1": 0.13,
                     "price_to_tangible_book": 1.6,
                     "roic": 0.01,
                     "net_debt_to_ebitda": 99,
                     "sbc_adjusted_fcf": -10,
                 },
                 "BADBANK": {
-                    "roe": 0.04,
-                    "rotce": 0.14,
+                    "rotce": 0.10,
+                    "cet1": 0.13,
                     "price_to_tangible_book": 1.2,
                 },
                 "NEE": {
@@ -479,7 +479,7 @@ class TestNumericScreen:
         )
         assert set(result.survivors) >= {"JPM", "NEE", "PLD", "MMP", "VNOM"}
         reasons = {row.ticker: " ".join(row.reasons) for row in result.rejected}
-        assert "roe" in reasons["BADBANK"]
+        assert "rotce" in reasons["BADBANK"]
         assert "net_debt_to_ebitda" in reasons["DEBTUTIL"]
         assert "5.5000" in reasons["DEBTUTIL"] or "5.5" in reasons["DEBTUTIL"]
         assert "net_debt_to_ebitda" in reasons["TIGHT"]
@@ -1135,7 +1135,7 @@ class TestUniverseSectorMap:
     def test_screen_applies_the_universe_sector_without_a_manual_tag(self):
         def provider(ticker: str) -> dict:
             if ticker == "JPM":
-                return {"roe": 0.15, "rotce": 0.18, "price_to_tangible_book": 1.4}
+                return {"rotce": 0.18, "cet1": 0.12, "price_to_tangible_book": 1.4}
             if ticker == "NEE":
                 return {"rate_base_growth": 0.04, "eps_growth": 0.05, "net_debt_to_ebitda": 5.0}
             if ticker == "PLD":
@@ -1234,7 +1234,7 @@ class TestResearchDryRunCli:
         def fake_fetch(ticker, *args, **kwargs):
             calls["n"] += 1
             if ticker == "JPM":
-                return {"roe": 0.2, "rotce": 0.2, "price_to_tangible_book": 1.1}
+                return {"rotce": 0.2, "cet1": 0.12, "price_to_tangible_book": 1.1}
             if ticker == "NEM":
                 return _good()
             return _good(fcf=0.09 if ticker == "ASML" else 0.04)
@@ -1250,7 +1250,8 @@ class TestResearchDryRunCli:
         assert "financials" in result.output
         assert "commodities" in result.output
         assert "price-taker rule" in result.output
-        assert "fcf_yield rank: ASML 0.0900" in result.output
+        assert "sector rank:" in result.output
+        assert "industrial: 1 ASML 0.0900" in result.output
         assert "elapsed_s" in result.output
         assert "per_ticker_avg_s" in result.output
         assert "extrapolated_421_s" in result.output
@@ -1515,3 +1516,92 @@ class TestScreenOutcomesAndProxies:
         assert covered.rejected[0].outcome == "fail"
         assert "ocf_to_dividends" in covered.rejected[0].reasons[0]
         assert "1.5000" in covered.rejected[0].reasons[0]
+
+
+@pytest.mark.unit
+class TestPeriodFxAndUniverse:
+    def test_latest_da_tag_wins_and_stale_periods_are_data_gaps(self):
+        from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
+
+        def flow(year: int, value: float) -> dict:
+            return {
+                "units": {
+                    "USD": [{
+                        "end": f"{year}-12-31",
+                        "start": f"{year}-01-01",
+                        "val": value,
+                        "form": "10-K",
+                        "fp": "FY",
+                        "fy": year,
+                    }]
+                }
+            }
+
+        parsed = parse_companyfacts({
+            "facts": {
+                "us-gaap": {
+                    "DepreciationDepletionAndAmortization": flow(2015, 1.0),
+                    "DepreciationAndAmortization": flow(2025, 99.0),
+                    "OperatingIncomeLoss": flow(2025, 10.0),
+                }
+            }
+        })
+        assert parsed["period_ends"]["depreciation"] == "2025-12-31"
+        assert parsed["ebitda"] == pytest.approx(109.0)
+
+        stale = {
+            **_good(),
+            "period_ends": {
+                "sbc_adjusted_fcf": "2015-12-31",
+                "fcf_conversion": "2025-12-31",
+                "roic": "2025-12-31",
+                "net_debt_to_ebitda": "2025-12-31",
+            },
+        }
+        screened = run_numeric_screen(
+            ["OLD"],
+            lambda ticker: stale,
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        assert screened.rejected == []
+        assert screened.data_gap[0].outcome == "data_gap"
+        assert screened.data_gap[0].reasons[0].startswith("stale sbc_adjusted_fcf period 2015-12-31")
+
+    def test_fx_converts_ratios_and_a_missing_rate_clears_them(self):
+        from tradingagents.research.metrics import apply_listing_fx
+
+        record = {
+            "currency": "EUR",
+            "sbc_adjusted_fcf": 50.0,
+            "tangible_book": 200.0,
+            "ffo_proxy": 40.0,
+            "market_cap": 1000.0,
+            "fcf_yield": 0.05,
+            "price_to_tangible_book": 5.0,
+            "ffo_proxy_yield": 0.04,
+        }
+        apply_listing_fx(
+            record,
+            fx_rate=1.2,
+            fx_pair="EURUSD.FOREX",
+            fx_date="2026-12-17",
+        )
+        assert record["fx_rate"] == pytest.approx(1.2)
+        assert record["fx_pair"] == "EURUSD.FOREX"
+        assert record["fx_date"] == "2026-12-17"
+        assert record["reporting_currency"] == "EUR"
+        assert record["price_currency"] == "USD"
+        assert record["fcf_yield"] == pytest.approx(60.0 / 1000.0)
+        assert record["price_to_tangible_book"] == pytest.approx(1000.0 / 240.0)
+        assert record["ffo_proxy_yield"] == pytest.approx(48.0 / 1000.0)
+
+        blocked = {"currency": "TWD", "fcf_yield": 0.08, "sbc_adjusted_fcf": 10.0}
+        apply_listing_fx(blocked)
+        assert blocked["fx_status"] == "unavailable"
+        assert blocked["fcf_yield"] is None
+
+    def test_missing_universe_file_raises(self, tmp_path):
+        missing = tmp_path / "universe.csv"
+        with pytest.raises(FileNotFoundError, match="universe.csv"):
+            load_universe(missing)
