@@ -1,0 +1,252 @@
+"""Valuation v2 Phase 1a: pure-math tests (no network)."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+
+from tradingagents.research import valuation_v2 as v2
+from tradingagents.research.sector_kpis import run_group_valuation
+
+
+def make(**over):
+    base = {
+        "ticker": "TEST",
+        "price": 100.0,
+        "shares": 100.0,
+        "cash": 0.0,
+        "debt": 0.0,
+        "revenue": {str(2020 + i): 1000.0 * 1.10**i for i in range(6)},
+        "fcff": {str(2020 + i): 100.0 * 1.10**i for i in range(6)},
+        "interest": None,
+        "tax_rate": 0.21,
+        "roic": 0.25,
+        "market_cap": None,
+        "rf": 0.045,
+    }
+    base.update(over)
+    return v2.Inputs(**base)
+
+
+# ── flag ─────────────────────────────────────────────────────────────────────
+
+
+def test_flag_off_by_default():
+    assert v2.flag_tickers({}) is None
+    assert not v2.enabled_for("EME", {})
+
+
+def test_flag_all_and_list():
+    assert v2.flag_tickers({v2.FLAG_ENV: "all"}) == set()
+    assert v2.enabled_for("XYZ", {v2.FLAG_ENV: "all"})
+    env = {v2.FLAG_ENV: "eme, intu"}
+    assert v2.enabled_for("EME", env) and not v2.enabled_for("MTD", env)
+
+
+def test_run_for_record_returns_none_when_off(monkeypatch):
+    monkeypatch.delenv(v2.FLAG_ENV, raising=False)
+    assert v2.run_for_record({"ticker": "EME"}, "baseline_dcf", "industrials") is None
+
+
+def test_v1_text_unchanged_when_flag_off(monkeypatch):
+    monkeypatch.delenv(v2.FLAG_ENV, raising=False)
+    out = run_group_valuation({"ticker": "EME", "kpi_group": "staples", "sbc_adjusted_fcf": 100.0})
+    assert "valuation_v2" not in out["outputs"]
+    assert "Valuation v2" not in out["text"]
+
+
+# ── eligibility ──────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "ticker,framework,group,ok",
+    [
+        ("EME", "through_cycle_dcf", "industrials", True),
+        ("JPM", "justified_ptbv", "banks", False),
+        ("LLY", "dcf_plus_rnpv", "pharma_large", False),
+        ("UNH", "baseline_dcf", "managed_care", False),
+        ("SOFI", "baseline_dcf", "payments", False),
+        ("CRWV", "through_cycle_dcf", "semis", False),
+        ("CAT", "through_cycle_dcf", "industrials", False),
+    ],
+)
+def test_eligibility(ticker, framework, group, ok):
+    assert v2.eligible(ticker, framework, group)[0] is ok
+
+
+# ── engine ───────────────────────────────────────────────────────────────────
+
+
+def test_growth_path_fades_linearly_to_terminal():
+    path = v2.growth_path(0.15, 5, 0.025)
+    assert path[:5] == [0.15] * 5
+    assert path[-1] == pytest.approx(0.025)
+    assert all(a >= b for a, b in zip(path, path[1:], strict=False))
+
+
+def test_dcf_matches_hand_calculation():
+    res = v2.dcf_value(100.0, [0.0] * 10, 0.10, 0.0)
+    # Flat 100/yr for 10 years plus a no-growth perpetuity = 100 / 10% = 1000.
+    assert res["ev"] == pytest.approx(1000.0, rel=1e-9)
+
+
+def test_baseline_growth_uses_history_and_caps():
+    g, _ = v2.baseline_growth(make(), through_cycle=False, policy=v2.Policy())
+    assert g == pytest.approx(0.10, abs=1e-9)
+    fast = make(revenue={str(2020 + i): 100.0 * 1.5**i for i in range(6)},
+                fcff={str(2020 + i): 10.0 * 1.5**i for i in range(6)})
+    g, _ = v2.baseline_growth(fast, through_cycle=False, policy=v2.Policy())
+    assert g == 0.20
+    g, _ = v2.baseline_growth(fast, through_cycle=True, policy=v2.Policy())
+    assert g == 0.10
+
+
+def test_growth_now_credited_vs_v1_gordon():
+    """A 10% grower is worth more than v1's FCF/(WACC-3%) on the same WACC."""
+    res = v2.value(make(), "baseline_dcf")
+    wacc = res["rates"]["wacc"]
+    v1_per_share = res["fcff0"] / (wacc - 0.03) / 100.0
+    assert res["fair_value_base"] > v1_per_share
+
+
+def test_net_cash_bridge_adds_cash():
+    no_cash = v2.value(make(), "baseline_dcf")
+    cash = v2.value(make(cash=5000.0), "baseline_dcf")
+    assert cash["fair_value_base"] - no_cash["fair_value_base"] == pytest.approx(50.0)
+
+
+def test_debt_uses_wacc_and_subtracts_debt():
+    res = v2.value(make(debt=2000.0, interest=100.0), "baseline_dcf")
+    r = res["rates"]
+    assert 0 < r["weight_debt"] < 1
+    assert r["wacc"] < r["coe"]
+
+
+def test_net_cash_discounts_at_cost_of_equity():
+    res = v2.value(make(cash=100.0, debt=50.0), "baseline_dcf")
+    assert res["rates"]["wacc"] == res["rates"]["coe"]
+
+
+def test_size_premium_below_2b():
+    small = v2.discount_rate(make(price=10.0, shares=100e6), v2.Policy())  # $1B
+    large = v2.discount_rate(make(price=100.0, shares=100e6), v2.Policy())  # $10B
+    assert small["coe"] - large["coe"] == pytest.approx(0.01)
+
+
+def test_fcff0_normalizes_outlier_year():
+    lumpy = make(fcff={"2023": 100.0, "2024": 100.0, "2025": 300.0})
+    f0, basis = v2.starting_fcff(lumpy, through_cycle=False, policy=v2.Policy())
+    assert f0 == pytest.approx(500.0 / 3)
+    assert "3-year average" in basis
+
+
+def test_through_cycle_uses_mid_cycle_margin():
+    inp = make(
+        revenue={str(2016 + i): 1000.0 for i in range(10)},
+        fcff={str(2016 + i): (300.0 if i == 9 else 100.0) for i in range(10)},
+    )
+    f0, basis = v2.starting_fcff(inp, through_cycle=True, policy=v2.Policy())
+    assert f0 == pytest.approx(120.0)  # mean margin 12% x latest revenue 1000
+    assert "mid-cycle" in basis
+
+
+def test_scenarios_ordered_and_rating_rules():
+    res = v2.value(make(), "baseline_dcf")
+    s = res["scenarios"]
+    assert s["bear"]["per_share"] < s["base"]["per_share"] < s["bull"]["per_share"]
+    p = v2.Policy()
+    assert v2.rate(0.25, 120.0, 100.0, p) == "Buy"
+    assert v2.rate(0.25, 90.0, 100.0, p) == "Accumulate"  # bear below price blocks Buy
+    assert v2.rate(0.0, 50.0, 100.0, p) == "Hold"
+    assert v2.rate(-0.15, 50.0, 100.0, p) == "Trim"
+    assert v2.rate(-0.30, 50.0, 100.0, p) == "Avoid"
+
+
+def test_negative_fcff_not_valued():
+    res = v2.value(make(fcff={"2025": -10.0}), "baseline_dcf")
+    assert res["status"] == "not_valued"
+
+
+def test_bucket_proxy_from_roic():
+    assert v2.default_bucket(0.30, 0.09) == "Durable"
+    assert v2.default_bucket(0.12, 0.09) == "Medium"
+    assert v2.default_bucket(0.05, 0.09) == "Short"
+    assert v2.default_bucket(None, 0.09) == "Short"
+
+
+def test_deterministic():
+    a = v2.value(make(), "baseline_dcf")
+    b = v2.value(make(), "baseline_dcf")
+    assert a == b
+    assert not math.isnan(a["fair_value_base"])
+
+
+def test_format_text_mentions_rule_rating():
+    text = v2.format_text(v2.value(make(), "baseline_dcf"))
+    assert "Rating (by rule)" in text and "do not set your own fair value" in text
+
+
+def _payload():
+    from tradingagents.dataflows import sec_companyfacts as sec
+
+    def fact(vals):
+        return {
+            "units": {
+                "USD": [
+                    {"start": f"{y}-01-01", "end": f"{y}-12-31", "val": v, "form": "10-K",
+                     "fp": "FY", "fy": y, "filed": f"{y + 1}-02-15"}
+                    for y, v in vals.items()
+                ]
+            }
+        }
+
+    years = range(2020, 2026)
+    return {
+        "facts": {
+            "us-gaap": {
+                sec._REVENUE[0]: fact({y: 1000 * 1.1 ** (y - 2020) for y in years}),
+                sec._OCF[0]: fact({y: 150 * 1.1 ** (y - 2020) for y in years}),
+                sec._CAPEX[0]: fact({y: 30 * 1.1 ** (y - 2020) for y in years}),
+                sec._SBC[0]: fact(dict.fromkeys(years, 10)),
+                "InterestPaidNet": fact(dict.fromkeys(years, 10)),
+            }
+        }
+    }
+
+
+def test_history_and_fcff_from_companyfacts():
+    hist = v2.history_from_companyfacts(_payload())
+    assert sorted(hist["revenue"]) == [str(y) for y in range(2020, 2026)]
+    fcff = v2.fcff_by_year(hist, 0.21)
+    assert fcff["2020"] == pytest.approx(150 + 10 * 0.79 - 30 - 10)
+
+
+def test_flag_on_adds_v2_block_to_valuation_stage(monkeypatch):
+    monkeypatch.setenv(v2.FLAG_ENV, "TEST")
+    monkeypatch.setenv(v2.RF_ENV, "0.045")
+    import tradingagents.dataflows.sec_companyfacts as sec
+
+    monkeypatch.setattr(sec, "fetch_companyfacts", lambda ticker: _payload())
+    record = {
+        "ticker": "TEST",
+        "kpi_group": "staples",
+        "sbc_adjusted_fcf": 100.0,
+        "prior_close": 50.0,
+        "shares_outstanding": 100.0,
+        "cash": 0.0,
+        "total_debt": 0.0,
+        "roic": 0.25,
+    }
+    out = run_group_valuation(record)
+    assert out["outputs"]["valuation_v2"]["status"] == "valued"
+    assert "Valuation v2 (Phase 1a" in out["text"]
+    # v1 scenarios are still there alongside it.
+    assert out["outputs"]["scenarios"]
+
+
+def test_flag_on_but_ineligible_is_explained(monkeypatch):
+    monkeypatch.setenv(v2.FLAG_ENV, "all")
+    out = run_group_valuation({"ticker": "LLY", "kpi_group": "pharma_large", "sbc_adjusted_fcf": 100.0})
+    v = out["outputs"]["valuation_v2"]
+    assert v["status"] == "not_eligible" and "dcf_plus_rnpv" in v["reason"]

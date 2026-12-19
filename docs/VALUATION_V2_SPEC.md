@@ -1,0 +1,352 @@
+# Valuation v2 — spec (pilot, behind a flag)
+
+Status: proposed 2026-12-18. Owner approval needed before the flag is turned
+on outside the pilot.
+
+## Why
+
+The 2026-12-18 research trial gave 0 Buy and showed quality compounders as
+50–120% "overvalued" (FIX −124%, MTD −92%, COKE −95%). Root causes in
+`run_group_valuation` / `_dcf_scenarios`:
+
+1. Every DCF company is valued as `FCF0 / (WACC − 3%)`: 3% growth forever from
+   today. A 15–20% grower is valued like a utility.
+2. WACC is fixed at 7/9/11% for every company: a 2x value spread before any
+   judgment.
+3. The cash flow is levered (after interest) but is treated like firm cash
+   flow; net cash/debt is not bridged.
+4. The Valuation Analyst and Research Manager then pick fair value and the
+   rating freely, so similar companies get inconsistent answers.
+
+## Design: three layers
+
+- **Layer 1, code:** a router picks the valuation engine by KPI group (as now:
+  `framework_id`). Each engine is deterministic and reproducible.
+- **Layer 2, inputs:** company-specific numbers from SEC filings and prices.
+- **Layer 3, AI:** agents output bounded JSON parameters with citations.
+  **They never output a fair-value dollar figure or a rating.**
+
+## Status by phase
+
+| Phase | Scope | Status |
+|---|---|---|
+| **1a** | Two-stage FCFF DCF (own growth, linear fade, Gordon TV), EV-to-equity bridge, ratings by rule, exclusions, flag + pilot hook. Market beta 1.0 for everyone; fade bucket from current ROIC. | **Built** (`tradingagents/research/valuation_v2.py`), off by default |
+| **1b** | Measured beta, 5-year ROIC-persistence buckets, value-driver TV, reverse DCF, historical P/FCF band and blend, bounded AI schema, working-capital smoothing, serial-acquirer and spectrum adjustments, unrestricted-cash tags | Later |
+| **2** | Non-DCF engines and sub-sector splits listed below | Later |
+
+### Phase 1a: how to run the pilot
+
+Set `TRADINGAGENTS_VALUATION_V2=EME,INTU,MTD,COKE,WSM,WMB,SPGI,FIX` (or
+`all`), optionally `TRADINGAGENTS_RF` (else FRED DGS10, else 4.5%), then run
+Tier 2 on those names. Each memo's valuation stage gets a "Valuation v2
+(Phase 1a)" block, and the record carries `outputs.valuation_v2`. Unset the
+variable and v1 is byte-identical. In 1a the agents still write their own
+narrative, but the block tells them to use the code's fair value and rating.
+Wiring the rating into the Research Manager's output is part of 1b.
+
+## Phasing (keep each PR small)
+
+- **Phase 1 (this PR):** a new engine for the DCF frameworks only (the
+  `_DCF_FRAMEWORKS` set: baseline, SBC-adjusted, through-cycle, lease-adjusted,
+  bookings, contracted, sum-of-parts). Also covered: reverse DCF, historical
+  multiple band, rule-based ratings, and the AI parameter schema for DCF names.
+  Banks, insurers, REITs, utilities, asset managers and rNPV keep their
+  current engines unchanged.
+- **Also kept on v1 in Phase 1, even though they use DCF frameworks today:**
+  - **Pharma and biotech** (`dcf_plus_rnpv`, pharma groups): patent cliffs
+    break a +2.5% terminal growth rate. Phase 2 will use terminal growth of
+    0–1%, a forced Short fade when 2027–31 revenue at risk exceeds 30%, and
+    rNPV for the pipeline.
+  - **Managed care** (UNH, ELV, CI, HUM, CVS, CNC, MOH): cash swings with
+    claim reserves and statutory capital, so these behave like insurers.
+    Phase 2 will use the insurer method.
+  - **Digital lenders** (SOFI, NU, AFRM): their "Fintech" cluster currently
+    resolves to `payments` (baseline DCF), but loans are their inventory.
+    Keep them on v1, and in phase 2 move them to the bank method (justified
+    P/TBV, like SEZL already is). Fixing the cluster changes screen
+    outcomes, so it needs its own PR with a diff vs `main`.
+  - **Neoclouds** (CRWV, NBIS, IREN; Basket 2) currently resolve to `semis`
+    (through-cycle DCF). With heavy leverage, GPU obsolescence and negative
+    FCF, a DCF means nothing here. Keep them on v1; in phase 2, value them on
+    EV to contracted backlog/ARR, alongside early SaaS on EV/gross profit.
+  - **Captive-finance companies** (everything on `captive_finance_tickers`,
+    e.g. CAT, PCAR, and DE when covered): their consolidated debt mostly
+    funds customer loans and leases. Subtracting it in the EV bridge would
+    count the finance arm's debt against the industrial business and crush
+    fair value. Keep them on v1. In phase 2, bridge only industrial-segment
+    debt and add the finance arm at about 1.0x its book equity.
+  - **ETFs** are never routed to any DCF. They aren't in the screen
+    universe; keep it that way.
+- **Phase 2 (later, separate PRs), the non-DCF engines:**
+  - banks: residual income on TBV/ROTCE (the existing justified P/TBV is the core);
+  - insurers: P/B vs ROE with book adjusted for AOCI;
+  - REITs: two-stage AFFO DCF plus NAV;
+  - utilities: two-stage DDM tied to rate-base growth;
+  - early SaaS: EV/gross profit.
+  - **Banks:** split money-center (JPM, C, BAC, WFC) from regional (FITB,
+    PNFP, CUBI, FRBT). Regionals get +100–150bp on COE, TBV shown both with
+    and without AOCI, and ROTCE capped at a mid-cycle average. Show CET1
+    against its target as excess-capital capacity.
+  - **Investment banks:** SOTP for GS and MS (P/TBV on the balance-sheet
+    arms, earnings multiple on wealth/asset management). Asset-light
+    advisory (HLI) already sits on DCF via `exchanges_data`.
+  - **Alternative managers** (BX, KKR, APO, OWL) are already on "fee-related
+    earnings × multiple + carry at a discount". Phase 2 only makes those
+    multiples explicit and config-driven (FRE high, realized carry low).
+  - **Mortgage REITs** (NLY) sit in `reits` (NAV/AFFO), but they're
+    leveraged bond books. Value them on P/BV against their own history and
+    peers instead.
+  - **Ocean shipping** (SBLK, already manual coverage as a 20-F filer): NAV
+    on secondhand vessel values with a scrap floor, never a trailing DCF.
+  - **LTL trucking** (ODFL) sits in `waste_rails_distribution` (baseline
+    DCF); freight volumes are cyclical, so move it to the through-cycle
+    path. Railroads (UNP, CP) stay on baseline: they're durable compounders.
+  - **Integrated oil majors** (XOM, CVX) stay on NAV at strip prices; add a
+    through-cycle FCF cross-check.
+  - **Semis:** split the `semis` group. Cyclical, memory and IDM (MU, TXN,
+    INTC, SNDK, plus storage WDC, STX, P) stay through-cycle. Structural
+    growth (NVDA, AVGO, ARM) uses the standard fade, watching TV as a share
+    of EV.
+
+  Each gets its own bounded AI schema.
+
+## Feature flag
+
+`valuation_v2` in `default_config.py`, env `TRADINGAGENTS_VALUATION_V2`,
+**default off**. When off, behaviour is byte-identical to `main`. The pilot
+runs with the flag on for the pilot tickers only. Disable, don't delete, v1.
+
+## Phase 1 engine
+
+### Cash flow and discount rate (consistent basis)
+
+- `FCFF = CFO + interest_paid × (1 − tax) − capex − SBC`, using the same
+  SBC-as-cash rule as today. Tax = effective rate, clamped to 15–30% (21% if
+  missing).
+- `FCFF0`: latest fiscal year, unless it differs from the 3-year average by
+  more than 25%; then use the 3-year average.
+- **Through-cycle frameworks** (homebuilders, cyclicals):
+  `FCFF0 = mid-cycle FCFF margin (average of the last 7–10 years available) × current revenue`.
+- **Working capital:** FCFF uses CFO, so changes in working capital stay in.
+  Don't zero out cash that working capital generates: negative-working-capital
+  growers (COST, MCD) really do collect before they pay. For retail and
+  discretionary groups, for hardware (product-cycle inventory), and for
+  aerospace and defense (progress payments, milestone billing), use the
+  3-year average change in working capital so that one inventory swing
+  doesn't drive the value. SaaS deferred revenue stays in as is; the 20% cap
+  on g1 keeps it grounded.
+- Discount FCFF at WACC to get enterprise value (EV). Then:
+  `equity = EV + unrestricted cash & short-term investments − total debt − minority interest − preferred`.
+  Exclude restricted cash, clearing-house margin and default-fund deposits,
+  customer funds, and statutory or regulatory capital. Exchanges (CME, ICE,
+  NDAQ) carry large clearing balances on the balance sheet that shareholders
+  can't withdraw. The same applies to payments settlement cash (PYPL, V, MA),
+  brokers' customer cash (HOOD, COIN, SCHW), stablecoin reserves (CRCL), and
+  insurance-reserve or restricted cash at platforms (UBER).
+  None of that is the company's cash. Use only the unrestricted cash tags; if they're missing,
+  use cash minus restricted cash, and flag `cash_basis_assumed`.
+  Per share = equity ÷ current diluted shares (the multi-class sum from PR #11).
+- **Serial acquirers** (ACN, BAH, CWST and other roll-ups): g1 comes from
+  reported revenue, which includes acquired growth, but acquisitions sit
+  outside capex. If acquisition spend over 5 years exceeds 25% of
+  cumulative FCFF, subtract the 5-year average acquisition spend from FCFF0
+  and flag `serial_acquirer`. Growth that is bought has to be paid for in
+  the cash flow.
+- **Spectrum and licence purchases** (telecom) are lumpy investments, not
+  recurring capex. Leave them out of FCFF0. Phase 2 can amortize them over
+  the explicit years.
+- **Leases:** FCFF stays after rent; operating leases are *not* added to debt
+  (no double count). Lease-adjusted groups keep their current lease rule for
+  the *screen* only.
+
+### WACC
+
+- Rf = FRED `DGS10` (latest). ERP = 5.0% (config).
+- Beta: 5-year monthly returns vs SPY, Blume-adjusted (`0.67·raw + 0.33`),
+  clamped to 0.70–1.50; if history is missing, use 1.0.
+- Cost of equity = Rf + β × ERP + size premium. The size premium is +1.0pp
+  below $2B market cap and 0 above. Evidence for a size premium is weak, so
+  keep it small and in config. Quality small caps already pass the screen
+  on their own merits.
+- Pre-tax cost of debt = interest expense ÷ average debt, floored at Rf and
+  capped at Rf + 6%.
+- Weights at market value (equity mcap, book debt). Net-cash companies →
+  WACC = cost of equity. This is intentional and conservative; it creates a
+  small step when a company flips between slight net debt and slight net
+  cash. Note this in the code.
+
+### Growth path (10 explicit years, not the closed form)
+
+- **Baseline growth `g1`:** the median of 5-year revenue CAGR and 5-year FCFF
+  CAGR (3-year if less history), clamped to 0–20%. For through-cycle
+  frameworks, revenue CAGR only, clamped to 0–10%.
+- **AI adjustment:** `g1_adj = g1 + Δg`, where `Δg ∈ [−2pp, +2pp]` and needs a
+  cited driver (backlog, RPO, price/volume, margin).
+- **Terminal growth:** `gT = min(2.5%, Rf)`.
+- **Fade buckets** (high-growth years at `g1_adj`, then a linear fade to
+  `gT` by year 10):
+
+  | Bucket | High-growth years | Fade years |
+  |---|---|---|
+  | Short | 3 | 4–10 |
+  | Medium | 5 | 6–10 |
+  | Durable | 7 | 8–10 |
+
+- **Default bucket from measured ROIC persistence** (not AI opinion):
+  - Durable: ROIC ≥ 15% in each of the last 5 years.
+  - Medium: ROIC > WACC in at least 4 of the last 5 years.
+  - Short: everything else.
+
+  The AI may move it **one step**, with a citation.
+
+### Terminal value
+
+- **Primary (value driver):** `TV10 = NOPAT11 × (1 − gT / RONIC) / (WACC − gT)`.
+  NOPAT is **SBC-adjusted** (EBIT − SBC, after tax), the same basis as
+  FCFF; otherwise TV and the Gordon cross-check sit on different bases. NOPAT
+  grows on the same path as FCFF. RONIC by bucket:
+  - Durable: min(ROIC, 30%)
+  - Medium: (ROIC + WACC) / 2
+  - Short: WACC
+- **Cross-check (Gordon):** `FCFF11 / (WACC − gT)`. Flag `tv_divergence` if
+  the two differ by more than 30%.
+- **Also report:** TV as a share of EV. Flag if above 80%.
+
+### Scenarios
+
+| | g1 | Bucket | WACC |
+|---|---|---|---|
+| Bear | g1_adj − 3pp (floor 0) | one step shorter | +50bp |
+| Base | g1_adj | default (± AI step) | WACC |
+| Bull | g1_adj + 3pp (cap 25%) | one step longer | −50bp |
+
+### Reverse DCF
+
+Solve for the `g1` that makes the base value equal the price, holding the
+bucket, WACC and gT fixed. Report the implied `g1` and where it sits against
+the company's own 10-year history of revenue/FCF growth (percentile).
+
+### Historical multiple band
+
+- P/FCF = year-end price ÷ fiscal-year FCF per share (split-adjusted) for
+  the last 5–10 years. FCF here is equity FCF (CFO − capex − SBC), the same
+  SBC-adjusted basis as the DCF. Skip years where FCF per share is ≤ 0 or
+  below 1% of price, so they don't distort the median and percentiles.
+- Report the median, 10th and 90th percentiles, and today's percentile.
+- `fv_multiple = median multiple × current FCF/share`.
+
+### Blend
+
+- `fair_value_base = w × DCF_base + (1 − w) × fv_multiple`.
+- `w` defaults to 0.70; the AI may choose 0.50–0.80.
+- Bear and bull blend the same way, using their DCF scenario values.
+
+### Ratings (code, not the AI)
+
+Thresholds sit in config so the owner can change them.
+
+| Rating | Rule |
+|---|---|
+| Buy | base MoS ≥ 20% **and** bear ≥ price **and** no red flag |
+| Accumulate | base MoS ≥ 10% |
+| Hold | base MoS between −10% and 10% |
+| Avoid | base MoS < −20% **or** (base MoS < 0 **and** reverse-DCF implied g1 above the 90th percentile of own history) |
+| Trim | otherwise (−20% to −10%) |
+
+MoS = (fair_value_base − price) / fair_value_base.
+
+### AI output schema (Valuation Analyst; the Research Manager may only confirm or reject with a reason)
+
+```json
+{
+  "fade_bucket_step": -1 | 0 | 1,
+  "delta_g_pp": -2.0..2.0,
+  "dcf_weight": 0.50..0.80,
+  "citations": [{"param": "...", "source": "10-K FY2025 MD&A ...", "fact": "..."}],
+  "thesis": "<= 120 words; explains the inputs, not a price"
+}
+```
+
+Out-of-range values are clamped and logged. A parameter without a citation
+reverts to its **default** and is logged: `fade_bucket_step` → 0,
+`delta_g_pp` → 0.0, `dcf_weight` → 0.70. Memos show the code's numbers verbatim.
+
+### Sensitivity note
+
+For slow growers with low betas (staples, consumer brands), a 50bp change in
+WACC moves value 10–20%. That's why the beta floor is 0.70 and why the blend
+always includes the stock's own historical P/FCF band. For staples, also
+report dividend yield vs its own 5-year range as an extra sanity check
+(informational only; it doesn't feed the fair value).
+
+## Pilot: one stock per sector (DCF frameworks only)
+
+| Sector tab | Ticker | What it tests |
+|---|---|---|
+| Industrials | EME | net-cash bridge, high-ROIC compounder |
+| Technology | INTU | SBC as cash, durable moat |
+| Healthcare | MTD | high ROIC, leverage, negative equity |
+| Staples | COKE | slow grower, multi-class shares |
+| Discretionary | WSM | retail lease rule, 3-yr working-capital smoothing, net cash |
+| Energy | WMB | contracted midstream, leverage |
+| Financials | SPGI | exchanges_data on DCF, acquisition goodwill |
+
+Consistency check, not a pilot sector: **FIX** alongside EME (same business
+type, so the inputs must be comparable).
+
+Not in phase 1: JPM (bank), CB (insurer), VICI (REIT), DUK (utility), and
+NVR (the `homebuilders` group is valued on P/B vs ROE, not DCF). They keep
+v1.
+
+## Pilot: read with these in mind
+
+- **The bear case stacks three penalties** (−3pp growth, one bucket shorter,
+  +50bp WACC), and Buy also needs bear ≥ price. Expect very few Buys. Check
+  that the gap between bear and base looks realistic, not punitive.
+- **Bear and bull hold the multiple leg constant,** so the bear-to-bull
+  spread is narrower than a pure DCF's. That's intended.
+- **The reverse-DCF Avoid** only fires when base MoS is also negative, so it
+  can't override a positive DCF on a name in a real step-up (EME, FIX on
+  grid and data-center demand). Report whether it fired on any pilot name.
+- **EME and FIX:** the `industrials` group is "DCF on through-cycle FCF",
+  so v2 would use mid-cycle margins and cap g1 at 10%. Both have structurally
+  higher margins now (data centers, grid). Report the through-cycle and
+  standard-fade values side by side for both, so the owner can decide which
+  path industrial compounders take.
+- **The `industrials` through-cycle question** covers more than EME and
+  FIX. VRT (AI power), the aggregates names (MLM, VMC, USLM, which have
+  local quarry monopolies) and the industrial gases (LIN, APD, on 15–20
+  year take-or-pay contracts) sit there too. If the owner picks the standard
+  fade for EME and FIX, apply the same decision to these in the same
+  follow-up.
+- **Hyperscalers** (MSFT, GOOGL, META, AMZN; not in the pilot) have the
+  same trap as midstream: AI capex counted as total capex crushes FCFF0. If
+  they're added later, report capex/CFO and TV % of EV next to the value.
+- **WMB:** FCFF deducts total capex, including growth pipeline capex, so
+  midstream can look expensive. Mark that in the pilot notes. It isn't an
+  engine bug; maintenance-vs-growth capex can come in phase 2.
+
+## Pilot report (one table, v1 vs v2 per ticker)
+
+`FCFF0, g1, Δg, bucket, WACC (β), EV, net cash, TV % of EV, bear/base/bull,
+reverse-DCF implied g1 (+ percentile), P/FCF percentile, blended fair value,
+MoS, rating`, plus any flags (`tv_divergence`, `market_cap_mismatch`,
+clamped or uncited AI parameters).
+
+## Acceptance
+
+1. Flag off → 0 outcome or memo-number diffs vs `main`.
+2. Same inputs → identical numbers on two runs (deterministic).
+3. EME and FIX inputs come from the same rules; any big gap in fair value is
+   explained by their inputs alone.
+4. No NaN or negative fair value for positive-FCFF names.
+5. Each pilot result is explainable in one line from its inputs. **Don't tune
+   thresholds to make any stock a Buy.**
+6. Unit tests: FCFF bridge, WACC clamps, fade path, value-driver TV,
+   reverse-DCF solver, rating rules, schema clamping.
+
+## Decision rule after the pilot
+
+If v2's ratings move a lot, or for reasons that aren't clear, keep the flag
+off and review with the owner before wider use. Phase 2 starts only after
+phase 1 is accepted.

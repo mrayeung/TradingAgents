@@ -187,3 +187,8 @@ Circuit breaker on repeated failures.
   earns a management fee and takes no underwriting risk.
 - **Clusters to split:** storage (WDC, STX, SNDK, P) is currently mapped to
   `semis`; give it its own cluster.
+- **Valuation v2:** see `docs/VALUATION_V2_SPEC.md`. Phase 1a is built in
+  `tradingagents/research/valuation_v2.py`, off unless
+  `TRADINGAGENTS_VALUATION_V2` is set (a ticker list or `all`). Pilot: EME,
+  INTU, MTD, COKE, WSM, WMB, SPGI, FIX. Phase 1b and 2 come later; don't
+  start them without the owner.
