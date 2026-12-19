@@ -50,6 +50,20 @@ The 2026-12-18 research trial gave 0 Buy and showed quality compounders as
   - REITs: two-stage AFFO DCF plus NAV;
   - utilities: two-stage DDM tied to rate-base growth;
   - early SaaS: EV/gross profit.
+  - **Banks:** split money-center (JPM, C, BAC, WFC) from regional (FITB,
+    PNFP, CUBI, FRBT). Regionals get +100–150bp on COE, TBV shown both with
+    and without AOCI, and ROTCE capped at a mid-cycle average. Show CET1
+    against its target as excess-capital capacity.
+  - **Investment banks:** SOTP for GS and MS (P/TBV on the balance-sheet
+    arms, earnings multiple on wealth/asset management). Asset-light
+    advisory (HLI) already sits on DCF via `exchanges_data`.
+  - **Alternative managers** (BX, KKR, APO, OWL) are already on "fee-related
+    earnings × multiple + carry at a discount". Phase 2 only makes those
+    multiples explicit and config-driven (FRE high, realized carry low).
+  - **Semis:** split the `semis` group. Cyclical, memory and IDM (MU, TXN,
+    INTC, SNDK, plus storage WDC, STX, P) stay through-cycle. Structural
+    growth (NVDA, AVGO, ARM) uses the standard fade, watching TV as a share
+    of EV.
 
   Each gets its own bounded AI schema.
 
@@ -73,8 +87,10 @@ runs with the flag on for the pilot tickers only. Disable, don't delete, v1.
 - **Working capital:** FCFF uses CFO, so changes in working capital stay in.
   Don't zero out cash that working capital generates: negative-working-capital
   growers (COST, MCD) really do collect before they pay. For retail and
-  discretionary groups, use the 3-year average change in working capital so
-  that one inventory swing doesn't drive the value.
+  discretionary groups, and for hardware (product-cycle inventory), use the
+  3-year average change in working capital so that one inventory swing
+  doesn't drive the value. SaaS deferred revenue stays in as is; the 20% cap
+  on g1 keeps it grounded.
 - Discount FCFF at WACC to get enterprise value (EV). Then:
   `equity = EV + unrestricted cash & short-term investments − total debt − minority interest − preferred`.
   Exclude restricted cash, clearing-house margin and default-fund deposits,
@@ -215,15 +231,16 @@ report dividend yield vs its own 5-year range as an extra sanity check
 | Technology | INTU | SBC as cash, durable moat |
 | Healthcare | MTD | high ROIC, leverage, negative equity |
 | Staples | COKE | slow grower, multi-class shares |
-| Discretionary | NVR | through-cycle / mid-cycle FCF, net cash |
+| Discretionary | WSM | retail lease rule, 3-yr working-capital smoothing, net cash |
 | Energy | WMB | contracted midstream, leverage |
 | Financials | SPGI | exchanges_data on DCF, acquisition goodwill |
 
 Consistency check, not a pilot sector: **FIX** alongside EME (same business
 type, so the inputs must be comparable).
 
-Not in phase 1: JPM (bank), CB (insurer), VICI (REIT), DUK (utility). They
-keep v1.
+Not in phase 1: JPM (bank), CB (insurer), VICI (REIT), DUK (utility), and
+NVR (the `homebuilders` group is valued on P/B vs ROE, not DCF). They keep
+v1.
 
 ## Pilot: read with these in mind
 
@@ -235,6 +252,11 @@ keep v1.
 - **The reverse-DCF Avoid** only fires when base MoS is also negative, so it
   can't override a positive DCF on a name in a real step-up (EME, FIX on
   grid and data-center demand). Report whether it fired on any pilot name.
+- **EME and FIX:** the `industrials` group is "DCF on through-cycle FCF",
+  so v2 would use mid-cycle margins and cap g1 at 10%. Both have structurally
+  higher margins now (data centers, grid). Report the through-cycle and
+  standard-fade values side by side for both, so the owner can decide which
+  path industrial compounders take.
 - **WMB:** FCFF deducts total capex, including growth pipeline capex, so
   midstream can look expensive. Mark that in the pilot notes. It isn't an
   engine bug; maintenance-vs-growth capex can come in phase 2.
