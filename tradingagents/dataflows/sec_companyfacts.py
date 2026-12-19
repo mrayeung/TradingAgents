@@ -1588,6 +1588,7 @@ def parse_companyfacts(
     splits: list | dict | None = None,
     provider_market_cap: float | None = None,
     provider_shares: float | None = None,
+    filing_cover: dict | None = None,
 ) -> dict[str, Any]:
     """Build the screen record from one companyfacts document.
 
@@ -1877,6 +1878,7 @@ def parse_companyfacts(
         diluted_shares=shares,
         diluted_filed=diluted_filed,
         diluted_end=shares_end,
+        filing_cover=filing_cover,
     )
     current_shares = share_basis.get("shares_outstanding")
     market_cap = None
@@ -2156,6 +2158,8 @@ def parse_companyfacts(
         "shares_outstanding_source": share_basis.get("shares_outstanding_source"),
         "shares_outstanding_end": share_basis.get("shares_outstanding_end"),
         "shares_outstanding_filed": share_basis.get("shares_outstanding_filed"),
+        "shares_outstanding_classes": share_basis.get("shares_outstanding_classes"),
+        "classes_summed": share_basis.get("classes_summed"),
         "cover_shares_stale": share_basis.get("cover_shares_stale"),
         "prior_close": prior_close,
         "market_cap": market_cap,

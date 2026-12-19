@@ -74,6 +74,7 @@ def format_verified_metrics(record: dict[str, Any]) -> str:
         "prior_close",
         "diluted_shares",
         "shares_outstanding",
+        "classes_summed",
         "market_cap",
         "provider_market_cap",
         "operating_cash_flow",
@@ -305,6 +306,11 @@ def load_verified_metrics(
 
         splits = fetch_split_history(key)
         quote = fetch_price_source_quote(key)
+    filing_cover = None
+    if facts is None:
+        from tradingagents.dataflows.share_basis import fetch_latest_filing_cover_shares
+
+        filing_cover = fetch_latest_filing_cover_shares(key)
     record = parse_companyfacts(
         document,
         prior_close=price,
@@ -312,6 +318,7 @@ def load_verified_metrics(
         splits=splits,
         provider_market_cap=quote.get("provider_market_cap"),
         provider_shares=quote.get("provider_shares"),
+        filing_cover=filing_cover,
     )
     record["ticker"] = key
     if splits is not None:
