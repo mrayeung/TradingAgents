@@ -1063,4 +1063,16 @@ def enforce_sector_debt(
         flags.update(quality)
         if kind != "midstream_lp":
             flags["rank_on_debt_quality"] = True
+    if policy.get("captive_finance"):
+        # CAT files the captive book inside the debt stock, so the tag is
+        # complete and the leverage test uses it. PCAR's companyfacts have
+        # no borrowings stock beside a finance lease, so interest makes the
+        # tag look partial. That is the unseparated captive book, not a
+        # missing industrial filing, and it is not a data gap. Leverage still
+        # uses the tagged stock, minus captive_finance_debt when the filer
+        # separates that amount.
+        flags["captive_finance"] = True
+        if raw.get("debt_tag_partial") is True:
+            flags["captive_finance_debt_unseparated"] = True
+            updated = [reason for reason in updated if reason != "debt_tag_partial"]
     return _unique(updated), flags

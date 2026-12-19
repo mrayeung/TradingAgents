@@ -37,6 +37,19 @@ _CAPEX = (
 # Used only for fiscal years after every tag above has stopped. Texas Pacific
 # Land's PP&E capex tag ends in FY2022; land purchases continue.
 _CAPEX_LATER = ("PaymentsToAcquireRealEstate",)
+# Royalty and streaming clusters add these cash outflows to PP&E capex.
+# They are separate investing lines, summed with PP&E, not substitutes for it.
+# Real estate is not added again in a year where it already replaced PP&E.
+# Royal Gold files stream and royalty purchases as PaymentsToAcquireMineralRights.
+# Texas Pacific Land files PaymentsToAcquireRoyaltyInterestsInMiningProperties,
+# PaymentsToAcquireRealEstate, and PaymentsToAcquireIntangibleAssets.
+# Business combinations and equity-method investments are not this capex.
+_ROYALTY_ACQUISITION_CAPEX = (
+    "PaymentsToAcquireMineralRights",
+    "PaymentsToAcquireRoyaltyInterestsInMiningProperties",
+    "PaymentsToAcquireIntangibleAssets",
+    "PaymentsToAcquireRealEstate",
+)
 _SBC = (
     "ShareBasedCompensation",
     "AllocatedShareBasedCompensationExpense",
@@ -690,6 +703,102 @@ def _diluted_eps_growth(points: list[tuple[str, float]]) -> float | None:
     if prev_v > 0 and end_v > 0:
         return (end_v / prev_v) ** (1.0 / gap) - 1.0
     return (end_v - prev_v) / abs(prev_v)
+
+
+def _absolute_year_map(gaap: dict, tag: str, unit: str) -> dict[str, tuple[str, float]]:
+    """One absolute annual amount per fiscal year for a single cash-flow tag."""
+    chosen: dict[str, tuple[str, float]] = {}
+    for end, value in _points_for_tag(gaap, tag, unit=unit, flow=True):
+        year = end[:4]
+        prev = chosen.get(year)
+        if prev is None or end >= prev[0]:
+            chosen[year] = (end, abs(float(value)))
+    return chosen
+
+
+def build_royalty_fcf_margin(
+    *,
+    ocf_years: dict[str, tuple[str, float]],
+    sbc_years: dict[str, tuple[str, float]],
+    revenue_years: dict[str, tuple[str, float]],
+    capex_years: dict[str, tuple[str, float]],
+    primary_capex_years: dict[str, tuple[str, float]],
+    acquisition_by_tag: dict[str, dict[str, tuple[str, float]]],
+) -> dict[str, Any]:
+    """Three-year royalty FCF margin, using the FCF-conversion sum convention.
+
+    Numerator is the sum of SBC-adjusted free cash flow. Denominator is the
+    sum of revenue. The window is the last three fiscal years that have
+    operating cash flow, stock-based compensation, and non-zero revenue
+    together. One or two aligned years are used when three do not exist.
+    A year with zero revenue is left out.
+
+    Capex for a year is the screen's ordinary capex (PP&E, or real estate in
+    a year after PP&E has stopped) plus acquisitions of mineral rights,
+    royalty interests, intangible assets, and real estate that is not already
+    inside that ordinary capex. Missing PP&E is zero. The reported average
+    capex is the arithmetic mean of those annual totals over the same years.
+    """
+    aligned = [
+        year
+        for year in sorted(set(ocf_years) & set(sbc_years) & set(revenue_years))
+        if revenue_years[year][1] not in (None, 0)
+    ]
+    window = aligned[-3:]
+    successor_years = set(capex_years) - set(primary_capex_years)
+    schedule: list[dict[str, Any]] = []
+    fcf_sum = 0.0
+    revenue_sum = 0.0
+    capex_sum = 0.0
+    for year in window:
+        ocf_end, ocf = ocf_years[year]
+        _sbc_end, sbc = sbc_years[year]
+        revenue_end, revenue = revenue_years[year]
+        standard = abs(capex_years[year][1]) if year in capex_years else 0.0
+        lines: dict[str, float] = {}
+        added = 0.0
+        for tag, years in acquisition_by_tag.items():
+            point = years.get(year)
+            if point is None:
+                continue
+            amount = point[1]
+            if amount == 0:
+                continue
+            lines[tag] = amount
+            if tag == "PaymentsToAcquireRealEstate" and year in successor_years:
+                continue
+            added += amount
+        total_capex = standard + added
+        fcf = ocf - total_capex - abs(sbc)
+        fcf_sum += fcf
+        revenue_sum += revenue
+        capex_sum += total_capex
+        schedule.append({
+            "year": year,
+            "period_end": revenue_end or ocf_end,
+            "standard_capex": standard,
+            "added_acquisition_capex": added,
+            "capex": total_capex,
+            "operating_cash_flow": ocf,
+            "stock_based_compensation": abs(sbc),
+            "sbc_adjusted_fcf": fcf,
+            "revenue": revenue,
+            "lines": lines,
+        })
+    count = len(window)
+    margin = fcf_sum / revenue_sum if count and revenue_sum != 0 else None
+    period_end = schedule[-1]["period_end"] if schedule else None
+    return {
+        "royalty_fcf_margin_3y": margin,
+        "royalty_fcf_margin_years": count,
+        "royalty_fcf_sum_3y": fcf_sum if count else None,
+        "royalty_revenue_sum_3y": revenue_sum if count else None,
+        "royalty_capex_3y_avg": (capex_sum / count) if count else None,
+        "royalty_capex_sum_3y": capex_sum if count else None,
+        "royalty_capex_schedule": schedule,
+        "royalty_fcf_margin_basis": "sum(sbc_adjusted_fcf) / sum(revenue) over aligned fiscal years",
+        "royalty_fcf_margin_period_end": period_end,
+    }
 
 
 def _by_year(points: list[tuple[str, float]], *, absolute: bool = False) -> dict[str, float]:
@@ -1474,12 +1583,27 @@ def parse_companyfacts(
     ocf_years = _by_fiscal_year(_OCF, flow=True)
     capex_years = _by_fiscal_year(_CAPEX, flow=True)
     later_capex_years = _by_fiscal_year(_CAPEX_LATER, flow=True)
+    primary_capex_years = dict(capex_years)
     if capex_years and later_capex_years:
         last_capex_year = max(capex_years)
         for year, point in later_capex_years.items():
             if year > last_capex_year:
                 capex_years[year] = point
     sbc_years = _by_fiscal_year(_SBC, flow=True)
+    revenue_years = _by_fiscal_year(_REVENUE, flow=True)
+    acquisition_by_tag = {
+        tag: _absolute_year_map(gaap, tag, money) for tag in _ROYALTY_ACQUISITION_CAPEX
+    }
+    royalty_margin = build_royalty_fcf_margin(
+        ocf_years=ocf_years,
+        sbc_years=sbc_years,
+        revenue_years=revenue_years,
+        capex_years=capex_years,
+        primary_capex_years=primary_capex_years,
+        acquisition_by_tag=acquisition_by_tag,
+    )
+    if royalty_margin.get("royalty_fcf_margin_period_end"):
+        period_ends["royalty_fcf_margin_3y"] = royalty_margin["royalty_fcf_margin_period_end"]
     ni_years = _by_fiscal_year(_NET_INCOME, flow=True)
     shared_fcf_years = sorted(set(ocf_years) & set(capex_years) & set(sbc_years))
     ocf = capex = sbc = sbc_adjusted_fcf = None
@@ -1882,6 +2006,14 @@ def parse_companyfacts(
         "sbc_adjusted_fcf": sbc_adjusted_fcf,
         "fcf_conversion": fcf_conversion,
         "fcf_conversion_years": fcf_conversion_years,
+        "royalty_fcf_margin_3y": royalty_margin.get("royalty_fcf_margin_3y"),
+        "royalty_fcf_margin_years": royalty_margin.get("royalty_fcf_margin_years"),
+        "royalty_fcf_sum_3y": royalty_margin.get("royalty_fcf_sum_3y"),
+        "royalty_revenue_sum_3y": royalty_margin.get("royalty_revenue_sum_3y"),
+        "royalty_capex_3y_avg": royalty_margin.get("royalty_capex_3y_avg"),
+        "royalty_capex_sum_3y": royalty_margin.get("royalty_capex_sum_3y"),
+        "royalty_capex_schedule": royalty_margin.get("royalty_capex_schedule"),
+        "royalty_fcf_margin_basis": royalty_margin.get("royalty_fcf_margin_basis"),
         "annual_form": annual_filer_form(payload),
         "sbc_adjusted_fcf_margin": sbc_adjusted_fcf_margin,
         "fcf_quality_basis": fcf_quality_basis,
