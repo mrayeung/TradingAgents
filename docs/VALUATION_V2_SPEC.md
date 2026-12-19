@@ -68,6 +68,11 @@ The 2026-12-18 research trial gave 0 Buy and showed quality compounders as
   - **Mortgage REITs** (NLY) sit in `reits` (NAV/AFFO), but they're
     leveraged bond books. Value them on P/BV against their own history and
     peers instead.
+  - **Ocean shipping** (SBLK, already manual coverage as a 20-F filer): NAV
+    on secondhand vessel values with a scrap floor, never a trailing DCF.
+  - **LTL trucking** (ODFL) sits in `waste_rails_distribution` (baseline
+    DCF); freight volumes are cyclical, so move it to the through-cycle
+    path. Railroads (UNP, CP) stay on baseline: they're durable compounders.
   - **Integrated oil majors** (XOM, CVX) stay on NAV at strip prices; add a
     through-cycle FCF cross-check.
   - **Semis:** split the `semis` group. Cyclical, memory and IDM (MU, TXN,
@@ -107,7 +112,8 @@ runs with the flag on for the pilot tickers only. Disable, don't delete, v1.
   customer funds, and statutory or regulatory capital. Exchanges (CME, ICE,
   NDAQ) carry large clearing balances on the balance sheet that shareholders
   can't withdraw. The same applies to payments settlement cash (PYPL, V, MA),
-  brokers' customer cash (HOOD, COIN, SCHW), and stablecoin reserves (CRCL).
+  brokers' customer cash (HOOD, COIN, SCHW), stablecoin reserves (CRCL), and
+  insurance-reserve or restricted cash at platforms (UBER).
   None of that is the company's cash. Use only the unrestricted cash tags; if they're missing,
   use cash minus restricted cash, and flag `cash_basis_assumed`.
   Per share = equity ÷ current diluted shares (the multi-class sum from PR #11).
