@@ -128,6 +128,12 @@ runs with the flag on for the pilot tickers only. Disable, don't delete, v1.
   None of that is the company's cash. Use only the unrestricted cash tags; if they're missing,
   use cash minus restricted cash, and flag `cash_basis_assumed`.
   Per share = equity ÷ current diluted shares (the multi-class sum from PR #11).
+- **Serial acquirers** (ACN, BAH, CWST and other roll-ups): g1 comes from
+  reported revenue, which includes acquired growth, but acquisitions sit
+  outside capex. If acquisition spend over 5 years exceeds 25% of
+  cumulative FCFF, subtract the 5-year average acquisition spend from FCFF0
+  and flag `serial_acquirer`. Growth that is bought has to be paid for in
+  the cash flow.
 - **Spectrum and licence purchases** (telecom) are lumpy investments, not
   recurring capex. Leave them out of FCFF0. Phase 2 can amortize them over
   the explicit years.
@@ -290,8 +296,9 @@ v1.
   standard-fade values side by side for both, so the owner can decide which
   path industrial compounders take.
 - **The `industrials` through-cycle question** covers more than EME and
-  FIX. VRT (AI power) and the aggregates names (MLM, VMC, USLM, which have
-  local quarry monopolies) sit there too. If the owner picks the standard
+  FIX. VRT (AI power), the aggregates names (MLM, VMC, USLM, which have
+  local quarry monopolies) and the industrial gases (LIN, APD, on 15–20
+  year take-or-pay contracts) sit there too. If the owner picks the standard
   fade for EME and FIX, apply the same decision to these in the same
   follow-up.
 - **Hyperscalers** (MSFT, GOOGL, META, AMZN; not in the pilot) have the
