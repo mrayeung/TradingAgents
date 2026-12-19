@@ -275,6 +275,16 @@ def classify_debt_policy(
             "interest_coverage": False,
         }
 
+    exchanges = rules.get("exchanges_data") or {}
+    if _in(symbol, exchanges.get("tickers")):
+        return {
+            "kind": "exchanges_data",
+            "debt_check": True,
+            "zero_debt_allowed": False,
+            "max_nd_ebitda": float(exchanges.get("max_nd_ebitda", 3.0)),
+            "interest_coverage": False,
+        }
+
     lp = rules.get("midstream_lp") or {}
     if _in(symbol, lp.get("tickers")):
         return {
@@ -964,7 +974,15 @@ def enforce_sector_debt(
         if hard_fail or known_gap:
             updated.append(leverage)
 
-    corporate_cap = kind in {"industrials", "healthcare", "staples", "payments", "telecom", "corporate"}
+    corporate_cap = kind in {
+        "industrials",
+        "healthcare",
+        "staples",
+        "payments",
+        "exchanges_data",
+        "telecom",
+        "corporate",
+    }
     if corporate_cap and policy.get("max_nd_ebitda") is not None and not (kind == "healthcare" and policy.get("managed_care")):
         cap = float(policy["max_nd_ebitda"])
         if kind == "healthcare" and raw.get("major_ma") and raw.get("leverage_declining"):

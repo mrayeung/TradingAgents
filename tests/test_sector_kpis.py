@@ -67,6 +67,7 @@ class TestKpiGroupResolution:
         groups = document["groups"]
         assert len(groups) == 40
         assert document["resolution"]["order"] == [
+            "ticker_map",
             "basket 2 in basket2_tabs -> biotech_basket2",
             "tab_cluster_map ('Tab/Cluster')",
             "cluster_map",
@@ -79,6 +80,7 @@ class TestKpiGroupResolution:
         }
         assert "Distribution" not in document["resolution"]["cluster_map"]
         for mapping in (
+            document["resolution"]["ticker_map"],
             document["resolution"]["tab_cluster_map"],
             document["resolution"]["cluster_map"],
             document["resolution"]["tab_map"],
@@ -138,7 +140,9 @@ class TestKpiGroupResolution:
         }
         for ticker, group in expected.items():
             row = by_ticker[ticker]
-            resolved = resolve_kpi_group(basket=row.basket, cluster=row.cluster, tab=row.tab)
+            resolved = resolve_kpi_group(
+                ticker=ticker, basket=row.basket, cluster=row.cluster, tab=row.tab
+            )
             assert resolved.group == group, ticker
 
         distribution = resolve_kpi_group(
@@ -158,7 +162,9 @@ class TestKpiGroupResolution:
         assert rows and len({row.ticker for row in rows}) == len(rows)
         outside = []
         for row in rows:
-            resolved = resolve_kpi_group(basket=row.basket, cluster=row.cluster, tab=row.tab)
+            resolved = resolve_kpi_group(
+                ticker=row.ticker, basket=row.basket, cluster=row.cluster, tab=row.tab
+            )
             if row.tab.strip().casefold() not in allowed and resolved.group == "biotech_basket2":
                 outside.append(row.ticker)
         assert outside == []
@@ -178,16 +184,20 @@ class TestKpiGroupResolution:
             mapped.add(_norm(cluster))
         missing = sorted({row.cluster.strip() for row in rows if _norm(row.cluster) not in mapped})
         assert missing == []
-        explicit = {"basket2", "tab_cluster_map", "cluster_map"}
+        explicit = {"ticker_map", "basket2", "tab_cluster_map", "cluster_map"}
         assert len({row.ticker for row in rows}) == len(rows)
         for row in rows:
-            resolved = resolve_kpi_group(basket=row.basket, cluster=row.cluster, tab=row.tab)
+            resolved = resolve_kpi_group(
+                ticker=row.ticker, basket=row.basket, cluster=row.cluster, tab=row.tab
+            )
             assert resolved.group in groups
             assert resolved.rule in explicit
         by_ticker = {row.ticker: row for row in rows}
         for ticker in ("CRWV", "IREN", "MSTR", "NBIS"):
             row = by_ticker[ticker]
-            resolved = resolve_kpi_group(basket=row.basket, cluster=row.cluster, tab=row.tab)
+            resolved = resolve_kpi_group(
+                ticker=row.ticker, basket=row.basket, cluster=row.cluster, tab=row.tab
+            )
             assert resolved.group != "biotech_basket2"
             assert row.screen_basket() == "basket_2"
         tech_storage = resolve_kpi_group(basket="1", cluster="Storage", tab="Technology")
@@ -605,6 +615,7 @@ class TestValuationDispatch:
             "nuclear_rare_earth": "home_sector",
             "etfs": "not_dcf",
             "payments": "baseline_dcf",
+            "exchanges_data": "baseline_dcf",
         }
         for group, framework in expected.items():
             model = group_spec(group)["valuation_model"]
@@ -690,3 +701,87 @@ class TestValuationDispatch:
         assert "justified P/TBV" in captured["prompt"]
         assert "justified_ptbv=" in captured["prompt"]
         assert "Do not replace it with a generic DCF" in captured["prompt"]
+
+
+_EXCHANGES_DATA = ("SPGI", "MCO", "MSCI", "FDS", "ICE", "CME", "NDAQ", "HLI")
+
+
+def _corporate_quality(**overrides):
+    row = {
+        **_good(),
+        "rotce": -0.2068,
+        "price_to_tangible_book": 12.0,
+        "sbc_adjusted_fcf_margin": 0.32,
+        "total_debt": 40.0,
+        "cash": 10.0,
+        "ebitda": 20.0,
+        "interest_expense": 1.0,
+        "effective_tax_rate": 0.21,
+        "annual_form": "10-K",
+    }
+    row.update(overrides)
+    return row
+
+
+@pytest.mark.unit
+class TestExchangesDataScreen:
+    def test_eight_tickers_resolve_to_exchanges_data_not_banks(self):
+        from tradingagents.research.universe import load_universe, universe_path
+
+        by_ticker = {row.ticker: row for row in load_universe(universe_path(_cfg()))}
+        for ticker in _EXCHANGES_DATA:
+            row = by_ticker[ticker]
+            resolved = resolve_kpi_group(
+                ticker=ticker, basket=row.basket, cluster=row.cluster, tab=row.tab
+            )
+            assert resolved.group == "exchanges_data", ticker
+            assert resolved.rule == "ticker_map"
+        hli = by_ticker["HLI"]
+        assert hli.cluster == "Capital markets"
+        banks = resolve_kpi_group(
+            ticker="GS",
+            basket=by_ticker["GS"].basket,
+            cluster=by_ticker["GS"].cluster,
+            tab=by_ticker["GS"].tab,
+        )
+        assert banks.group == "banks"
+
+    def test_exchanges_data_screens_on_roic_fcf_and_debt_not_rotce(self):
+        screened = run_numeric_screen(
+            list(_EXCHANGES_DATA) + ["JPM"],
+            lambda ticker: (
+                {
+                    "rotce": 0.18,
+                    "cet1": 0.12,
+                    "price_to_tangible_book": 1.4,
+                    "annual_form": "10-K",
+                }
+                if ticker == "JPM"
+                else _corporate_quality()
+            ),
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        by_ticker = {row.ticker: row for row in screened.all_rows()}
+        assert by_ticker["JPM"].sector == "financials"
+        assert by_ticker["JPM"].extra["kpi_group"] == "banks"
+        for ticker in _EXCHANGES_DATA:
+            row = by_ticker[ticker]
+            assert row.extra["kpi_group"] == "exchanges_data", ticker
+            assert row.sector is None, ticker
+            assert row.outcome == "pass", (ticker, row.outcome, row.reasons)
+            assert not any("rotce" in reason for reason in row.reasons)
+            assert row.extra.get("valuation_ratio") is None
+            assert row.extra.get("rank_on_debt_quality") is True
+
+        failed = run_numeric_screen(
+            ["SPGI"],
+            lambda ticker: _corporate_quality(roic=0.04, net_debt_to_ebitda=4.2),
+            config=_cfg(),
+            as_of="2026-12-18",
+        )
+        spgi = failed.all_rows()[0]
+        assert spgi.outcome == "fail"
+        assert any("roic" in reason for reason in spgi.reasons)
+        assert any("net_debt_to_ebitda" in reason for reason in spgi.reasons)
+        assert not any("rotce" in reason for reason in spgi.reasons)

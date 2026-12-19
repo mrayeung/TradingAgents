@@ -10,7 +10,10 @@ from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.research.numeric_screen import ScreenRow
 from tradingagents.research.schedules import is_due, schedule_definitions
 from tradingagents.research.tiers import (
+    TIER1_RED_FLAGS,
+    family_percentile,
     flash_model_name,
+    rank_passes_by_tab,
     run_tiered_research,
     select_tier2,
     tier2_top_n,
@@ -138,3 +141,160 @@ def test_research_lane_is_0030_pt_and_desk_premarket_is_unchanged():
     saturday = datetime(2026, 12, 19, 0, 30, tzinfo=zone)
     assert is_due("research_nightly", saturday, DEFAULT_CONFIG) is True
     assert is_due("trading_desk_twice_daily", saturday, desk_cfg) is False
+
+
+def _rank_row(ticker, *, tab, sector, extra=None, fcf_yield=None, outcome="pass"):
+    payload = {"universe_tab": tab}
+    if extra:
+        payload.update(extra)
+    return ScreenRow(
+        ticker=ticker,
+        passed=outcome == "pass",
+        reasons=[],
+        revisit_date=None,
+        fcf_yield=fcf_yield,
+        roic=0.2,
+        net_debt_to_ebitda=0.4,
+        catalyst=False,
+        basket="1",
+        sector=sector,
+        extra=payload,
+        outcome=outcome,
+    )
+
+
+@pytest.mark.unit
+def test_family_percentile_direction_ties_and_singletons():
+    assert family_percentile(0.4, [0.4], higher_is_better=True) == pytest.approx(0.5)
+    assert family_percentile(3.2, [3.2], higher_is_better=False) == pytest.approx(0.5)
+    assert family_percentile(None, [0.1, 0.2], higher_is_better=True) == pytest.approx(0.0)
+    # Higher-is-better: 0.9 best, 0.5 worst.
+    assert family_percentile(0.9, [0.5, 0.7, 0.9], higher_is_better=True) == pytest.approx(1.0)
+    assert family_percentile(0.5, [0.5, 0.7, 0.9], higher_is_better=True) == pytest.approx(0.0)
+    # Lower-is-better valuation_ratio: 1.0 best, 3.2 worst.
+    assert family_percentile(1.0, [1.0, 2.0, 3.2], higher_is_better=False) == pytest.approx(1.0)
+    assert family_percentile(3.2, [1.0, 2.0, 3.2], higher_is_better=False) == pytest.approx(0.0)
+    # Two-way tie shares the average rank: ranks 1 and 2 → average 1.5 → 0.75 of 3.
+    tied = family_percentile(0.8, [0.8, 0.8, 0.2], higher_is_better=True)
+    assert tied == pytest.approx(0.75)
+
+
+@pytest.mark.unit
+def test_rank_passes_by_tab_percentiles_mixed_financials_and_drops_excluded():
+    rows = [
+        _rank_row(
+            "PAY1",
+            tab="Financials",
+            sector=None,
+            extra={"rank_on_debt_quality": True, "debt_quality_spread": 0.90},
+        ),
+        _rank_row(
+            "PAY2",
+            tab="Financials",
+            sector=None,
+            extra={"rank_on_debt_quality": True, "debt_quality_spread": 0.50},
+        ),
+        _rank_row(
+            "CHEAP",
+            tab="Financials",
+            sector="financials",
+            extra={"valuation_ratio": 1.00, "excluded_from_new_buy_ranking": False},
+        ),
+        _rank_row(
+            "RICH",
+            tab="Financials",
+            sector="financials",
+            extra={"valuation_ratio": 3.20, "excluded_from_new_buy_ranking": True},
+        ),
+        _rank_row(
+            "FAIR",
+            tab="Financials",
+            sector="financials",
+            extra={"valuation_ratio": 1.10, "excluded_from_new_buy_ranking": False},
+        ),
+        _rank_row("YLD1", tab="Technology", sector=None, fcf_yield=0.08),
+        _rank_row("YLD2", tab="Technology", sector=None, fcf_yield=0.02),
+    ]
+    ranked = dict(rank_passes_by_tab(rows))
+    financials = [row.ticker for row in ranked["Financials"]]
+    assert "RICH" not in financials
+    # Family percentiles: PAY1 1.0, CHEAP 1.0 (lower ratio), FAIR 0.0, PAY2 0.0.
+    # Tie at 1.0 breaks by ticker: CHEAP before PAY1. Then FAIR / PAY2 by ticker.
+    assert financials == ["CHEAP", "PAY1", "FAIR", "PAY2"]
+    # Raw scores would have put RICH (3.20) above PAY1 (0.90). Percentiles do not.
+    assert financials[0] != "RICH"
+    assert [row.ticker for row in ranked["Technology"]] == ["YLD1", "YLD2"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("flag", list(TIER1_RED_FLAGS))
+def test_tier1_drops_each_named_red_flag_and_filters_tier2(flag, tmp_path):
+    def provider(ticker):
+        return _good()
+
+    def flash(row):
+        if row.ticker == "AAA":
+            return {
+                "decision": "drop",
+                "red_flag_type": flag,
+                "reason": f"{flag} cited in the latest 10-K",
+            }
+        return {"decision": "keep", "reason": "valuation looks full", "red_flag_type": None}
+
+    result = run_tiered_research(
+        ["AAA", "BBB"],
+        provider,
+        config=DEFAULT_CONFIG,
+        as_of="2026-12-18",
+        flash_fn=flash,
+        artifact_dir=tmp_path,
+        top_n=3,
+        sectors={"AAA": "industrial", "BBB": "industrial"},
+    )
+    assert result["tier1"]["drop_count"] == 1
+    assert result["tier1"]["drops"] == [
+        {
+            "ticker": "AAA",
+            "red_flag_type": flag,
+            "reason": f"{flag} cited in the latest 10-K",
+        }
+    ]
+    assert result["tier1"]["kept"] == ["BBB"]
+    promoted = {item["ticker"] for item in result["tier2"]["promoted"]}
+    assert "AAA" not in promoted
+    assert "BBB" in promoted
+    memo = next(item for item in result["tier1"]["memos"] if item["ticker"] == "AAA")
+    assert memo["decision"] == "drop"
+    assert memo["red_flag_type"] == flag
+
+
+@pytest.mark.unit
+def test_tier1_keeps_non_red_flag_concerns_and_legacy_watch_memos():
+    def provider(ticker):
+        return _good()
+
+    def flash(row):
+        if row.ticker == "AAA":
+            return {
+                "decision": "drop",
+                "red_flag_type": "valuation",
+                "reason": "multiple is rich versus history",
+            }
+        return {"verdict": "watch", "thesis": "steady", "key_risk": "cyclicality"}
+
+    result = run_tiered_research(
+        ["AAA", "BBB"],
+        provider,
+        config=DEFAULT_CONFIG,
+        as_of="2026-12-18",
+        flash_fn=flash,
+        top_n=3,
+        sectors={"AAA": "industrial", "BBB": "industrial"},
+    )
+    assert result["tier1"]["drops"] == []
+    assert set(result["tier1"]["kept"]) == {"AAA", "BBB"}
+    promoted = {item["ticker"] for item in result["tier2"]["promoted"]}
+    assert promoted == {"AAA", "BBB"}
+    aaa = next(item for item in result["tier1"]["memos"] if item["ticker"] == "AAA")
+    assert aaa["decision"] == "keep"
+    assert aaa["red_flag_type"] is None
