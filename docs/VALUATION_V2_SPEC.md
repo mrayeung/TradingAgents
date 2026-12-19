@@ -26,6 +26,24 @@ The 2026-12-18 research trial gave 0 Buy and showed quality compounders as
 - **Layer 3, AI:** agents output bounded JSON parameters with citations.
   **They never output a fair-value dollar figure or a rating.**
 
+## Status by phase
+
+| Phase | Scope | Status |
+|---|---|---|
+| **1a** | Two-stage FCFF DCF (own growth, linear fade, Gordon TV), EV-to-equity bridge, ratings by rule, exclusions, flag + pilot hook. Market beta 1.0 for everyone; fade bucket from current ROIC. | **Built** (`tradingagents/research/valuation_v2.py`), off by default |
+| **1b** | Measured beta, 5-year ROIC-persistence buckets, value-driver TV, reverse DCF, historical P/FCF band and blend, bounded AI schema, working-capital smoothing, serial-acquirer and spectrum adjustments, unrestricted-cash tags | Later |
+| **2** | Non-DCF engines and sub-sector splits listed below | Later |
+
+### Phase 1a: how to run the pilot
+
+Set `TRADINGAGENTS_VALUATION_V2=EME,INTU,MTD,COKE,WSM,WMB,SPGI,FIX` (or
+`all`), optionally `TRADINGAGENTS_RF` (else FRED DGS10, else 4.5%), then run
+Tier 2 on those names. Each memo's valuation stage gets a "Valuation v2
+(Phase 1a)" block, and the record carries `outputs.valuation_v2`. Unset the
+variable and v1 is byte-identical. In 1a the agents still write their own
+narrative, but the block tells them to use the code's fair value and rating.
+Wiring the rating into the Research Manager's output is part of 1b.
+
 ## Phasing (keep each PR small)
 
 - **Phase 1 (this PR):** a new engine for the DCF frameworks only (the

@@ -187,7 +187,8 @@ Circuit breaker on repeated failures.
   earns a management fee and takes no underwriting risk.
 - **Clusters to split:** storage (WDC, STX, SNDK, P) is currently mapped to
   `semis`; give it its own cluster.
-- **Valuation v2 (next):** follow `docs/VALUATION_V2_SPEC.md`. Phase 1 covers
-  DCF frameworks only, behind the `valuation_v2` flag (default off), piloted
-  on one stock per sector. Banks, insurers, REITs and utilities keep v1
-  until phase 2.
+- **Valuation v2:** see `docs/VALUATION_V2_SPEC.md`. Phase 1a is built in
+  `tradingagents/research/valuation_v2.py`, off unless
+  `TRADINGAGENTS_VALUATION_V2` is set (a ticker list or `all`). Pilot: EME,
+  INTU, MTD, COKE, WSM, WMB, SPGI, FIX. Phase 1b and 2 come later; don't
+  start them without the owner.
