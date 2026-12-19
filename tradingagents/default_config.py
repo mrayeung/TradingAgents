@@ -346,8 +346,10 @@ DEFAULT_CONFIG = _apply_env_overrides({
     # budget. Identical tool calls are a logic loop and are not retried.
     "agent_guardrails": {
         "max_tool_calls": 10,
+        "news_max_tool_calls": 15,
         "max_identical_tool_calls": 3,
         "timeout_s": 180,
+        "valuation_timeout_s": 300,
         "cost_budget_usd": 2.0,
         # Reservation for an attempt that returns no usage payload. A successful
         # response uses usage.cost, or tokens times the pinned model price.

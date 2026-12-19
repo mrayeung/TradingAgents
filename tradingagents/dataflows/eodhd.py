@@ -355,18 +355,12 @@ def fetch_eod_bar(
     rows = [row for row in body if isinstance(row, dict) and row.get("close") is not None] if isinstance(body, list) else []
     if not rows:
         return None
-    target = on_date[:10] if on_date else None
-    chosen = None
-    for row in rows:
-        stamp = str(row.get("date") or "")
-        if target and stamp <= target:
-            chosen = row
-            break
-        if not target and stamp != end.isoformat():
-            chosen = row
-            break
-    if chosen is None:
-        chosen = rows[0]
+    # Always take the latest close on or before the as-of day, including that
+    # day's bar when it is already published. The old undated path skipped a
+    # bar whose date equalled today, so a Dec 18 run kept the Dec 17 close.
+    target = (on_date or day)[:10]
+    eligible = [row for row in rows if str(row.get("date") or "")[:10] <= target]
+    chosen = max(eligible, key=lambda row: str(row.get("date") or "")) if eligible else rows[0]
     bar = {
         "close": float(chosen["close"]),
         "date": str(chosen.get("date") or ""),

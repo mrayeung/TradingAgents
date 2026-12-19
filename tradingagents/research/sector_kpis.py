@@ -22,9 +22,11 @@ import yaml
 from tradingagents.dataflows.sec_companyfacts import (
     PROXY_SOURCE,
     _cagr_3y,
+    _latest_filed_points,
     _yoy,
     annual_series_preferred,
 )
+from tradingagents.dataflows.share_basis import adjust_series, normalize_splits
 
 _SOURCE = "sec_edgar_companyfacts"
 _CACHE: dict[str, dict] = {}
@@ -640,7 +642,11 @@ def _store(library: dict[str, dict], row: dict | None) -> None:
         library[row["metric"]] = row
 
 
-def build_edgar_library(gaap: dict | None, currency: str = "USD") -> dict[str, dict[str, Any]]:
+def build_edgar_library(
+    gaap: dict | None,
+    currency: str = "USD",
+    splits: list | dict | None = None,
+) -> dict[str, dict[str, Any]]:
     """Every EDGAR formula that this filing can support, with tag provenance.
 
     Candidate tags use :func:`annual_series_preferred`: the series whose latest
@@ -649,6 +655,7 @@ def build_edgar_library(gaap: dict | None, currency: str = "USD") -> dict[str, d
     gaap = gaap or {}
     money = currency or "USD"
     library: dict[str, dict[str, Any]] = {}
+    split_rows = normalize_splits(splits)
     if not gaap:
         return library
 
@@ -815,6 +822,17 @@ def build_edgar_library(gaap: dict | None, currency: str = "USD") -> dict[str, d
         prefer_flow: bool,
     ) -> None:
         tag, points = _points(gaap, tags, unit=unit, prefer_flow=prefer_flow)
+        if split_rows and unit == "shares":
+            filed_points, filed_by_end = _latest_filed_points(
+                gaap, tags, unit=unit, flow=prefer_flow
+            )
+            if filed_points:
+                points = adjust_series(
+                    filed_points,
+                    splits=split_rows,
+                    filed_by_end=filed_by_end,
+                    share_count=True,
+                )
         growth = _yoy(points)
         if growth is None or not points:
             return
@@ -1100,6 +1118,12 @@ def build_edgar_library(gaap: dict | None, currency: str = "USD") -> dict[str, d
         )
 
     shares_tag, share_points = _points(gaap, _SHARES, unit="shares", prefer_flow=True)
+    if split_rows:
+        filed_shares, share_filed = _latest_filed_points(gaap, _SHARES, unit="shares", flow=True)
+        if filed_shares:
+            share_points = adjust_series(
+                filed_shares, splits=split_rows, filed_by_end=share_filed, share_count=True
+            )
     equity_tag_s, equity_points = _points(gaap, _EQUITY, unit=money, prefer_flow=False)
     if len(share_points) >= 2 and len(equity_points) >= 2:
         equity_by_end = dict(equity_points)
@@ -1157,6 +1181,12 @@ def build_edgar_library(gaap: dict | None, currency: str = "USD") -> dict[str, d
             ),
         )
     eps_tag, eps_points = _points(gaap, _EPS, unit=f"{money}/shares", prefer_flow=True)
+    if split_rows:
+        filed_eps, eps_filed = _latest_filed_points(
+            gaap, _EPS, unit=f"{money}/shares", flow=True
+        )
+        if filed_eps:
+            eps_points = adjust_series(filed_eps, splits=split_rows, filed_by_end=eps_filed)
     eps_growth = _cagr_3y(eps_points)
     if eps_growth is not None and eps_points:
         _store(
@@ -1764,7 +1794,7 @@ def run_group_valuation(record: dict[str, Any] | None) -> dict[str, Any]:
     elif framework == "pb_vs_roe":
         roe = _number(record, "roe")
         equity = _number(record, "equity")
-        shares = _number(record, "diluted_shares")
+        shares = _number(record, "shares_outstanding") or _number(record, "diluted_shares")
         price = _number(record, "prior_close")
         bvps = equity / shares if equity is not None and shares not in (None, 0) else None
         pb = price / bvps if price is not None and bvps not in (None, 0) else None
@@ -1844,6 +1874,9 @@ def run_group_valuation(record: dict[str, Any] | None) -> dict[str, Any]:
                 f"- wacc={scenario['wacc']:.0%} value={scenario['value']:.4g} "
                 f"on fcf={fcf:.4g}"
             )
+    warning = record.get("market_cap_warning")
+    if warning:
+        lines.append(str(warning))
     text = "\n".join(lines)
     return {
         "group": group,

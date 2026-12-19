@@ -209,6 +209,19 @@ def format_current_multiples(ticker: str, info: dict | None) -> str:
     mkt_cap = info.get("marketCap")
     enterprise_val = info.get("enterpriseValue")
     current_price = info.get("currentPrice") or info.get("regularMarketPrice")
+    shares_outstanding = info.get("sharesOutstanding")
+    computed_mkt_cap = None
+    mismatch_line = ""
+    try:
+        if current_price not in (None, "") and shares_outstanding not in (None, "", 0):
+            computed_mkt_cap = float(current_price) * float(shares_outstanding)
+    except (TypeError, ValueError):
+        computed_mkt_cap = None
+    from tradingagents.dataflows.share_basis import market_cap_mismatch
+
+    mismatch = market_cap_mismatch(computed_mkt_cap, mkt_cap if isinstance(mkt_cap, (int, float)) else None)
+    if mismatch.get("market_cap_warning"):
+        mismatch_line = f"**WARNING:** {mismatch['market_cap_warning']}"
 
     framework = SECTOR_VALUATION_FRAMEWORKS.get(sector, SECTOR_VALUATION_FRAMEWORKS["default"])
 
@@ -216,6 +229,8 @@ def format_current_multiples(ticker: str, info: dict | None) -> str:
         f"## Valuation Metrics — {company_name} ({ticker.upper()})",
         f"**Sector:** {sector}  |  **Industry:** {industry}",
         f"**Market Cap:** {_fmt_mktcap(mkt_cap)}  |  **Enterprise Value:** {_fmt_mktcap(enterprise_val)}  |  **Current Price:** ${_fmt_num(current_price, 2)}",
+        f"**Shares Outstanding (current):** {_fmt_num(shares_outstanding, 0)}",
+        *([mismatch_line] if mismatch_line else []),
         "",
         "### Current Multiples",
         "| Metric | Value |",
@@ -359,7 +374,8 @@ def get_historical_multiples(ticker: str, years: int = 3) -> str:
                         cash = float(v)
                         break
 
-        # Compute multiples
+        # Compute multiples on current shares. Year-end prices from yfinance
+        # history are split-adjusted, so EPS uses the same current share count.
         pe = None
         if year_end_price and net_income and shares and shares > 0:
             eps = net_income / shares

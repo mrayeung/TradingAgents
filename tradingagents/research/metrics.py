@@ -73,7 +73,10 @@ def format_verified_metrics(record: dict[str, Any]) -> str:
     for key in (
         "prior_close",
         "diluted_shares",
+        "shares_outstanding",
+        "classes_summed",
         "market_cap",
+        "provider_market_cap",
         "operating_cash_flow",
         "capex",
         "stock_based_compensation",
@@ -111,6 +114,11 @@ def format_verified_metrics(record: dict[str, Any]) -> str:
         lines.append(
             "debt_assumed_zero: true. No current debt tag; total_debt is 0."
         )
+    warning = record.get("market_cap_warning")
+    if warning:
+        lines.append(str(warning))
+    elif record.get("market_cap_mismatch"):
+        lines.append("market_cap_mismatch: true")
     if record.get("cet1_memo_required"):
         lines.append(
             "CET1 is memo-required. Cite Common Equity Tier 1 from the 10-K or "
@@ -288,8 +296,36 @@ def load_verified_metrics(
             price = bar["close"]
             price_date = bar["date"]
             price_source = str(bar.get("price_source") or "eodhd_eod")
-    record = parse_companyfacts(document, prior_close=price, as_of=date.today())
+    splits = None
+    quote: dict = {}
+    if facts is None and prior_close is None:
+        from tradingagents.dataflows.share_basis import (
+            fetch_price_source_quote,
+            fetch_split_history,
+        )
+
+        splits = fetch_split_history(key)
+        quote = fetch_price_source_quote(key)
+    filing_cover = None
+    if facts is None:
+        from tradingagents.dataflows.share_basis import fetch_latest_filing_cover_shares
+
+        filing_cover = fetch_latest_filing_cover_shares(key)
+    record = parse_companyfacts(
+        document,
+        prior_close=price,
+        as_of=date.today(),
+        splits=splits,
+        provider_market_cap=quote.get("provider_market_cap"),
+        provider_shares=quote.get("provider_shares"),
+        filing_cover=filing_cover,
+    )
     record["ticker"] = key
+    if splits is not None:
+        record["split_history"] = splits
+    if quote:
+        record["provider_shares"] = quote.get("provider_shares")
+        record["provider_price_source"] = quote.get("provider_source")
     if _operating_leases_for_ticker(key):
         record["include_operating_leases"] = True
         record = apply_debt_policy(record, date.today())

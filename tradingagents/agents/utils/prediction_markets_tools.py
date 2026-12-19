@@ -3,6 +3,7 @@ from typing import Annotated
 from langchain_core.tools import tool
 
 from tradingagents.dataflows.interface import route_to_vendor
+from tradingagents.runtime.guardrails import cached_news_query
 
 
 @tool
@@ -28,4 +29,8 @@ def get_prediction_markets(
     Returns:
         str: A formatted markdown report of matching prediction markets
     """
-    return route_to_vendor("get_prediction_markets", topic, limit)
+    return cached_news_query(
+        "get_prediction_markets",
+        {"topic": topic, "limit": limit},
+        lambda: route_to_vendor("get_prediction_markets", topic, limit),
+    )
