@@ -99,7 +99,9 @@ runs with the flag on for the pilot tickers only. Disable, don't delete, v1.
 - Pre-tax cost of debt = interest expense ÷ average debt, floored at Rf and
   capped at Rf + 6%.
 - Weights at market value (equity mcap, book debt). Net-cash companies →
-  WACC = cost of equity.
+  WACC = cost of equity. This is intentional and conservative; it creates a
+  small step when a company flips between slight net debt and slight net
+  cash. Note this in the code.
 
 ### Growth path (10 explicit years, not the closed form)
 
@@ -128,7 +130,9 @@ runs with the flag on for the pilot tickers only. Disable, don't delete, v1.
 ### Terminal value
 
 - **Primary (value driver):** `TV10 = NOPAT11 × (1 − gT / RONIC) / (WACC − gT)`.
-  NOPAT grows on the same path as FCFF. RONIC by bucket:
+  NOPAT is **SBC-adjusted** (EBIT − SBC, after tax), the same basis as
+  FCFF; otherwise TV and the Gordon cross-check sit on different bases. NOPAT
+  grows on the same path as FCFF. RONIC by bucket:
   - Durable: min(ROIC, 30%)
   - Medium: (ROIC + WACC) / 2
   - Short: WACC
@@ -152,8 +156,10 @@ the company's own 10-year history of revenue/FCF growth (percentile).
 
 ### Historical multiple band
 
-- P/FCF per share, split-adjusted: fiscal-year FCF ÷ year-end price for the
-  last 5–10 years.
+- P/FCF = year-end price ÷ fiscal-year FCF per share (split-adjusted) for
+  the last 5–10 years. FCF here is equity FCF (CFO − capex − SBC), the same
+  SBC-adjusted basis as the DCF. Skip years where FCF per share is ≤ 0 or
+  below 1% of price, so they don't distort the median and percentiles.
 - Report the median, 10th and 90th percentiles, and today's percentile.
 - `fv_multiple = median multiple × current FCF/share`.
 
@@ -172,7 +178,7 @@ Thresholds sit in config so the owner can change them.
 | Buy | base MoS ≥ 20% **and** bear ≥ price **and** no red flag |
 | Accumulate | base MoS ≥ 10% |
 | Hold | base MoS between −10% and 10% |
-| Avoid | base MoS < −20% **or** reverse-DCF implied g1 above the 90th percentile of own history |
+| Avoid | base MoS < −20% **or** (base MoS < 0 **and** reverse-DCF implied g1 above the 90th percentile of own history) |
 | Trim | otherwise (−20% to −10%) |
 
 MoS = (fair_value_base − price) / fair_value_base.
@@ -189,8 +195,9 @@ MoS = (fair_value_base − price) / fair_value_base.
 }
 ```
 
-Out-of-range values are clamped and logged. A non-zero parameter without a
-citation reverts to 0 and is logged. Memos show the code's numbers verbatim.
+Out-of-range values are clamped and logged. A parameter without a citation
+reverts to its **default** and is logged: `fade_bucket_step` → 0,
+`delta_g_pp` → 0.0, `dcf_weight` → 0.70. Memos show the code's numbers verbatim.
 
 ### Sensitivity note
 
@@ -217,6 +224,20 @@ type, so the inputs must be comparable).
 
 Not in phase 1: JPM (bank), CB (insurer), VICI (REIT), DUK (utility). They
 keep v1.
+
+## Pilot: read with these in mind
+
+- **The bear case stacks three penalties** (−3pp growth, one bucket shorter,
+  +50bp WACC), and Buy also needs bear ≥ price. Expect very few Buys. Check
+  that the gap between bear and base looks realistic, not punitive.
+- **Bear and bull hold the multiple leg constant,** so the bear-to-bull
+  spread is narrower than a pure DCF's. That's intended.
+- **The reverse-DCF Avoid** only fires when base MoS is also negative, so it
+  can't override a positive DCF on a name in a real step-up (EME, FIX on
+  grid and data-center demand). Report whether it fired on any pilot name.
+- **WMB:** FCFF deducts total capex, including growth pipeline capex, so
+  midstream can look expensive. Mark that in the pilot notes. It isn't an
+  engine bug; maintenance-vs-growth capex can come in phase 2.
 
 ## Pilot report (one table, v1 vs v2 per ticker)
 
