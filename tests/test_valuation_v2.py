@@ -250,3 +250,54 @@ def test_flag_on_but_ineligible_is_explained(monkeypatch):
     out = run_group_valuation({"ticker": "LLY", "kpi_group": "pharma_large", "sbc_adjusted_fcf": 100.0})
     v = out["outputs"]["valuation_v2"]
     assert v["status"] == "not_eligible" and "dcf_plus_rnpv" in v["reason"]
+
+
+# ── 1a.1 fixes (pilot 2026-12-18) ────────────────────────────────────────────
+
+
+def test_midstream_stays_on_v1():
+    assert v2.eligible("WMB", "dcf_distributable", "midstream")[0] is False
+
+
+def test_industrials_use_standard_fade():
+    inp = make(
+        revenue={str(2016 + i): 1000.0 * 1.15**i for i in range(10)},
+        fcff={str(2016 + i): 50.0 * 1.25**i for i in range(10)},
+    )
+    std = v2.value(inp, "through_cycle_dcf", group="industrials")
+    cyc = v2.value(inp, "through_cycle_dcf", group="semis")
+    assert std["fade_path"] == "standard" and cyc["fade_path"] == "through-cycle"
+    assert std["fair_value_base"] > cyc["fair_value_base"]
+
+
+def test_per_share_growth_strips_stock_funded_deal():
+    # Revenue doubles in 2023 from an all-stock deal that also doubles shares.
+    rev = {"2020": 100.0, "2021": 105.0, "2022": 110.0, "2023": 230.0, "2024": 242.0, "2025": 254.0}
+    shares = {"2020": 10.0, "2021": 10.0, "2022": 10.0, "2023": 20.0, "2024": 20.0, "2025": 20.0}
+    fcff = {y: v * 0.2 for y, v in rev.items()}
+    g_raw, _ = v2.baseline_growth(make(revenue=rev, fcff=fcff), False, v2.Policy())
+    g_ps, _ = v2.baseline_growth(make(revenue=rev, fcff=fcff, shares_hist=shares), False, v2.Policy())
+    assert g_raw > 0.15 and g_ps < 0.06
+
+
+def test_divergent_windows_take_the_lower():
+    # Flat for years, then a two-year boom: 3y growth >> 5y growth.
+    rev = {"2020": 100.0, "2021": 100.0, "2022": 100.0, "2023": 100.0, "2024": 130.0, "2025": 170.0}
+    g, basis = v2.baseline_growth(make(revenue=rev, fcff={y: v * 0.1 for y, v in rev.items()}), False, v2.Policy())
+    g5 = (1.70) ** (1 / 5) - 1
+    assert g == pytest.approx(g5) and "lower" in basis
+
+
+def test_operating_leases_excluded_from_debt():
+    record = {
+        "ticker": "WSM",
+        "prior_close": 100.0,
+        "shares_outstanding": 10.0,
+        "cash": 1000.0,
+        "total_debt": 1457.0,
+        "operating_leases_included_in_debt": True,
+        "operating_lease_liability": 1457.0,
+    }
+    inp = v2.inputs_from_record(record, _payload(), 0.045)
+    assert inp.debt == 0.0
+    assert "operating_leases_excluded_from_debt" in inp.notes

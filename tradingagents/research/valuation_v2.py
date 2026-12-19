@@ -46,7 +46,11 @@ V2_FRAMEWORKS = frozenset(
 )
 THROUGH_CYCLE = frozenset({"through_cycle_dcf"})
 # Groups that use a DCF framework today but stay on v1 in Phase 1.
-EXCLUDED_GROUPS = frozenset({"pharma_large", "biotech_basket2", "managed_care"})
+EXCLUDED_GROUPS = frozenset({"pharma_large", "biotech_basket2", "managed_care", "midstream"})
+# Groups on a through-cycle framework that v2 values with the standard fade.
+# Owner decision after the 2026-12-18 pilot (EME/FIX): industrial compounders
+# have structurally higher margins; mid-cycle averaging undervalued them.
+STANDARD_FADE_GROUPS = frozenset({"industrials"})
 # Digital lenders (loans are inventory) and neoclouds (negative FCF, leverage).
 EXCLUDED_TICKERS = frozenset({"SOFI", "NU", "AFRM", "CRWV", "NBIS", "IREN"})
 
@@ -154,6 +158,7 @@ class Inputs:
     debt: float
     revenue: dict[str, float]  # fiscal year -> value
     fcff: dict[str, float]
+    shares_hist: dict[str, float] = field(default_factory=dict)  # diluted, by year
     interest: float | None = None
     tax_rate: float | None = None
     roic: float | None = None
@@ -179,6 +184,9 @@ def history_from_companyfacts(payload: dict) -> dict[str, dict[str, float]]:
         "sbc": _year_map(sec._merged_annual_points(gaap, sec._SBC, unit=money, flow=True)),
         "interest": _year_map(sec._merged_annual_points(gaap, sec._INTEREST_FALLBACK, unit=money, flow=True)),
     }
+    series["shares"] = _year_map(
+        sec._merged_annual_points(gaap, sec._DILUTED_SHARES, unit="shares", flow=True)
+    )
     if not series["interest"]:
         series["interest"] = _year_map(sec._merged_annual_points(gaap, sec._INTEREST_EXPENSE, unit=money, flow=True))
     return series
@@ -236,15 +244,42 @@ def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
-def baseline_growth(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[float, str]:
-    rev = _cagr(inp.revenue, 5)
+def _per_share(series: dict[str, float], shares: dict[str, float]) -> dict[str, float]:
+    """Per-share values where both exist. Stock-funded deals add revenue and
+    shares together, so per-share growth strips most acquired growth out."""
+    if not shares:
+        return series
+    out = {y: v / shares[y] for y, v in series.items() if shares.get(y)}
+    return out or series
+
+
+def _window_growth(inp: Inputs, years: int, through_cycle: bool) -> float | None:
+    rev = _cagr(_per_share(inp.revenue, inp.shares_hist), years)
     if through_cycle:
-        g = rev if rev is not None else 0.0
-        return _clamp(g, 0.0, policy.g1_cap_cycle), f"revenue CAGR {rev}"
-    fcf = _cagr(inp.fcff, 5)
+        return rev
+    fcf = _cagr(_per_share(inp.fcff, inp.shares_hist), years)
     vals = [v for v in (rev, fcf) if v is not None]
-    g = statistics.median(vals) if vals else 0.0
-    return _clamp(g, 0.0, policy.g1_cap), f"median(revenue CAGR {rev}, FCFF CAGR {fcf})"
+    return statistics.median(vals) if vals else None
+
+
+def baseline_growth(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[float, str]:
+    """Per-share growth over 3 and 5 years. When the two windows differ by
+    more than 5pp (a pandemic peak, an inflation spike, a big deal), take
+    the lower; otherwise their average."""
+    g3 = _window_growth(inp, 3, through_cycle)
+    g5 = _window_growth(inp, 5, through_cycle)
+    vals = [v for v in (g3, g5) if v is not None]
+    if not vals:
+        g, how = 0.0, "no usable history"
+    elif len(vals) == 2 and abs(g3 - g5) > 0.05:
+        g, how = min(vals), "lower of 3y/5y (windows differ >5pp)"
+    else:
+        g, how = statistics.fmean(vals), "average of 3y/5y"
+    cap = policy.g1_cap_cycle if through_cycle else policy.g1_cap
+    basis = "revenue/share" if through_cycle else "median(revenue/share, FCFF/share)"
+    g3s = "n/a" if g3 is None else f"{g3:.2%}"
+    g5s = "n/a" if g5 is None else f"{g5:.2%}"
+    return _clamp(g, 0.0, cap), f"{basis} CAGR 3y {g3s}, 5y {g5s}; {how}"
 
 
 def starting_fcff(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[float | None, str]:
@@ -329,10 +364,17 @@ def rate(mos: float, bear_value: float, price: float, policy: Policy) -> str:
     return "Trim"
 
 
-def value(inp: Inputs, framework: str, policy: Policy = DEFAULT_POLICY) -> dict[str, Any]:
-    through_cycle = framework in THROUGH_CYCLE
+def value(
+    inp: Inputs, framework: str, policy: Policy = DEFAULT_POLICY, group: str = ""
+) -> dict[str, Any]:
+    through_cycle = framework in THROUGH_CYCLE and group not in STANDARD_FADE_GROUPS
     fcff0, fcff_basis = starting_fcff(inp, through_cycle, policy)
-    out: dict[str, Any] = {"ticker": inp.ticker, "framework": framework, "fcff0_basis": fcff_basis}
+    out: dict[str, Any] = {
+        "ticker": inp.ticker,
+        "framework": framework,
+        "fade_path": "through-cycle" if through_cycle else "standard",
+        "fcff0_basis": fcff_basis,
+    }
     if fcff0 is None or fcff0 <= 0 or inp.shares <= 0:
         out.update({"status": "not_valued", "reason": "FCFF0 missing or not positive, or no shares"})
         return out
@@ -396,7 +438,7 @@ def format_text(result: dict[str, Any]) -> str:
     lines = [
         "Valuation v2 (Phase 1a, code-computed; use these numbers verbatim, do not set your own fair value or rating):",
         f"- FCFF0 {result['fcff0']:.4g} ({result['fcff0_basis']}); g1 {result['g1']:.2%} ({result['g1_basis']}); "
-        f"fade bucket {result['bucket']}; terminal growth {result['terminal_growth']:.2%}.",
+        f"fade bucket {result['bucket']} ({result['fade_path']} path); terminal growth {result['terminal_growth']:.2%}.",
         f"- WACC {r['wacc']:.2%} (rf {r['rf']:.2%}, cost of equity {r['coe']:.2%}, debt weight {r['weight_debt']:.0%}); "
         f"net cash {result['net_cash']:.4g}.",
         f"- Fair value per share: bear {s['bear']['per_share']:.2f} / base {s['base']['per_share']:.2f} / "
@@ -422,6 +464,13 @@ def inputs_from_record(record: dict[str, Any], payload: dict, rf: float | None) 
     if not price or not shares:
         return None
     hist = history_from_companyfacts(payload)
+    debt = num("total_debt") or 0.0
+    notes: list[str] = []
+    lease = num("operating_lease_liability")
+    if record.get("operating_leases_included_in_debt") and lease:
+        # FCFF is after rent, so operating leases stay out of debt (no double count).
+        debt = max(0.0, debt - lease)
+        notes.append("operating_leases_excluded_from_debt")
     tax = num("tax_rate")
     tax_used = _clamp(tax if tax is not None else Policy.tax_default, Policy.tax_floor, Policy.tax_cap)
     interest_years = sorted(hist.get("interest", {}))
@@ -430,14 +479,16 @@ def inputs_from_record(record: dict[str, Any], payload: dict, rf: float | None) 
         price=price,
         shares=shares,
         cash=num("cash") or 0.0,
-        debt=num("total_debt") or 0.0,
+        debt=debt,
         revenue=hist.get("revenue", {}),
         fcff=fcff_by_year(hist, tax_used),
+        shares_hist=hist.get("shares", {}),
         interest=num("interest_expense") or (hist["interest"][interest_years[-1]] if interest_years else None),
         tax_rate=tax,
         roic=num("roic"),
         market_cap=num("market_cap"),
         rf=rf,
+        notes=notes,
     )
 
 
@@ -457,7 +508,7 @@ def run_for_record(record: dict[str, Any], framework: str, group: str) -> dict[s
         inp = inputs_from_record(record, payload, rf)
         if inp is None:
             return {"status": "not_valued", "reason": "price or shares missing"}
-        return value(inp, framework)
+        return value(inp, framework, group=group)
     except Exception as exc:  # never break v1 over the pilot
         return {"status": "error", "reason": f"{type(exc).__name__}: {exc}"}
 
