@@ -49,6 +49,17 @@ The 2026-12-18 research trial gave 0 Buy and showed quality compounders as
   industrial gases. Through-cycle stays for semis, refiners, oilfield
   services, airlines and other true cyclicals.
 
+### Phase 1a.2 fixes (after the 2026-12-19 rerun)
+
+- g1 uses **revenue per share only**, not FCFF. In the rerun, FCFF/share
+  growth from a margin-expansion phase was extrapolated for 7 years
+  (COKE 20% cap, EME 16%, FIX 45% on 3y). FCFF now grows with revenue at
+  today's margin.
+- Share history is **split-adjusted** with the screen's own rule
+  (`share_basis.adjust_share_count`, split history from the price source).
+  Unadjusted counts broke per-share growth around WSM's 2-for-1 (2024) and
+  COKE's 10-for-1 (2025).
+
 ### Phase 1a: how to run the pilot
 
 Set `TRADINGAGENTS_VALUATION_V2=EME,INTU,MTD,COKE,WSM,WMB,SPGI,FIX` (or

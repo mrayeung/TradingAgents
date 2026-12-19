@@ -171,8 +171,10 @@ def _year_map(points: list[tuple[str, float]]) -> dict[str, float]:
     return {end[:4]: float(value) for end, value in points}
 
 
-def history_from_companyfacts(payload: dict) -> dict[str, dict[str, float]]:
-    """Annual revenue, OCF, capex, SBC and interest by fiscal year."""
+def history_from_companyfacts(payload: dict, splits: Any = None) -> dict[str, dict[str, float]]:
+    """Annual revenue, OCF, capex, SBC, interest and split-adjusted diluted
+    shares by fiscal year. Share counts filed before a later split are scaled
+    to today's basis (the same rule the screen uses since PR #11)."""
     from tradingagents.dataflows import sec_companyfacts as sec
 
     gaap = sec._gaap(payload)
@@ -184,9 +186,14 @@ def history_from_companyfacts(payload: dict) -> dict[str, dict[str, float]]:
         "sbc": _year_map(sec._merged_annual_points(gaap, sec._SBC, unit=money, flow=True)),
         "interest": _year_map(sec._merged_annual_points(gaap, sec._INTEREST_FALLBACK, unit=money, flow=True)),
     }
-    series["shares"] = _year_map(
-        sec._merged_annual_points(gaap, sec._DILUTED_SHARES, unit="shares", flow=True)
-    )
+    from tradingagents.dataflows.share_basis import adjust_share_count
+
+    share_points = sec._merged_annual_points(gaap, sec._DILUTED_SHARES, unit="shares", flow=True)
+    filed = sec._filed_by_end(gaap, sec._DILUTED_SHARES, unit="shares", flow=True)
+    series["shares"] = {
+        end[:4]: adjust_share_count(float(value), filed.get(end), end, splits or [])
+        for end, value in share_points
+    }
     if not series["interest"]:
         series["interest"] = _year_map(sec._merged_annual_points(gaap, sec._INTEREST_EXPENSE, unit=money, flow=True))
     return series
@@ -253,21 +260,20 @@ def _per_share(series: dict[str, float], shares: dict[str, float]) -> dict[str, 
     return out or series
 
 
-def _window_growth(inp: Inputs, years: int, through_cycle: bool) -> float | None:
-    rev = _cagr(_per_share(inp.revenue, inp.shares_hist), years)
-    if through_cycle:
-        return rev
-    fcf = _cagr(_per_share(inp.fcff, inp.shares_hist), years)
-    vals = [v for v in (rev, fcf) if v is not None]
-    return statistics.median(vals) if vals else None
+def _window_growth(inp: Inputs, years: int) -> float | None:
+    return _cagr(_per_share(inp.revenue, inp.shares_hist), years)
 
 
 def baseline_growth(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[float, str]:
-    """Per-share growth over 3 and 5 years. When the two windows differ by
-    more than 5pp (a pandemic peak, an inflation spike, a big deal), take
-    the lower; otherwise their average."""
-    g3 = _window_growth(inp, 3, through_cycle)
-    g5 = _window_growth(inp, 5, through_cycle)
+    """Revenue-per-share growth over 3 and 5 years.
+
+    Revenue only, not FCFF: FCFF growth in a margin-expansion phase (EME, FIX,
+    COKE in 2021-25) would be extrapolated for 7+ years. Here FCFF grows with
+    revenue at today's margin. Per share strips stock-funded deals. When the
+    two windows differ by more than 5pp, the lower is used.
+    """
+    g3 = _window_growth(inp, 3)
+    g5 = _window_growth(inp, 5)
     vals = [v for v in (g3, g5) if v is not None]
     if not vals:
         g, how = 0.0, "no usable history"
@@ -276,10 +282,9 @@ def baseline_growth(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[f
     else:
         g, how = statistics.fmean(vals), "average of 3y/5y"
     cap = policy.g1_cap_cycle if through_cycle else policy.g1_cap
-    basis = "revenue/share" if through_cycle else "median(revenue/share, FCFF/share)"
     g3s = "n/a" if g3 is None else f"{g3:.2%}"
     g5s = "n/a" if g5 is None else f"{g5:.2%}"
-    return _clamp(g, 0.0, cap), f"{basis} CAGR 3y {g3s}, 5y {g5s}; {how}"
+    return _clamp(g, 0.0, cap), f"revenue/share CAGR 3y {g3s}, 5y {g5s}; {how}"
 
 
 def starting_fcff(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[float | None, str]:
@@ -450,7 +455,9 @@ def format_text(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def inputs_from_record(record: dict[str, Any], payload: dict, rf: float | None) -> Inputs | None:
+def inputs_from_record(
+    record: dict[str, Any], payload: dict, rf: float | None, splits: Any = None
+) -> Inputs | None:
     """Build inputs from a screen record plus its companyfacts payload."""
 
     def num(key: str) -> float | None:
@@ -463,7 +470,7 @@ def inputs_from_record(record: dict[str, Any], payload: dict, rf: float | None) 
     shares = num("shares_outstanding") or num("diluted_shares")
     if not price or not shares:
         return None
-    hist = history_from_companyfacts(payload)
+    hist = history_from_companyfacts(payload, splits)
     debt = num("total_debt") or 0.0
     notes: list[str] = []
     lease = num("operating_lease_liability")
@@ -505,7 +512,13 @@ def run_for_record(record: dict[str, Any], framework: str, group: str) -> dict[s
 
         payload = fetch_companyfacts(str(ticker))
         rf, _src = resolve_rf()
-        inp = inputs_from_record(record, payload, rf)
+        try:
+            from tradingagents.dataflows.share_basis import fetch_split_history
+
+            splits = fetch_split_history(str(ticker))
+        except Exception:
+            splits = []
+        inp = inputs_from_record(record, payload, rf, splits)
         if inp is None:
             return {"status": "not_valued", "reason": "price or shares missing"}
         return value(inp, framework, group=group)
