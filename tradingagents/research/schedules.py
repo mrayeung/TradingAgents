@@ -7,16 +7,27 @@ are:
   and the batch ranked buy list. No clock.
 * ``daily_code_only_reprice`` — every day, ``use_llm: false``. Reprice FCF
   yields and flag a buy-threshold cross or a kill criterion.
+* ``daily_tier0_code_screen`` — every day, ``use_llm: false``. Deterministic
+  Tier 0 numeric screen only.
 * ``event_driven_memo`` — a new LLM memo only when a Holding or Candidate
   reports earnings or has a dated catalyst. Not clock-due.
 * ``weekly_monday_preopen`` — Monday 08:30 America/New_York, before the
   09:30 cash open.
 * ``quarterly_post_earnings_13f`` — first Monday on or after the 20th of
   February, May, August, and November.
-* ``research_nightly`` — 00:30 America/Los_Angeles, concurrency 8. Tier 0
+* ``research_weekly`` — Sunday 18:00 America/Los_Angeles. Full Tier 0
   code screen, Tier 1 Flash triage, then Tier 2 promotion.
-* ``trading_desk_twice_daily`` — 05:30 and 12:30 America/Los_Angeles, only
-  when trading-desk mode is explicitly opted in.
+* ``midweek_tier2_triggers`` — Wednesday 18:00 America/Los_Angeles.
+  Tier 2 only for tickers that match a filing, price-drop, or Basket 2
+  catalyst trigger. Zero LLM calls when nothing triggers.
+* ``research_nightly`` — disabled. Former 00:30 America/Los_Angeles
+  nightly Tier 0 → 1 → 2 clock. Definition kept so it can be re-enabled.
+* ``trading_desk_weekly`` — Monday 05:30 America/Los_Angeles, only when
+  trading-desk mode is explicitly opted in.
+* ``trading_desk_on_demand`` — desk lane with no clock, same opt-in.
+* ``trading_desk_twice_daily`` — disabled. Former 05:30 and 12:30
+  America/Los_Angeles weekday clocks. Definition kept so they can be
+  re-enabled.
 
 Nothing here starts a thread on import.
 """
@@ -31,6 +42,8 @@ from zoneinfo import ZoneInfo
 from tradingagents.research.flags import trading_agents_opted_in
 from tradingagents.research.numeric_screen import ScreenResult, coerce_metrics, run_numeric_screen
 from tradingagents.research.thesis import ThesisBook
+from tradingagents.research.tiers import run_tiered_research
+from tradingagents.research.triggers import run_midweek_tier2
 
 
 def _schedule_config(config: dict | None) -> dict[str, dict]:
@@ -70,6 +83,19 @@ def default_schedules() -> dict[str, dict]:
                 "flag_triggered_kill_criteria",
             ],
         },
+        "daily_tier0_code_screen": {
+            "enabled": True,
+            "cadence": "daily",
+            "use_llm": False,
+            "cron": "0 6 * * *",
+            "timezone": "America/Los_Angeles",
+            "times": ["06:00"],
+            "description": (
+                "Daily 06:00 America/Los_Angeles. Deterministic Tier 0 code "
+                "screen only. No LLM."
+            ),
+            "steps": ["tier0_code_screen"],
+        },
         "event_driven_memo": {
             "enabled": True,
             "cadence": "event",
@@ -87,6 +113,7 @@ def default_schedules() -> dict[str, dict]:
             "cadence": "weekly",
             "cron": "30 8 * * 1",
             "timezone": "America/New_York",
+            "weekday": 0,
             "description": "Monday 08:30 America/New_York, before the 09:30 open",
             "steps": [
                 "reprice_fcf_yields",
@@ -111,20 +138,92 @@ def default_schedules() -> dict[str, dict]:
                 "memos_for_new_candidates",
             ],
         },
-        "research_nightly": {
+        "research_weekly": {
             "enabled": True,
+            "cadence": "weekly",
+            "use_llm": True,
+            "timezone": "America/Los_Angeles",
+            "weekday": 6,
+            "times": ["18:00"],
+            "cron": "0 18 * * 0",
+            "concurrency": 8,
+            "description": (
+                "Sunday 18:00 America/Los_Angeles. Tier 0 code screen, "
+                "Tier 1 Flash triage, Tier 2 promotion."
+            ),
+            "steps": [
+                "tier0_code_screen",
+                "tier1_flash_triage",
+                "tier2_promote",
+            ],
+        },
+        "midweek_tier2_triggers": {
+            "enabled": True,
+            "cadence": "midweek",
+            "use_llm": True,
+            "trigger_only": True,
+            "timezone": "America/Los_Angeles",
+            "weekday": 2,
+            "times": ["18:00"],
+            "cron": "0 18 * * 3",
+            "price_drop_pct": 0.10,
+            "catalyst_window_days": 7,
+            "description": (
+                "Wednesday 18:00 America/Los_Angeles. Tier 2 only for tickers "
+                "with a new 10-K/10-Q, a >=10% weekly price drop, or a Basket 2 "
+                "catalyst within 7 days. Zero LLM calls when none trigger."
+            ),
+            "steps": [
+                "evaluate_midweek_triggers",
+                "tier2_triggered_only",
+            ],
+        },
+        "research_nightly": {
+            "enabled": False,
             "cadence": "nightly",
             "use_llm": True,
             "timezone": "America/Los_Angeles",
             "times": ["00:30"],
             "cron": "30 0 * * *",
             "concurrency": 8,
-            "description": "00:30 America/Los_Angeles. Tier 0 code screen, Tier 1 Flash triage, Tier 2 promotion.",
+            "description": (
+                "DISABLED. Former 00:30 America/Los_Angeles nightly clock. "
+                "Tier 0 code screen, Tier 1 Flash triage, Tier 2 promotion. "
+                "Re-enable by setting enabled: true."
+            ),
             "steps": [
                 "tier0_code_screen",
                 "tier1_flash_triage",
                 "tier2_promote",
             ],
+        },
+        "trading_desk_weekly": {
+            "enabled": True,
+            "requires_trading_desk": True,
+            "cadence": "weekly",
+            "use_llm": True,
+            "timezone": "America/Los_Angeles",
+            "weekday": 0,
+            "times": ["05:30"],
+            "cron": "30 5 * * 1",
+            "description": (
+                "Monday 05:30 America/Los_Angeles trading-desk pass. "
+                "Requires an explicit trading-desk opt-in."
+            ),
+            "steps": ["trading_desk_llm_pass"],
+        },
+        "trading_desk_on_demand": {
+            "enabled": True,
+            "requires_trading_desk": True,
+            "cadence": "on_demand",
+            "use_llm": True,
+            "cron": None,
+            "timezone": "America/Los_Angeles",
+            "description": (
+                "On-demand trading-desk pass. Requires an explicit "
+                "trading-desk opt-in. No clock."
+            ),
+            "steps": ["trading_desk_llm_pass"],
         },
         "trading_desk_twice_daily": {
             "enabled": False,
@@ -134,7 +233,10 @@ def default_schedules() -> dict[str, dict]:
             "timezone": "America/Los_Angeles",
             "times": ["05:30", "12:30"],
             "cron": ["30 5 * * 1-5", "30 12 * * 1-5"],
-            "description": "5:30 AM PT pre-open and 12:30 PM PT early afternoon",
+            "description": (
+                "DISABLED. Former 5:30 AM PT pre-open and 12:30 PM PT early "
+                "afternoon clocks. Re-enable by setting enabled: true."
+            ),
             "steps": ["trading_desk_llm_pass"],
         },
     }
@@ -163,36 +265,64 @@ def quarterly_run_dates(year: int, config: dict | None = None) -> list[date]:
 
 
 def _schedule_enabled(spec: dict, config: dict | None) -> bool:
-    """Trading-desk clocks stay off until the desk is explicitly opted in."""
+    """Honor ``enabled: false`` first. Desk clocks also need an opt-in."""
+    if not bool(spec.get("enabled", True)):
+        return False
     if spec.get("requires_trading_desk"):
         return trading_agents_opted_in(config)
-    return bool(spec.get("enabled", True))
+    return True
+
+
+def _local_when(when: datetime, spec: dict) -> datetime:
+    zone = ZoneInfo(spec.get("timezone") or "America/Los_Angeles")
+    return when.astimezone(zone) if when.tzinfo else when.replace(tzinfo=zone)
+
+
+def _slot_matches(when: date | datetime, spec: dict) -> bool:
+    """Date-only checks skip the clock. Datetimes must land on a listed time."""
+    times = spec.get("times") or []
+    if not times or not isinstance(when, datetime):
+        return True
+    local = _local_when(when, spec)
+    slot = f"{local.hour:02d}:{local.minute:02d}"
+    return slot in set(times)
+
+
+def _local_day(when: date | datetime, spec: dict) -> date:
+    if isinstance(when, datetime) and spec.get("timezone"):
+        return _local_when(when, spec).date()
+    return when.date() if isinstance(when, datetime) else when
 
 
 def is_due(schedule_id: str, when: date | datetime, config: dict | None = None) -> bool:
     """Whether ``when`` is a run date for ``schedule_id``.
 
-    Weekly: Monday. Quarterly: the Monday on or after the 20th.
-    Daily code reprice: every calendar day. Twice-daily desk: 05:30 and
-    12:30 America/Los_Angeles on weekdays, and only after a desk opt-in.
-    On-demand and event-driven memos are never due from the clock.
+    Weekly: the configured weekday (Monday unless ``weekday`` is set).
+    Mid-week: Wednesday unless ``weekday`` is set. Quarterly: the Monday
+    on or after the 20th. Daily: every calendar day. Nightly and
+    twice-daily clocks need a datetime on a listed slot. Disabled
+    schedules, on-demand jobs, and event-driven memos are never due.
     """
     spec = _schedule_config(config).get(schedule_id) or {}
     if not _schedule_enabled(spec, config):
         return False
-    day = when.date() if isinstance(when, datetime) else when
+    day = _local_day(when, spec)
     cadence = spec.get("cadence")
     if cadence == "daily":
-        return True
-    if cadence == "weekly":
-        return day.weekday() == 0
+        return _slot_matches(when, spec)
+    if cadence in {"weekly", "midweek"}:
+        weekday = spec.get("weekday")
+        if weekday is None:
+            weekday = 2 if cadence == "midweek" else 0
+        if day.weekday() != int(weekday):
+            return False
+        return _slot_matches(when, spec)
     if cadence == "quarterly":
         return day in quarterly_run_dates(day.year, config)
     if cadence in {"twice_daily", "nightly"}:
         if not isinstance(when, datetime):
             return False
-        zone = ZoneInfo(spec.get("timezone") or "America/Los_Angeles")
-        local = when.astimezone(zone) if when.tzinfo else when.replace(tzinfo=zone)
+        local = _local_when(when, spec)
         slot = f"{local.hour:02d}:{local.minute:02d}"
         times = set(spec.get("times") or [])
         if slot not in times:
@@ -316,3 +446,70 @@ def run_quarterly(
         "new_candidates": fresh,
         "memo_for": fresh,
     }
+
+
+def run_daily_tier0(
+    tickers: Iterable[str] | None,
+    provider: Callable[[str], dict | None],
+    *,
+    baskets: dict[str, str] | None = None,
+    config: dict | None = None,
+    as_of: str | None = None,
+    sectors: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Daily Tier 0 numeric screen. Makes no LLM call."""
+    screen = run_numeric_screen(
+        list(tickers) if tickers is not None else None,
+        provider,
+        baskets=baskets,
+        config=config,
+        as_of=as_of,
+        sectors=sectors,
+    )
+    return {
+        "schedule": "daily_tier0_code_screen",
+        "as_of": screen.as_of,
+        "use_llm": False,
+        "llm_calls": 0,
+        "screen": screen,
+    }
+
+
+def run_weekly_research(
+    tickers: list[str] | None,
+    provider,
+    *,
+    config: dict | None = None,
+    as_of: str | None = None,
+    flash_fn: Callable | None = None,
+    tier2_fn: Callable | None = None,
+    prior: dict[str, dict] | None = None,
+    catalysts: list[dict] | None = None,
+    artifact_dir: str | None = None,
+    top_n: int | None = None,
+    sectors: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Sunday full Tier 0 → 1 → 2 research lane."""
+    result = run_tiered_research(
+        tickers,
+        provider,
+        config=config,
+        as_of=as_of,
+        flash_fn=flash_fn,
+        tier2_fn=tier2_fn,
+        prior=prior,
+        catalysts=catalysts,
+        artifact_dir=artifact_dir,
+        top_n=top_n,
+        sectors=sectors,
+    )
+    result["schedule"] = "research_weekly"
+    return result
+
+
+def run_midweek_tier2_schedule(
+    tickers: Iterable[str],
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Wednesday trigger-only Tier 2. See ``run_midweek_tier2``."""
+    return run_midweek_tier2(tickers, **kwargs)

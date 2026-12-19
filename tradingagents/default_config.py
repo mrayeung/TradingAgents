@@ -524,6 +524,19 @@ DEFAULT_CONFIG = _apply_env_overrides({
                 "flag_triggered_kill_criteria",
             ],
         },
+        "daily_tier0_code_screen": {
+            "enabled": True,
+            "cadence": "daily",
+            "use_llm": False,
+            "cron": "0 6 * * *",
+            "timezone": "America/Los_Angeles",
+            "times": ["06:00"],
+            "description": (
+                "Daily 06:00 America/Los_Angeles. Deterministic Tier 0 code "
+                "screen only. No LLM."
+            ),
+            "steps": ["tier0_code_screen"],
+        },
         "event_driven_memo": {
             "enabled": True,
             "cadence": "event",
@@ -541,6 +554,7 @@ DEFAULT_CONFIG = _apply_env_overrides({
             "cadence": "weekly",
             "cron": "30 8 * * 1",
             "timezone": "America/New_York",
+            "weekday": 0,
             "description": "Monday 08:30 America/New_York, before the 09:30 open",
             "steps": [
                 "reprice_fcf_yields",
@@ -565,20 +579,92 @@ DEFAULT_CONFIG = _apply_env_overrides({
                 "memos_for_new_candidates",
             ],
         },
-        "research_nightly": {
+        "research_weekly": {
             "enabled": True,
+            "cadence": "weekly",
+            "use_llm": True,
+            "timezone": "America/Los_Angeles",
+            "weekday": 6,
+            "times": ["18:00"],
+            "cron": "0 18 * * 0",
+            "concurrency": 8,
+            "description": (
+                "Sunday 18:00 America/Los_Angeles. Tier 0 code screen, "
+                "Tier 1 Flash triage, Tier 2 promotion."
+            ),
+            "steps": [
+                "tier0_code_screen",
+                "tier1_flash_triage",
+                "tier2_promote",
+            ],
+        },
+        "midweek_tier2_triggers": {
+            "enabled": True,
+            "cadence": "midweek",
+            "use_llm": True,
+            "trigger_only": True,
+            "timezone": "America/Los_Angeles",
+            "weekday": 2,
+            "times": ["18:00"],
+            "cron": "0 18 * * 3",
+            "price_drop_pct": 0.10,
+            "catalyst_window_days": 7,
+            "description": (
+                "Wednesday 18:00 America/Los_Angeles. Tier 2 only for tickers "
+                "with a new 10-K/10-Q, a >=10% weekly price drop, or a Basket 2 "
+                "catalyst within 7 days. Zero LLM calls when none trigger."
+            ),
+            "steps": [
+                "evaluate_midweek_triggers",
+                "tier2_triggered_only",
+            ],
+        },
+        "research_nightly": {
+            "enabled": False,
             "cadence": "nightly",
             "use_llm": True,
             "timezone": "America/Los_Angeles",
             "times": ["00:30"],
             "cron": "30 0 * * *",
             "concurrency": 8,
-            "description": "00:30 America/Los_Angeles. Tier 0 code screen, Tier 1 Flash triage, Tier 2 promotion.",
+            "description": (
+                "DISABLED. Former 00:30 America/Los_Angeles nightly clock. "
+                "Tier 0 code screen, Tier 1 Flash triage, Tier 2 promotion. "
+                "Re-enable by setting enabled: true."
+            ),
             "steps": [
                 "tier0_code_screen",
                 "tier1_flash_triage",
                 "tier2_promote",
             ],
+        },
+        "trading_desk_weekly": {
+            "enabled": True,
+            "requires_trading_desk": True,
+            "cadence": "weekly",
+            "use_llm": True,
+            "timezone": "America/Los_Angeles",
+            "weekday": 0,
+            "times": ["05:30"],
+            "cron": "30 5 * * 1",
+            "description": (
+                "Monday 05:30 America/Los_Angeles trading-desk pass. "
+                "Requires an explicit trading-desk opt-in."
+            ),
+            "steps": ["trading_desk_llm_pass"],
+        },
+        "trading_desk_on_demand": {
+            "enabled": True,
+            "requires_trading_desk": True,
+            "cadence": "on_demand",
+            "use_llm": True,
+            "cron": None,
+            "timezone": "America/Los_Angeles",
+            "description": (
+                "On-demand trading-desk pass. Requires an explicit "
+                "trading-desk opt-in. No clock."
+            ),
+            "steps": ["trading_desk_llm_pass"],
         },
         "trading_desk_twice_daily": {
             "enabled": False,
@@ -588,7 +674,10 @@ DEFAULT_CONFIG = _apply_env_overrides({
             "timezone": "America/Los_Angeles",
             "times": ["05:30", "12:30"],
             "cron": ["30 5 * * 1-5", "30 12 * * 1-5"],
-            "description": "5:30 AM PT pre-open and 12:30 PM PT early afternoon",
+            "description": (
+                "DISABLED. Former 5:30 AM PT pre-open and 12:30 PM PT early "
+                "afternoon clocks. Re-enable by setting enabled: true."
+            ),
             "steps": ["trading_desk_llm_pass"],
         },
     },

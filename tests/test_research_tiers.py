@@ -116,25 +116,31 @@ def test_tier0_makes_no_llm_call_and_tier1_calls_flash_once_per_passer(tmp_path)
 
 
 @pytest.mark.unit
-def test_research_lane_is_0030_pt_and_desk_premarket_is_unchanged():
+def test_research_lane_is_sunday_1800_pt_and_old_clocks_stay_disabled():
     rows = {row["id"]: row for row in schedule_definitions(DEFAULT_CONFIG)}
     nightly = rows["research_nightly"]
+    assert nightly["enabled"] is False
     assert nightly["cron"] == "30 0 * * *"
     assert nightly["timezone"] == "America/Los_Angeles"
     assert nightly["concurrency"] == 8
     assert nightly["times"] == ["00:30"]
+    weekly = rows["research_weekly"]
+    assert weekly["enabled"] is True
+    assert weekly["cron"] == "0 18 * * 0"
+    assert weekly["timezone"] == "America/Los_Angeles"
+    assert weekly["times"] == ["18:00"]
     desk = rows["trading_desk_twice_daily"]
+    assert desk["enabled"] is False
     assert desk["times"] == ["05:30", "12:30"]
     assert desk["cron"] == ["30 5 * * 1-5", "30 12 * * 1-5"]
     zone = ZoneInfo("America/Los_Angeles")
     slot = datetime(2026, 12, 18, 0, 30, tzinfo=zone)
-    assert is_due("research_nightly", slot, DEFAULT_CONFIG) is True
-    assert is_due("research_nightly", slot.replace(minute=31), DEFAULT_CONFIG) is False
-    morning = datetime(2026, 12, 18, 5, 30, tzinfo=zone)
+    assert is_due("research_nightly", slot, DEFAULT_CONFIG) is False
+    sunday = datetime(2026, 12, 20, 18, 0, tzinfo=zone)
+    assert is_due("research_weekly", sunday, DEFAULT_CONFIG) is True
+    morning = datetime(2026, 12, 21, 5, 30, tzinfo=zone)
     desk_cfg = dict(DEFAULT_CONFIG)
     desk_cfg["terminal_mode"] = "trading_desk"
-    assert is_due("trading_desk_twice_daily", morning, desk_cfg) is True
-    assert is_due("research_nightly", morning, DEFAULT_CONFIG) is False
-    saturday = datetime(2026, 12, 19, 0, 30, tzinfo=zone)
-    assert is_due("research_nightly", saturday, DEFAULT_CONFIG) is True
-    assert is_due("trading_desk_twice_daily", saturday, desk_cfg) is False
+    assert is_due("trading_desk_twice_daily", morning, desk_cfg) is False
+    assert is_due("trading_desk_weekly", morning, desk_cfg) is True
+    assert is_due("research_weekly", morning, DEFAULT_CONFIG) is False

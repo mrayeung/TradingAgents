@@ -1103,25 +1103,38 @@ class TestResearchCadence:
         assert rows["weekly_monday_preopen"]["cron"] == "30 8 * * 1"
         assert rows["quarterly_post_earnings_13f"]["day"] == 20
         desk = rows["trading_desk_twice_daily"]
+        assert desk["enabled"] is False
         assert desk["requires_trading_desk"] is True
         assert desk["timezone"] == "America/Los_Angeles"
         assert desk["times"] == ["05:30", "12:30"]
         assert desk["use_llm"] is True
+        weekly_desk = rows["trading_desk_weekly"]
+        assert weekly_desk["cron"] == "30 5 * * 1"
+        assert weekly_desk["times"] == ["05:30"]
+        assert rows["trading_desk_on_demand"]["cadence"] == "on_demand"
+        assert rows["research_nightly"]["enabled"] is False
+        assert rows["research_weekly"]["cron"] == "0 18 * * 0"
+        assert rows["daily_tier0_code_screen"]["use_llm"] is False
 
         morning = datetime(2026, 12, 14, 5, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
         afternoon = datetime(2026, 12, 14, 12, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
         off_slot = datetime(2026, 12, 14, 5, 31, tzinfo=ZoneInfo("America/Los_Angeles"))
         assert is_due("trading_desk_twice_daily", morning, _cfg()) is False
         assert is_due("daily_code_only_reprice", date(2026, 12, 15), _cfg()) is True
+        assert is_due("daily_tier0_code_screen", date(2026, 12, 15), _cfg()) is True
         assert is_due("event_driven_memo", morning, _cfg()) is False
 
         desk_cfg = _cfg()
         desk_cfg["terminal_mode"] = "trading_desk"
-        assert is_due("trading_desk_twice_daily", morning, desk_cfg) is True
-        assert is_due("trading_desk_twice_daily", afternoon, desk_cfg) is True
+        assert is_due("trading_desk_twice_daily", morning, desk_cfg) is False
+        assert is_due("trading_desk_twice_daily", afternoon, desk_cfg) is False
         assert is_due("trading_desk_twice_daily", off_slot, desk_cfg) is False
         weekend = datetime(2026, 12, 12, 5, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
         assert is_due("trading_desk_twice_daily", weekend, desk_cfg) is False
+        monday = datetime(2026, 12, 14, 5, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+        assert is_due("trading_desk_weekly", monday, desk_cfg) is True
+        assert is_due("trading_desk_weekly", monday, _cfg()) is False
+        assert is_due("trading_desk_on_demand", monday, desk_cfg) is False
 
 
 @pytest.mark.unit
