@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from langchain_core.messages import AIMessage, HumanMessage
 
-from tradingagents.runtime.guardrails import tool_loop_stop_reason
+from tradingagents.runtime.guardrails import MAX_TOOL_CALLS, tool_loop_stop_reason
 
 FINAL_REPORT_INSTRUCTION = (
     "Tool limit reached. Write the final report from the tool outputs already "
@@ -17,9 +17,21 @@ FINAL_REPORT_INSTRUCTION = (
 )
 
 
-def invoke_analyst(llm, prompt, messages, tools):
+def invoke_analyst(
+    llm,
+    prompt,
+    messages,
+    tools,
+    *,
+    max_calls: int = MAX_TOOL_CALLS,
+    dedupe_news_queries: bool = False,
+):
     """Run one analyst turn. A tripped tool guard writes the report with no tools."""
-    if tool_loop_stop_reason(messages):
+    if tool_loop_stop_reason(
+        messages,
+        max_calls=max_calls,
+        dedupe_news_queries=dedupe_news_queries,
+    ):
         note = HumanMessage(content=FINAL_REPORT_INSTRUCTION)
         result = (prompt | llm).invoke(list(messages) + [note])
         if getattr(result, "tool_calls", None):

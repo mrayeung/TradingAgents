@@ -89,8 +89,9 @@ the top 25%, then cheapest. Switch hosts only when ≥10% cheaper. Cache:
 
 ## Guardrails (all agents, keep them)
 
-At most 10 tool calls per agent; stop after 3 identical calls; per-agent
-timeouts and cost budgets based on the real `usage.cost`. When a cap trips,
+At most 10 tool calls per agent (News Analyst: 15, with identical search
+queries deduplicated); stop after 3 identical calls; per-agent
+timeouts (Valuation Analyst: 300s) and cost budgets based on the real `usage.cost`. When a cap trips,
 run a final write turn with no tools. Retry only on 429/5xx/timeouts
 (1/2/4/8 s with jitter, at most 4 tries); never on 400/401/402/403/404.
 Circuit breaker on repeated failures.

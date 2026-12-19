@@ -6,6 +6,7 @@ from tradingagents.agents.utils.agent_states import AgentState
 from tradingagents.runtime.guardrails import (
     MAX_IDENTICAL_TOOL_CALLS,
     MAX_TOOL_CALLS,
+    NEWS_MAX_TOOL_CALLS,
     tool_loop_stop_reason,
 )
 
@@ -21,15 +22,24 @@ class ConditionalLogic:
         max_risk_discuss_rounds=1,
         max_tool_calls=MAX_TOOL_CALLS,
         max_identical_tool_calls=MAX_IDENTICAL_TOOL_CALLS,
+        news_max_tool_calls=NEWS_MAX_TOOL_CALLS,
     ):
         """Initialize with configuration parameters."""
         self.max_debate_rounds = max_debate_rounds
         self.max_risk_discuss_rounds = max_risk_discuss_rounds
         self.max_tool_calls = max_tool_calls
         self.max_identical_tool_calls = max_identical_tool_calls
+        self.news_max_tool_calls = news_max_tool_calls
 
     def _tool_or_clear(
-        self, state: AgentState, tool_node: str, clear_node: str, agent_node: str
+        self,
+        state: AgentState,
+        tool_node: str,
+        clear_node: str,
+        agent_node: str,
+        *,
+        max_calls: int | None = None,
+        dedupe_news_queries: bool = False,
     ) -> str:
         """Route to tools, or back to the analyst for a no-tools final write."""
         messages = state["messages"]
@@ -38,8 +48,9 @@ class ConditionalLogic:
             return clear_node
         reason = tool_loop_stop_reason(
             messages,
-            max_calls=self.max_tool_calls,
+            max_calls=self.max_tool_calls if max_calls is None else max_calls,
             max_identical=self.max_identical_tool_calls,
+            dedupe_news_queries=dedupe_news_queries,
         )
         if reason:
             logger.warning(
@@ -72,7 +83,14 @@ class ConditionalLogic:
 
     def should_continue_news(self, state: AgentState):
         """Determine if news analysis should continue."""
-        return self._tool_or_clear(state, "tools_news", "Msg Clear News", "News Analyst")
+        return self._tool_or_clear(
+            state,
+            "tools_news",
+            "Msg Clear News",
+            "News Analyst",
+            max_calls=self.news_max_tool_calls,
+            dedupe_news_queries=True,
+        )
 
     def should_continue_fundamentals(self, state: AgentState):
         """Determine if fundamentals analysis should continue."""

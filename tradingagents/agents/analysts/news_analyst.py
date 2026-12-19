@@ -11,6 +11,7 @@ from tradingagents.agents.utils.agent_utils import (
     get_prediction_markets,
 )
 from tradingagents.agents.utils.analyst_turn import invoke_analyst
+from tradingagents.runtime.guardrails import NEWS_MAX_TOOL_CALLS, begin_news_query_cache
 
 
 def _folded_responsibilities() -> str:
@@ -47,6 +48,9 @@ def _folded_responsibilities() -> str:
 
 def create_news_analyst(llm):
     def news_analyst_node(state):
+        prior = state.get("messages") or []
+        if not any(getattr(message, "tool_call_id", None) for message in prior):
+            begin_news_query_cache()
         current_date = state["trade_date"]
         asset_type = state.get("asset_type", "stock")
         asset_label = "company" if asset_type == "stock" else "asset"
@@ -94,7 +98,14 @@ def create_news_analyst(llm):
         prompt = prompt.partial(current_date=current_date)
         prompt = prompt.partial(instrument_context=instrument_context)
 
-        result = invoke_analyst(llm, prompt, state["messages"], tools)
+        result = invoke_analyst(
+            llm,
+            prompt,
+            state["messages"],
+            tools,
+            max_calls=NEWS_MAX_TOOL_CALLS,
+            dedupe_news_queries=True,
+        )
 
         report = ""
 

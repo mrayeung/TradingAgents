@@ -43,15 +43,22 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from langchain_core.messages import HumanMessage
 from langgraph.prebuilt import ToolNode
 
-from tradingagents.runtime.guardrails import activate_agent_budget, tool_loop_stop_reason
+from tradingagents.runtime.guardrails import (
+    MAX_TOOL_CALLS,
+    NEWS_MAX_TOOL_CALLS,
+    activate_agent_budget,
+    tool_loop_stop_reason,
+)
 
 from .analyst_execution import AnalystExecutionPlan
 
 logger = logging.getLogger(__name__)
 
 # Safety cap on tool-call iterations per analyst thread. Matches the shared
-# guard of 10 tool calls. Identical repeats are stopped inside the loop.
+# guard of 10 tool calls. News Analyst may use 15. Identical repeats are
+# stopped inside the loop.
 _MAX_TOOL_ITERS = 10
+_NEWS_MAX_TOOL_ITERS = NEWS_MAX_TOOL_CALLS
 
 # Per-analyst hard timeout in seconds passed to Future.result().
 # 10 minutes is comfortably above the worst-case single-analyst LLM latency.
@@ -95,8 +102,11 @@ def _run_single_analyst(
     local_state: dict = {**base_state, "messages": [placeholder]}
     report = ""
     activate_agent_budget(analyst_label, base_state.get("config") if isinstance(base_state, dict) else None)
+    news_run = str(analyst_label or "") in {"News Analyst", "news", "news_analyst"}
+    max_iters = _NEWS_MAX_TOOL_ITERS if news_run else _MAX_TOOL_ITERS
+    max_calls = NEWS_MAX_TOOL_CALLS if news_run else MAX_TOOL_CALLS
 
-    for iteration in range(_MAX_TOOL_ITERS):
+    for iteration in range(max_iters):
         # ── LLM call ────────────────────────────────────────────────────────
         # analyst_fn returns {"messages": [ai_msg], report_key: "..."}.
         # report_key is only populated when the analyst has finished
@@ -115,7 +125,11 @@ def _run_single_analyst(
 
         # ── Check for tool calls ─────────────────────────────────────────────
         last_msg = local_state["messages"][-1]
-        stop = tool_loop_stop_reason(local_state["messages"])
+        stop = tool_loop_stop_reason(
+            local_state["messages"],
+            max_calls=max_calls,
+            dedupe_news_queries=news_run,
+        )
         if stop:
             logger.warning("[parallel] %s stopped: %s", analyst_label, stop)
             update = analyst_fn(local_state)
@@ -152,7 +166,7 @@ def _run_single_analyst(
         logger.warning(
             "[parallel] %s hit %d-iteration cap; report may be incomplete",
             analyst_label,
-            _MAX_TOOL_ITERS,
+            max_iters,
         )
 
     return {report_key: report}

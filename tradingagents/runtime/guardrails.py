@@ -17,9 +17,37 @@ from dataclasses import dataclass
 logger = logging.getLogger("tradingagents.tools")
 
 MAX_TOOL_CALLS = 10
+NEWS_MAX_TOOL_CALLS = 15
 MAX_IDENTICAL_TOOL_CALLS = 3
+VALUATION_TIMEOUT_S = 300
+DEFAULT_TIMEOUT_S = 180
+
+_NEWS_QUERY_TOOLS = frozenset({
+    "get_news",
+    "get_global_news",
+    "get_prediction_markets",
+    "get_macro_indicators",
+})
 
 _local = threading.local()
+_news_local = threading.local()
+
+
+def begin_news_query_cache() -> None:
+    """Start a News Analyst run. Identical normalized queries reuse the first result."""
+    _news_local.cache = {}
+
+
+def cached_news_query(name: str, args: dict, producer):
+    """Return a cached news-tool payload when this run already issued the query."""
+    cache = getattr(_news_local, "cache", None)
+    key = normalize_news_query_key(name, args)
+    if isinstance(cache, dict) and key in cache:
+        return cache[key]
+    result = producer()
+    if isinstance(cache, dict):
+        cache[key] = result
+    return result
 
 
 class BudgetExceeded(RuntimeError):
@@ -95,6 +123,15 @@ class AgentBudget:
             )
 
 
+def timeout_for_agent(name: str, guards: dict | None = None) -> float:
+    """Valuation Analyst runs to 300s. Every other agent keeps the shared timeout."""
+    guards = guards or {}
+    label = str(name or "").strip().lower().replace(" ", "_")
+    if label in {"valuation", "valuation_analyst"}:
+        return float(guards.get("valuation_timeout_s", VALUATION_TIMEOUT_S))
+    return float(guards.get("timeout_s", DEFAULT_TIMEOUT_S))
+
+
 def activate_agent_budget(name: str, config: dict | None = None) -> AgentBudget:
     """Install this thread's budget from ``config['agent_guardrails']``."""
     guards = {}
@@ -103,7 +140,7 @@ def activate_agent_budget(name: str, config: dict | None = None) -> AgentBudget:
         if isinstance(raw, dict):
             guards = raw
     budget = AgentBudget(
-        timeout_s=float(guards.get("timeout_s", 180)),
+        timeout_s=timeout_for_agent(name, guards),
         cost_budget=float(guards.get("cost_budget_usd", 2.0)),
         usd_per_attempt=float(guards.get("usd_per_attempt", 0.0)),
         token_budget=int(guards.get("token_budget", 0) or 0),
@@ -162,6 +199,43 @@ def tool_signature(call) -> tuple[str, str]:
     return str(name), json.dumps(args, sort_keys=True, default=str)
 
 
+def normalize_news_query_key(name: str, args) -> tuple[str, str]:
+    """Normalized search-query identity for News Analyst dedupe."""
+    if isinstance(args, str):
+        try:
+            parsed = json.loads(args)
+        except json.JSONDecodeError:
+            parsed = {"_raw": args}
+        args = parsed
+    cleaned = {}
+    if isinstance(args, dict):
+        for key, value in args.items():
+            if isinstance(value, str):
+                cleaned[str(key)] = " ".join(value.strip().lower().split())
+            else:
+                cleaned[str(key)] = value
+    else:
+        cleaned = args
+    return str(name), json.dumps(cleaned, sort_keys=True, default=str)
+
+
+def _effective_call_keys(calls: list[tuple[str, str]], *, dedupe_news_queries: bool) -> list[tuple[str, str]]:
+    if not dedupe_news_queries:
+        return list(calls)
+    keys = []
+    seen_news = set()
+    for name, raw_args in calls:
+        if name in _NEWS_QUERY_TOOLS:
+            key = normalize_news_query_key(name, raw_args)
+            if key in seen_news:
+                continue
+            seen_news.add(key)
+            keys.append(key)
+        else:
+            keys.append((name, raw_args))
+    return keys
+
+
 def _calls_in(messages) -> list[tuple[str, str]]:
     found = []
     for message in messages:
@@ -175,12 +249,15 @@ def tool_loop_stop_reason(
     *,
     max_calls: int = MAX_TOOL_CALLS,
     max_identical: int = MAX_IDENTICAL_TOOL_CALLS,
+    dedupe_news_queries: bool = False,
 ) -> str | None:
     """Why the next tool round must not run.
 
     The current assistant message is the round about to execute. Three
     identical calls are allowed; the fourth is refused. Ten tool calls are
     allowed; the eleventh is refused. A logic loop is not an HTTP retry.
+    News Analyst passes ``dedupe_news_queries`` so a repeated identical
+    search does not burn the cap.
     """
     if not messages:
         return None
@@ -189,7 +266,8 @@ def tool_loop_stop_reason(
     if not pending:
         return None
     history = _calls_in(messages[:-1])
-    if len(history) + len(pending) > max_calls:
+    counted_pending = _effective_call_keys(history + pending, dedupe_news_queries=dedupe_news_queries)
+    if len(counted_pending) > max_calls:
         return "max_tool_calls"
     for signature in pending:
         if history.count(signature) >= max_identical:
