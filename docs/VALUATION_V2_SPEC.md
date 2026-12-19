@@ -34,6 +34,16 @@ The 2026-12-18 research trial gave 0 Buy and showed quality compounders as
   multiple band, rule-based ratings, and the AI parameter schema for DCF names.
   Banks, insurers, REITs, utilities, asset managers and rNPV keep their
   current engines unchanged.
+- **Also kept on v1 in Phase 1, even though they use DCF frameworks today:**
+  - **Pharma and biotech** (`dcf_plus_rnpv`, pharma groups): patent cliffs
+    break a +2.5% terminal growth rate. Phase 2 will use terminal growth of
+    0–1%, a forced Short fade when 2027–31 revenue at risk exceeds 30%, and
+    rNPV for the pipeline.
+  - **Managed care** (UNH, ELV, CI, HUM, CVS, CNC, MOH): cash swings with
+    claim reserves and statutory capital, so these behave like insurers.
+    Phase 2 will use the insurer method.
+  - **ETFs** are never routed to any DCF. They aren't in the screen
+    universe; keep it that way.
 - **Phase 2 (later, separate PRs), the non-DCF engines:**
   - banks: residual income on TBV/ROTCE (the existing justified P/TBV is the core);
   - insurers: P/B vs ROE with book adjusted for AOCI;
@@ -60,8 +70,18 @@ runs with the flag on for the pilot tickers only. Disable, don't delete, v1.
   more than 25%; then use the 3-year average.
 - **Through-cycle frameworks** (homebuilders, cyclicals):
   `FCFF0 = mid-cycle FCFF margin (average of the last 7–10 years available) × current revenue`.
+- **Working capital:** FCFF uses CFO, so changes in working capital stay in.
+  Don't zero out cash that working capital generates: negative-working-capital
+  growers (COST, MCD) really do collect before they pay. For retail and
+  discretionary groups, use the 3-year average change in working capital so
+  that one inventory swing doesn't drive the value.
 - Discount FCFF at WACC to get enterprise value (EV). Then:
-  `equity = EV + cash & investments − total debt − minority interest − preferred`.
+  `equity = EV + unrestricted cash & short-term investments − total debt − minority interest − preferred`.
+  Exclude restricted cash, clearing-house margin and default-fund deposits,
+  customer funds, and statutory or regulatory capital. Exchanges (CME, ICE,
+  NDAQ) carry large clearing balances on the balance sheet that shareholders
+  can't withdraw. Use only the unrestricted cash tags; if they're missing,
+  use cash minus restricted cash, and flag `cash_basis_assumed`.
   Per share = equity ÷ current diluted shares (the multi-class sum from PR #11).
 - **Leases:** FCFF stays after rent; operating leases are *not* added to debt
   (no double count). Lease-adjusted groups keep their current lease rule for
@@ -72,7 +92,10 @@ runs with the flag on for the pilot tickers only. Disable, don't delete, v1.
 - Rf = FRED `DGS10` (latest). ERP = 5.0% (config).
 - Beta: 5-year monthly returns vs SPY, Blume-adjusted (`0.67·raw + 0.33`),
   clamped to 0.70–1.50; if history is missing, use 1.0.
-- Cost of equity = Rf + β × ERP.
+- Cost of equity = Rf + β × ERP + size premium. The size premium is +1.0pp
+  below $2B market cap and 0 above. Evidence for a size premium is weak, so
+  keep it small and in config. Quality small caps already pass the screen
+  on their own merits.
 - Pre-tax cost of debt = interest expense ÷ average debt, floored at Rf and
   capped at Rf + 6%.
 - Weights at market value (equity mcap, book debt). Net-cash companies →
@@ -168,6 +191,14 @@ MoS = (fair_value_base − price) / fair_value_base.
 
 Out-of-range values are clamped and logged. A non-zero parameter without a
 citation reverts to 0 and is logged. Memos show the code's numbers verbatim.
+
+### Sensitivity note
+
+For slow growers with low betas (staples, consumer brands), a 50bp change in
+WACC moves value 10–20%. That's why the beta floor is 0.70 and why the blend
+always includes the stock's own historical P/FCF band. For staples, also
+report dividend yield vs its own 5-year range as an extra sanity check
+(informational only; it doesn't feed the fair value).
 
 ## Pilot: one stock per sector (DCF frameworks only)
 
