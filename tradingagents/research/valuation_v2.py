@@ -261,7 +261,17 @@ def _per_share(series: dict[str, float], shares: dict[str, float]) -> dict[str, 
 
 
 def _window_growth(inp: Inputs, years: int) -> float | None:
-    return _cagr(_per_share(inp.revenue, inp.shares_hist), years)
+    """The lower of total and per-share revenue growth.
+
+    FCFF is a whole-firm cash flow, so growth must be whole-firm growth.
+    Total revenue overstates it after stock-funded deals (SPGI/IHS Markit);
+    per-share revenue overstates it after big buybacks (COKE's 2024
+    repurchase). The lower of the two removes both.
+    """
+    total = _cagr(inp.revenue, years)
+    per_share = _cagr(_per_share(inp.revenue, inp.shares_hist), years) if inp.shares_hist else None
+    vals = [v for v in (total, per_share) if v is not None]
+    return min(vals) if vals else None
 
 
 def baseline_growth(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[float, str]:
@@ -284,7 +294,7 @@ def baseline_growth(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[f
     cap = policy.g1_cap_cycle if through_cycle else policy.g1_cap
     g3s = "n/a" if g3 is None else f"{g3:.2%}"
     g5s = "n/a" if g5 is None else f"{g5:.2%}"
-    return _clamp(g, 0.0, cap), f"revenue/share CAGR 3y {g3s}, 5y {g5s}; {how}"
+    return _clamp(g, 0.0, cap), f"min(revenue, revenue/share) CAGR 3y {g3s}, 5y {g5s}; {how}"
 
 
 def starting_fcff(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[float | None, str]:
@@ -323,12 +333,13 @@ def discount_rate(inp: Inputs, policy: Policy) -> dict[str, float]:
 
 
 def default_bucket(roic: float | None, wacc: float) -> str:
-    """Phase 1a proxy from current ROIC; Phase 1b uses 5-year persistence."""
-    if roic is None:
-        return "Short"
-    if roic >= 0.20:
-        return "Durable"
-    if roic > wacc:
+    """Phase 1a proxy from current ROIC, capped at Medium.
+
+    Durable (7 high-growth years) needs evidence of ROIC persistence, which
+    Phase 1b measures. Until then the base case tops out at Medium; the bull
+    case still steps up to Durable.
+    """
+    if roic is not None and roic > wacc:
         return "Medium"
     return "Short"
 

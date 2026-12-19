@@ -169,7 +169,7 @@ def test_negative_fcff_not_valued():
 
 
 def test_bucket_proxy_from_roic():
-    assert v2.default_bucket(0.30, 0.09) == "Durable"
+    assert v2.default_bucket(0.30, 0.09) == "Medium"  # Durable needs 1b persistence
     assert v2.default_bucket(0.12, 0.09) == "Medium"
     assert v2.default_bucket(0.05, 0.09) == "Short"
     assert v2.default_bucket(None, 0.09) == "Short"
@@ -349,3 +349,20 @@ def test_split_adjusts_share_history():
     assert hist["shares"]["2021"] == pytest.approx(100.0)
     assert hist["shares"]["2023"] == pytest.approx(100.0)  # filed Feb 2024, pre-split
     assert hist["shares"]["2024"] == pytest.approx(100.0)
+
+
+# ── 1a.3 fixes (rerun 2026-12-19 09:47) ──────────────────────────────────────
+
+
+def test_buyback_does_not_count_as_growth():
+    # Revenue +5%/yr while shares shrink 6%/yr: per-share ~11.7%, firm 5%.
+    rev = {str(2020 + i): 1000.0 * 1.05**i for i in range(6)}
+    shares = {str(2020 + i): 100.0 * 0.94**i for i in range(6)}
+    g, basis = v2.baseline_growth(make(revenue=rev, shares_hist=shares), False, v2.Policy())
+    assert g == pytest.approx(0.05) and "min(revenue, revenue/share)" in basis
+
+
+def test_bull_case_can_reach_durable():
+    res = v2.value(make(roic=0.40), "baseline_dcf")
+    assert res["bucket"] == "Medium"
+    assert res["scenarios"]["bull"]["bucket"] == "Durable"
