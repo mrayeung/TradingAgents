@@ -8,11 +8,21 @@ notes:
   INTC, CBRS) keep their cluster group.
 resolution:
   order:
+  - ticker_map
   - basket 2 in basket2_tabs -> biotech_basket2
   - tab_cluster_map ('Tab/Cluster')
   - cluster_map
   - tab_map
   - baseline
+  ticker_map:
+    SPGI: exchanges_data
+    MCO: exchanges_data
+    MSCI: exchanges_data
+    FDS: exchanges_data
+    ICE: exchanges_data
+    CME: exchanges_data
+    NDAQ: exchanges_data
+    HLI: exchanges_data
   basket2_tabs:
   - Healthcare
   - Catalysts
@@ -281,6 +291,9 @@ groups:
     name: Exchanges and data
     valuation_model: Baseline DCF
     kpis:
+    - ROIC
+    - FCF margin
+    - net debt/EBITDA
     - Average daily volume
     - revenue per contract
     - open interest

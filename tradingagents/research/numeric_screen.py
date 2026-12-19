@@ -897,6 +897,7 @@ def run_numeric_screen(
             group_basket, group_cluster, group_tab = basket, None, None
         raw = attach_sector_kpis(
             raw,
+            ticker=symbol,
             basket=group_basket,
             cluster=group_cluster,
             tab=group_tab,
@@ -924,8 +925,9 @@ def run_numeric_screen(
                 if current_cap is None
                 else min(float(current_cap), ROYALTY_MAX_NET_DEBT_TO_EBITDA)
             )
-        if policy is not None and policy.get("kind") == "payments":
-            # V, MA, and PYPL stay on the corporate leverage check.
+        if policy is not None and policy.get("kind") in {"payments", "exchanges_data"}:
+            # V, MA, PYPL and the exchanges/data names stay on corporate
+            # ROIC, FCF, and ND/EBITDA gates. They are not banks.
             sector = None
         if sector == "financials":
             ends = dict(raw.get("period_ends") or {})
@@ -1195,6 +1197,35 @@ def ranking_roic(value: float | None) -> float | None:
     return min(float(value), 1.0)
 
 
+def sector_rank_family(row: ScreenRow) -> str:
+    """Scoring family that produced ``sector_rank_score``.
+
+    Families are not comparable on the raw score: ``valuation_ratio`` is a
+    bank multiple near 1–4, while yields and debt-quality spreads sit near
+    0–1. Tab ranking converts each family to a percentile first.
+    """
+    extra = row.extra or {}
+    if extra.get("rank_metric") == "distribution_yield":
+        return "distribution_yield"
+    if extra.get("rank_on_debt_quality"):
+        spread = extra.get("debt_quality_spread")
+        if isinstance(spread, (int, float)) and not isinstance(spread, bool):
+            return "debt_quality_spread"
+    sector = row.sector or "industrial"
+    if sector == "financials":
+        return "valuation_ratio"
+    if sector == "reits":
+        return "ffo_proxy_yield"
+    if sector == "utilities":
+        return "eps_growth"
+    return "fcf_yield"
+
+
+def sector_rank_higher_is_better(family: str) -> bool:
+    """``valuation_ratio`` is cheaper when lower. Every other family is higher-is-better."""
+    return family != "valuation_ratio"
+
+
 def sector_rank_score(row: ScreenRow) -> float | None:
     """Sector score. Banks use valuation_ratio (lower is cheaper).
 
@@ -1203,31 +1234,31 @@ def sector_rank_score(row: ScreenRow) -> float | None:
     yield. Tech net cash adds a small bonus on the free-cash-flow yield.
     """
     extra = row.extra or {}
-    if extra.get("rank_metric") == "distribution_yield":
+    family = sector_rank_family(row)
+    if family == "distribution_yield":
         value = extra.get("distribution_yield")
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return None
         return float(value)
-    if extra.get("rank_on_debt_quality"):
+    if family == "debt_quality_spread":
         spread = extra.get("debt_quality_spread")
-        if isinstance(spread, (int, float)) and not isinstance(spread, bool):
-            roic = row.roic
-            if isinstance(roic, (int, float)) and not isinstance(roic, bool) and roic > 1.0:
-                spread = float(spread) - (float(roic) - 1.0)
-            bonus = extra.get("leverage_preference_bonus") or 0.0
-            if isinstance(bonus, (int, float)) and not isinstance(bonus, bool):
-                return float(spread) + float(bonus)
-            return float(spread)
+        roic = row.roic
+        if isinstance(roic, (int, float)) and not isinstance(roic, bool) and roic > 1.0:
+            spread = float(spread) - (float(roic) - 1.0)
+        bonus = extra.get("leverage_preference_bonus") or 0.0
+        if isinstance(bonus, (int, float)) and not isinstance(bonus, bool):
+            return float(spread) + float(bonus)
+        return float(spread)
     sector = row.sector or "industrial"
     bonus = extra.get("net_cash_rank_bonus") or 0.0
-    if sector == "financials":
+    if family == "valuation_ratio":
         ratio = extra.get("valuation_ratio")
         if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
             return None
         return float(ratio)
-    if sector == "reits":
+    if family == "ffo_proxy_yield":
         value = extra.get("ffo_proxy_yield")
-    elif sector == "utilities":
+    elif family == "eps_growth":
         value = extra.get("eps_growth")
     else:
         value = row.fcf_yield

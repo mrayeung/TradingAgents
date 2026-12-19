@@ -1,13 +1,14 @@
 """Three-tier research lane.
 
 Tier 0 is the deterministic numeric screen and makes no LLM call.
-Tier 1 writes one Flash triage memo per passer.
+Tier 1 writes one Flash triage memo per passer and drops only named red flags.
 Tier 2 names the passers promoted to the full multi-agent pipeline.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 from collections.abc import Callable
 from datetime import date, datetime
@@ -19,8 +20,21 @@ from tradingagents.research.numeric_screen import (
     ScreenResult,
     ScreenRow,
     run_numeric_screen,
+    sector_rank_family,
+    sector_rank_higher_is_better,
     sector_rank_score,
 )
+
+logger = logging.getLogger(__name__)
+
+TIER1_RED_FLAGS = (
+    "fraud_or_restatement",
+    "major_litigation",
+    "broken_model",
+    "dividend_cut",
+    "going_concern",
+)
+_TIER1_RED_FLAG_SET = frozenset(TIER1_RED_FLAGS)
 
 PROMOTION_TOP_N = "top_n_sector"
 PROMOTION_MATERIALITY = "materiality_change"
@@ -135,37 +149,90 @@ def universe_tab(row: ScreenRow) -> str:
     return tab or (row.sector or "industrial")
 
 
-def rank_passes_by_tab(rows: list[ScreenRow]) -> list[tuple[str, list[ScreenRow]]]:
-    """Rank passing names inside each universe tab. Higher score first.
+def family_percentile(
+    score: float | None,
+    family_scores: list[float],
+    *,
+    higher_is_better: bool,
+) -> float:
+    """Average-rank percentile of ``score`` inside one scoring family.
 
-    A tab whose passers are all financials ranks on the bank multiple,
-    where a lower score is cheaper.
+    Formula, with ``n`` scored members of the family:
+
+    * ``n == 0`` or ``score`` is missing: ``0.0`` (ranks last).
+    * ``n == 1``: ``0.5``.
+    * Otherwise sort the family best-first (higher score first when
+      ``higher_is_better``, else lower score first). Tied scores share the
+      average of the 1-based ranks they occupy. Percentile =
+      ``(n - average_rank) / (n - 1)``, so the unique best is ``1.0``, the
+      unique worst is ``0.0``, and an all-tied family is ``0.5``.
+
+    Ties in the later tab sort break by ticker ascending.
     """
-    groups: dict[str, list[ScreenRow]] = {}
+    scored = [float(value) for value in family_scores]
+    n = len(scored)
+    if score is None or n == 0:
+        return 0.0
+    if n == 1:
+        return 0.5
+    value = float(score)
+    if higher_is_better:
+        better = sum(1 for item in scored if item > value)
+        tied = sum(1 for item in scored if item == value)
+    else:
+        better = sum(1 for item in scored if item < value)
+        tied = sum(1 for item in scored if item == value)
+    if tied <= 0:
+        return 0.0
+    average_rank = better + (tied + 1) / 2.0
+    return (n - average_rank) / (n - 1)
+
+
+def rank_passes_by_tab(rows: list[ScreenRow]) -> list[tuple[str, list[ScreenRow]]]:
+    """Rank passing names inside each universe tab by family percentile.
+
+    Rows with ``excluded_from_new_buy_ranking`` are dropped, matching
+    ``rank_passes_by_sector``. Each remaining passer is converted to a
+    percentile inside its scoring family (see :func:`family_percentile`):
+    ``valuation_ratio`` is lower-is-better; yields, ``eps_growth``, and
+    ``debt_quality_spread`` are higher-is-better. Tabs then sort by that
+    percentile descending, ticker ascending. Mixed tabs such as Financials
+    therefore compare a payments debt-quality spread with a bank multiple
+    on a common 0–1 scale.
+    """
+    eligible: list[ScreenRow] = []
     for row in rows:
         if row.outcome != "pass":
             continue
+        if (row.extra or {}).get("excluded_from_new_buy_ranking"):
+            continue
+        eligible.append(row)
+
+    families: dict[str, list[float]] = {}
+    for row in eligible:
+        score = sector_rank_score(row)
+        if score is None:
+            continue
+        families.setdefault(sector_rank_family(row), []).append(score)
+
+    percentiles: dict[str, float] = {}
+    for row in eligible:
+        family = sector_rank_family(row)
+        percentiles[row.ticker] = family_percentile(
+            sector_rank_score(row),
+            families.get(family) or [],
+            higher_is_better=sector_rank_higher_is_better(family),
+        )
+
+    groups: dict[str, list[ScreenRow]] = {}
+    for row in eligible:
         groups.setdefault(universe_tab(row), []).append(row)
     ranked = []
     for tab in sorted(groups):
-        pool = groups[tab]
-        financials = bool(pool) and all((row.sector or "") == "financials" for row in pool)
-        if financials:
-            ordered = sorted(
-                pool,
-                key=lambda row: (
-                    sector_rank_score(row) if sector_rank_score(row) is not None else float("inf"),
-                    row.ticker,
-                ),
-            )
-        else:
-            ordered = sorted(
-                pool,
-                key=lambda row: (
-                    -(sector_rank_score(row) if sector_rank_score(row) is not None else float("-inf")),
-                    row.ticker,
-                ),
-            )
+        ordered = sorted(
+            groups[tab],
+            key=lambda row: (-percentiles.get(row.ticker, 0.0), row.ticker),
+        )
         ranked.append((tab, ordered))
     return ranked
 
@@ -244,6 +311,9 @@ def triage_memo(row: ScreenRow, *, model: str) -> dict[str, Any]:
         "model": model,
         "tier": 1,
         "verdict": "watch",
+        "decision": "keep",
+        "reason": "",
+        "red_flag_type": None,
         "thesis": "",
         "key_risk": "",
         "catalyst_note": "",
@@ -252,6 +322,61 @@ def triage_memo(row: ScreenRow, *, model: str) -> dict[str, Any]:
         "fcf_yield": row.fcf_yield,
         "net_debt_to_ebitda": row.net_debt_to_ebitda,
     }
+
+
+def _coerce_flash_payload(produced: Any) -> dict[str, Any]:
+    if produced is None:
+        return {}
+    if isinstance(produced, dict):
+        return dict(produced)
+    if isinstance(produced, str):
+        text = produced.strip()
+        if not text:
+            return {}
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return {"reason": text}
+        return dict(parsed) if isinstance(parsed, dict) else {"reason": text}
+    return {}
+
+
+def normalize_tier1_triage(produced: Any) -> dict[str, Any]:
+    """Force a Flash payload onto ``keep`` / ``drop`` plus a named red flag.
+
+    A drop is honoured only when ``red_flag_type`` is one of
+    :data:`TIER1_RED_FLAGS`. Valuation, cyclicality, macro, mild
+    deceleration, and any other concern stay ``keep``. A missing decision
+    (legacy mock memos) is ``keep`` so dry-run and offline tests stay
+    deterministic.
+    """
+    payload = _coerce_flash_payload(produced)
+    raw_decision = str(payload.get("decision") or payload.get("verdict") or "").strip().casefold()
+    red_flag = str(payload.get("red_flag_type") or "").strip().casefold() or None
+    reason = str(payload.get("reason") or payload.get("key_risk") or "").strip()
+    wants_drop = raw_decision == "drop"
+    named = red_flag in _TIER1_RED_FLAG_SET
+    if wants_drop and named:
+        decision = "drop"
+    else:
+        decision = "keep"
+        if wants_drop and not named:
+            red_flag = None
+    payload["decision"] = decision
+    payload["reason"] = reason
+    payload["red_flag_type"] = red_flag if decision == "drop" else None
+    if decision == "drop":
+        payload["verdict"] = "drop"
+    elif not payload.get("verdict"):
+        payload["verdict"] = "watch"
+    return payload
+
+
+def tier1_keeps(memo: dict[str, Any] | None) -> bool:
+    """True unless the normalized memo is a named-red-flag drop."""
+    if not isinstance(memo, dict):
+        return True
+    return str(memo.get("decision") or "keep").strip().casefold() != "drop"
 
 
 def persist_triage(memo: dict[str, Any], artifact_dir: str | Path) -> Path:
@@ -279,31 +404,58 @@ def run_tiered_research(
 
     ``flash_fn`` is one call per passer. ``tier2_fn`` is not called here
     unless the caller passes it. Neither function is invoked for Tier 0.
+    When ``flash_fn`` is omitted, every Tier 0 passer stays in the Tier 2
+    pool (dry-run / offline). When it is supplied, only ``keep`` names
+    reach :func:`select_tier2`.
     """
     screen: ScreenResult = run_numeric_screen(
         tickers, provider, config=config, as_of=as_of, sectors=sectors
     )
     limit = tier2_top_n(config) if top_n is None else max(0, int(top_n))
+    model = flash_model_name(config)
+    memos: list[dict] = []
+    paths: list[str] = []
+    drops: list[dict[str, Any]] = []
+    kept: list[ScreenRow] = list(screen.passed)
+    llm_calls = 0
+    if flash_fn is not None:
+        kept = []
+        by_ticker = {row.ticker: row for row in screen.passed}
+        for row in screen.passed:
+            produced = normalize_tier1_triage(flash_fn(row) or {})
+            memo = {
+                **triage_memo(row, model=model),
+                **produced,
+                "ticker": row.ticker,
+                "model": model,
+            }
+            memos.append(memo)
+            llm_calls += 1
+            if artifact_dir is not None:
+                paths.append(str(persist_triage(memo, artifact_dir)))
+            if tier1_keeps(memo):
+                kept.append(by_ticker[row.ticker])
+            else:
+                drop = {
+                    "ticker": row.ticker,
+                    "red_flag_type": memo.get("red_flag_type"),
+                    "reason": memo.get("reason") or "",
+                }
+                drops.append(drop)
+                logger.info(
+                    "tier1 drop ticker=%s red_flag_type=%s reason=%s",
+                    drop["ticker"],
+                    drop["red_flag_type"],
+                    drop["reason"],
+                )
     promotions = select_tier2(
-        screen.passed,
+        kept,
         config=config,
         prior=prior,
         catalysts=catalysts,
         as_of=screen.as_of,
         top_n=limit,
     )
-    model = flash_model_name(config)
-    memos: list[dict] = []
-    paths: list[str] = []
-    llm_calls = 0
-    if flash_fn is not None:
-        for row in screen.passed:
-            produced = flash_fn(row) or {}
-            memo = {**triage_memo(row, model=model), **produced, "ticker": row.ticker, "model": model}
-            memos.append(memo)
-            llm_calls += 1
-            if artifact_dir is not None:
-                paths.append(str(persist_triage(memo, artifact_dir)))
     if tier2_fn is not None:
         for item in promotions:
             tier2_fn(item)
@@ -320,7 +472,16 @@ def run_tiered_research(
                 "manual_coverage": len(screen.manual_coverage),
             },
         },
-        "tier1": {"llm_calls": llm_calls, "memos": memos, "paths": paths, "model": model},
+        "tier1": {
+            "llm_calls": llm_calls,
+            "memos": memos,
+            "paths": paths,
+            "model": model,
+            "drops": drops,
+            "kept": [row.ticker for row in kept],
+            "drop_count": len(drops),
+            "keep_count": len(kept),
+        },
         "tier2": {"top_n_per_sector": limit, "promoted": promotions},
         "screen": screen,
         "llm_calls": llm_calls,

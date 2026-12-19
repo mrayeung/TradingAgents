@@ -251,7 +251,7 @@ def load_sector_kpis(path: str | Path | None = None) -> dict[str, Any]:
     if not isinstance(resolution, dict):
         raise ValueError(f"{csv_path} is missing resolution")
     targets = set(groups)
-    for map_name in ("tab_cluster_map", "cluster_map", "tab_map"):
+    for map_name in ("ticker_map", "tab_cluster_map", "cluster_map", "tab_map"):
         mapping = resolution.get(map_name) or {}
         if not isinstance(mapping, dict):
             raise ValueError(f"{csv_path} resolution.{map_name} is not a mapping")
@@ -300,25 +300,37 @@ def _pair_index(mapping: dict) -> dict[str, tuple[str, str]]:
 
 def resolve_kpi_group(
     *,
+    ticker: str | None = None,
     basket: str | None = None,
     cluster: str | None = None,
     tab: str | None = None,
 ) -> KpiResolution:
     """Resolve one name to a KPI group.
 
-    Precedence is the spec order: Basket 2 only when ``tab`` is in
-    ``resolution.basket2_tabs``, then ``tab_cluster_map`` (``Tab/Cluster``),
-    then ``cluster_map``, then ``tab_map``, then ``baseline``. Matching ignores
-    case and repeated whitespace. The returned ``rule`` is the step that hit.
+    Precedence is the spec order: ``ticker_map`` when the symbol is listed,
+    then Basket 2 only when ``tab`` is in ``resolution.basket2_tabs``, then
+    ``tab_cluster_map`` (``Tab/Cluster``), then ``cluster_map``, then
+    ``tab_map``, then ``baseline``. Matching ignores case and repeated
+    whitespace. The returned ``rule`` is the step that hit.
     """
     resolution = load_sector_kpis()["resolution"]
+    ticker_index = {
+        str(key).strip().upper(): (str(key).strip().upper(), str(group))
+        for key, group in (resolution.get("ticker_map") or {}).items()
+    }
     pair_index = _pair_index(resolution.get("tab_cluster_map") or {})
     cluster_index = _index(resolution.get("cluster_map") or {})
     tab_index = _index(resolution.get("tab_map") or {})
     allowed_tabs = _basket2_tabs(resolution)
+    symbol = str(ticker or "").strip().upper()
     for step in resolution.get("order") or []:
         text = str(step).strip()
         folded = text.casefold()
+        if folded.startswith("ticker_map"):
+            hit = ticker_index.get(symbol)
+            if hit:
+                return KpiResolution(group=hit[1], rule="ticker_map", matched=hit[0])
+            continue
         if "->" in text and "basket" in folded:
             group = text.split("->", 1)[1].strip()
             if _is_basket_2(basket) and _norm(tab) in allowed_tabs:
@@ -1456,6 +1468,7 @@ def _overlay_screen_value(row: dict[str, Any], record: dict[str, Any]) -> None:
 def attach_sector_kpis(
     record: dict[str, Any] | None,
     *,
+    ticker: str | None = None,
     basket: str | None = None,
     cluster: str | None = None,
     tab: str | None = None,
@@ -1463,7 +1476,13 @@ def attach_sector_kpis(
 ) -> dict[str, Any]:
     """Copy the resolved group, memo lines, and EDGAR KPIs onto a screen record."""
     raw = dict(record or {})
-    resolution = resolve_kpi_group(basket=basket, cluster=cluster, tab=tab)
+    symbol = ticker or raw.get("ticker")
+    resolution = resolve_kpi_group(
+        ticker=str(symbol) if symbol else None,
+        basket=basket,
+        cluster=cluster,
+        tab=tab,
+    )
     spec = group_spec(resolution.group)
     items = classify_group_kpis(resolution.group)
     library = raw.get("edgar_library") if isinstance(raw.get("edgar_library"), dict) else None

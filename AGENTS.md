@@ -54,7 +54,7 @@ The owner pays per token. Keep it lean.
 | `config/sector_kpis.yaml` | Sector-specific KPIs and the tab/cluster → KPI-group map. |
 | `config/agent_models.yaml` | Per-agent model routing (enabled by `TRADINGAGENTS_AGENT_MODELS`). |
 | `tradingagents/research/numeric_screen.py` | Tier 0 code screen (no LLM). |
-| `tradingagents/research/tiers.py` | Tier 0 → Tier 1 (Flash triage) → Tier 2 (full pipeline, top 3 per tab). |
+| `tradingagents/research/tiers.py` | Tier 0 → Tier 1 (Flash red-flag filter) → Tier 2 (full pipeline, top 3 per tab). |
 | `tradingagents/research/universe.py` | Universe loading, tab → screen-sector mapping, royalty and lease rules. |
 | `tradingagents/research/sector_debt.py`, `sector_kpis.py` | Debt rules and sector KPI resolution. |
 | `tradingagents/research/flags.py` | Terminal mode, which agents run in which lane. |
@@ -109,6 +109,10 @@ Circuit breaker on repeated failures.
   - Financials and utilities always carry debt: no corporate leverage test.
   - Industrials, healthcare and staples normally carry debt. Some debt is
     good; excessive debt is not.
+  - `exchanges_data` (`SPGI`, `MCO`, `MSCI`, `FDS`, `ICE`, `CME`, `NDAQ`,
+    `HLI`): ND/EBITDA ≤3.0x passes; 3.0–3.5x is `review` only when lower
+    than the prior year; above 3.5x, or 3.0–3.5x rising/flat/no prior year,
+    fails.
 - **Debt quality:** ROIC minus after-tax cost of debt. Flags:
   debt-funded payouts (3 years), maturity wall, leverage creep, implausibly
   low implied rate, discontinued debt line.
@@ -172,8 +176,8 @@ Circuit breaker on repeated failures.
 - **Commodities and Real Estate:** 0 Tier 1 passers is suspect. Check that
   royalties are handled and that REITs are screened on FFO/AFFO.
 - **Allowlist added 2026-12-18:** TPL, WSM, BMI, USLM. GGG (small bank debt) and ERIE (financials) not needed.
-- **KPI groups to fix:** HLI resolves to `banks` (should be an asset-light
-  advisory group); ERIE resolves to `insurers`, but it earns a management
-  fee and takes no underwriting risk.
+- **KPI groups to fix:** HLI now resolves to `exchanges_data` (corporate
+  ROIC / FCF / debt, not bank ROTCE). ERIE resolves to `insurers`, but it
+  earns a management fee and takes no underwriting risk.
 - **Clusters to split:** storage (WDC, STX, SNDK, P) is currently mapped to
   `semis`; give it its own cluster.

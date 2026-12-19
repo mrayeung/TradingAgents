@@ -223,6 +223,7 @@ def _attach_universe_kpis(record: dict[str, Any]) -> dict[str, Any]:
     meta = _universe_index().get(ticker)
     attached = attach_sector_kpis(
         record,
+        ticker=ticker,
         basket=meta.basket if meta else None,
         cluster=meta.cluster if meta else None,
         tab=meta.tab if meta else None,
