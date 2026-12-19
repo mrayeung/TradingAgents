@@ -26,10 +26,12 @@ Run daily (or let ``ensure_routing`` refresh a stale file at startup)::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import math
 import os
+import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
@@ -363,12 +365,44 @@ def load_routing(path: str | os.PathLike | None = None) -> dict[str, Any]:
 
 
 def save_routing(data: Mapping[str, Any], path: str | os.PathLike | None = None) -> Path:
+    """Write atomically through a uniquely named temp file.
+
+    A fixed temp name let parallel runs clobber each other's temp file, so one
+    writer's rename failed mid-run (seen on the 2026-12-18 Tier 2 trial).
+    """
     p = routing_path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2))
-    tmp.replace(p)
+    fd, tmp = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".tmp", dir=p.parent)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(data, fh, indent=2)
+        os.replace(tmp, p)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
     return p
+
+
+@contextlib.contextmanager
+def _routing_lock(path: Path):
+    """Exclusive lock around read-refresh-write so parallel runs don't race.
+
+    POSIX only (Mac mini, Linux, GitHub Actions); elsewhere it is a no-op and
+    the atomic write still prevents a corrupt file.
+    """
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - Windows
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".lock"), "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
 
 
 def is_stale(data: Mapping[str, Any], max_age_hours: float = 24.0) -> bool:
@@ -405,29 +439,43 @@ def ensure_routing(
     """
     policy = policy or RoutingPolicy()
     models = list(dict.fromkeys(m.split(":", 1)[0] for m in models if m))
+
+    def due_models(data: Mapping[str, Any]) -> list[str]:
+        entries = data.get("models", {})
+        return [
+            m
+            for m in models
+            if m not in entries
+            or is_stale(entries[m] if entries[m].get("generated_at") else data, policy.max_age_hours)
+        ]
+
     current = load_routing(path)
-    entries = current.get("models", {})
-    due = [
-        m
-        for m in models
-        if m not in entries
-        or is_stale(entries[m] if entries[m].get("generated_at") else current, policy.max_age_hours)
-    ]
-    if not due:
+    if not due_models(current):  # fast path: no lock needed
         return current
-    if fetch is None:
-        key = os.environ.get("OPENROUTER_API_KEY")
-        if not key:
-            logger.warning("OPENROUTER_API_KEY not set; keeping existing OpenRouter routing")
-            return current
-        fetch = http_fetcher(key)
+    p = routing_path(path)
     try:
-        fresh = refresh_routing(due, fetch, policy, previous=current)
-    except Exception as exc:
-        logger.warning("OpenRouter routing refresh failed: %s", exc)
-        return current
-    save_routing(fresh, path)
-    return fresh
+        with _routing_lock(p):
+            # Re-read inside the lock: another run may have refreshed already.
+            current = load_routing(path)
+            due = due_models(current)
+            if not due:
+                return current
+            if fetch is None:
+                key = os.environ.get("OPENROUTER_API_KEY")
+                if not key:
+                    logger.warning("OPENROUTER_API_KEY not set; keeping existing OpenRouter routing")
+                    return current
+                fetch = http_fetcher(key)
+            try:
+                fresh = refresh_routing(due, fetch, policy, previous=current)
+            except Exception as exc:
+                logger.warning("OpenRouter routing refresh failed: %s", exc)
+                return current
+            save_routing(fresh, path)
+            return fresh
+    except OSError as exc:  # lock or write failed: never fail the agent over routing
+        logger.warning("OpenRouter routing cache write failed: %s", exc)
+        return load_routing(path) or current
 
 
 def configured_models(config: Mapping[str, Any]) -> list[str]:
