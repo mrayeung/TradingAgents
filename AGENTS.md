@@ -177,3 +177,7 @@ Circuit breaker on repeated failures.
   fee and takes no underwriting risk.
 - **Clusters to split:** storage (WDC, STX, SNDK, P) is currently mapped to
   `semis`; give it its own cluster.
+- **Valuation v2 (next):** follow `docs/VALUATION_V2_SPEC.md`. Phase 1 covers
+  DCF frameworks only, behind the `valuation_v2` flag (default off), piloted
+  on one stock per sector. Banks, insurers, REITs and utilities keep v1
+  until phase 2.
