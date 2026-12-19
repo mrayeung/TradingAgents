@@ -1516,6 +1516,7 @@ def attach_sector_kpis(
     valuation = run_group_valuation(
         {
             **raw,
+            "ticker": raw.get("ticker") or symbol,
             "kpi_group": resolution.group,
             "valuation_model": spec["valuation_model"],
         }
@@ -1893,6 +1894,16 @@ def run_group_valuation(record: dict[str, Any] | None) -> dict[str, Any]:
                 f"- wacc={scenario['wacc']:.0%} value={scenario['value']:.4g} "
                 f"on fcf={fcf:.4g}"
             )
+    if framework in _DCF_FRAMEWORKS:
+        from tradingagents.research.valuation_v2 import format_text, run_for_record
+
+        v2 = run_for_record(record, framework, group)  # None unless the v2 flag covers this ticker
+        if v2 is not None:
+            outputs["valuation_v2"] = v2
+            if v2.get("status") == "valued":
+                lines.append(format_text(v2))
+            else:
+                lines.append(f"Valuation v2 (Phase 1a) not applied: {v2.get('reason')}.")
     warning = record.get("market_cap_warning")
     if warning:
         lines.append(str(warning))
