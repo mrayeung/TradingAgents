@@ -67,13 +67,19 @@ The owner pays per token. Keep it lean.
 
 Set by `TERMINAL_MODE` (`research` is the default; `trading_desk` alias `desk`).
 
-- **Research** (nightly at 00:30 PT, concurrency 8). Analyst pod:
+- **Research** (weekly Sunday 18:00 PT, concurrency 8). Analyst pod:
   fundamentals, valuation, news → bull/bear → research manager → portfolio
-  manager as batch ranker. Trader and risk debators are **off**.
-- **Trading desk** (05:30 and 12:30 PT, on the Mac mini for now). Adds
-  market analyst, market technician, trader, three risk debators, and the
-  portfolio manager. Turning desk agents on without opting in raises
-  `TradingDeskOptInError`.
+  manager as batch ranker. Trader and risk debators are **off**. The former
+  nightly 00:30 PT clock stays in config as `research_nightly` with
+  `enabled: false`. Daily Tier 0 is the code screen only (no LLM). Mid-week
+  Tier 2 runs only for tickers with a new 10-K/10-Q, a ≥10% weekly price
+  drop, or a Basket 2 catalyst within 7 days.
+- **Trading desk** (weekly Monday 05:30 PT, plus on-demand, on the Mac mini
+  for now). Adds market analyst, market technician, trader, three risk
+  debators, and the portfolio manager. Turning desk agents on without
+  opting in raises `TradingDeskOptInError`. The former daily 05:30 and
+  12:30 PT clocks stay in config as `trading_desk_twice_daily` with
+  `enabled: false`.
 
 ## Models (OpenRouter, Zero Data Retention required)
 

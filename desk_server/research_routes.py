@@ -19,8 +19,11 @@ from tradingagents.research.flags import terminal_mode
 from tradingagents.research.pipeline import run_research_batch
 from tradingagents.research.schedules import (
     due_schedules,
+    run_daily_tier0,
+    run_midweek_tier2_schedule,
     run_quarterly,
     run_weekly,
+    run_weekly_research,
     schedule_definitions,
 )
 from tradingagents.research.thesis import ThesisBook
@@ -80,6 +83,36 @@ class _QuarterlyBody(BaseModel):
     existing_candidates: list[str] = Field(default_factory=list)
     baskets: dict[str, str] = Field(default_factory=dict)
     as_of: str | None = None
+
+
+class _Tier0Body(BaseModel):
+    tickers: list[str] = Field(default_factory=list)
+    metrics: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    baskets: dict[str, str] = Field(default_factory=dict)
+    as_of: str | None = None
+
+
+class _ResearchWeeklyBody(BaseModel):
+    tickers: list[str]
+    metrics: dict[str, dict[str, Any]]
+    baskets: dict[str, str] = Field(default_factory=dict)
+    as_of: str | None = None
+    catalysts: list[dict[str, Any]] = Field(default_factory=list)
+    prior: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
+class _MidweekBody(BaseModel):
+    tickers: list[str]
+    as_of: str
+    filings: dict[str, Any] = Field(default_factory=dict)
+    prior_filings: dict[str, Any] = Field(default_factory=dict)
+    last_run: str | None = None
+    prices: dict[str, float] = Field(default_factory=dict)
+    prior_week_prices: dict[str, float] = Field(default_factory=dict)
+    baskets: dict[str, str] = Field(default_factory=dict)
+    statuses: dict[str, str] = Field(default_factory=dict)
+    metrics: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    catalysts: list[dict[str, Any]] = Field(default_factory=list)
 
 
 def _provider_from(metrics: dict[str, dict[str, Any]]):
@@ -170,6 +203,70 @@ def research_handoff(body: _HandoffBody) -> dict:
         catalysts=body.catalysts,
         user_approved=body.user_approved,
         send=body.send,
+        config=get_config(),
+    )
+
+
+@router.post("/research/schedules/tier0")
+def research_tier0(body: _Tier0Body) -> dict:
+    """Daily Tier 0 numeric screen. No LLM."""
+    if not body.metrics:
+        raise HTTPException(status_code=400, detail="metrics are required")
+    result = run_daily_tier0(
+        body.tickers or None,
+        _provider_from(body.metrics),
+        baskets=body.baskets,
+        config=get_config(),
+        as_of=body.as_of,
+    )
+    screen = result["screen"]
+    return {
+        "schedule": result["schedule"],
+        "as_of": result["as_of"],
+        "use_llm": False,
+        "llm_calls": 0,
+        "passed": [row.ticker for row in screen.passed],
+        "rejected": [row.ticker for row in screen.rejected],
+    }
+
+
+@router.post("/research/schedules/research-weekly")
+def research_weekly_full(body: _ResearchWeeklyBody) -> dict:
+    """Sunday full Tier 0 → 1 → 2. Flash memos run only when the caller asks."""
+    if not body.metrics:
+        raise HTTPException(status_code=400, detail="metrics are required")
+    result = run_weekly_research(
+        body.tickers,
+        _provider_from(body.metrics),
+        config=get_config(),
+        as_of=body.as_of,
+        catalysts=body.catalysts,
+        prior=body.prior,
+    )
+    return {
+        "schedule": result["schedule"],
+        "tier0": result["tier0"],
+        "tier1": {"llm_calls": result["tier1"]["llm_calls"], "model": result["tier1"]["model"]},
+        "tier2": result["tier2"],
+        "llm_calls": result["llm_calls"],
+    }
+
+
+@router.post("/research/schedules/midweek-tier2")
+def research_midweek_tier2(body: _MidweekBody) -> dict:
+    """Mid-week Tier 2 for triggered tickers only. Zero LLM calls when none fire."""
+    return run_midweek_tier2_schedule(
+        body.tickers,
+        as_of=body.as_of,
+        filings=body.filings,
+        prior_filings=body.prior_filings,
+        last_run=body.last_run,
+        prices=body.prices,
+        prior_week_prices=body.prior_week_prices,
+        baskets=body.baskets,
+        statuses=body.statuses,
+        metrics=body.metrics,
+        catalysts=body.catalysts,
         config=get_config(),
     )
 

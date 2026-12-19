@@ -8,6 +8,16 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ## [Unreleased]
 
+### Changed
+
+- **Research and desk clocks.** Full Tier 0 → 1 → 2 research runs weekly
+  on Sunday 18:00 PT. Tier 0 is a daily no-LLM code screen. Mid-week
+  Tier 2 runs only for a new 10-K/10-Q, a ≥10% weekly price drop, or a
+  Basket 2 catalyst within 7 days, and makes no LLM call when nothing
+  triggers. The desk lane is weekly Monday 05:30 PT plus on-demand. The
+  former nightly 00:30 PT research clock and the daily 05:30 / 12:30 PT
+  desk clocks stay in config with `enabled: false`.
+
 ### Fixed
 
 - **Royalty capex and PCAR captive debt.** Royalty and streaming clusters
