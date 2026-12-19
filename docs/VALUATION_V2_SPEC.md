@@ -42,6 +42,11 @@ The 2026-12-18 research trial gave 0 Buy and showed quality compounders as
   - **Managed care** (UNH, ELV, CI, HUM, CVS, CNC, MOH): cash swings with
     claim reserves and statutory capital, so these behave like insurers.
     Phase 2 will use the insurer method.
+  - **Digital lenders** (SOFI, NU, AFRM): their "Fintech" cluster currently
+    resolves to `payments` (baseline DCF), but loans are their inventory.
+    Keep them on v1, and in phase 2 move them to the bank method (justified
+    P/TBV, like SEZL already is). Fixing the cluster changes screen
+    outcomes, so it needs its own PR with a diff vs `main`.
   - **ETFs** are never routed to any DCF. They aren't in the screen
     universe; keep it that way.
 - **Phase 2 (later, separate PRs), the non-DCF engines:**
@@ -60,6 +65,11 @@ The 2026-12-18 research trial gave 0 Buy and showed quality compounders as
   - **Alternative managers** (BX, KKR, APO, OWL) are already on "fee-related
     earnings × multiple + carry at a discount". Phase 2 only makes those
     multiples explicit and config-driven (FRE high, realized carry low).
+  - **Mortgage REITs** (NLY) sit in `reits` (NAV/AFFO), but they're
+    leveraged bond books. Value them on P/BV against their own history and
+    peers instead.
+  - **Integrated oil majors** (XOM, CVX) stay on NAV at strip prices; add a
+    through-cycle FCF cross-check.
   - **Semis:** split the `semis` group. Cyclical, memory and IDM (MU, TXN,
     INTC, SNDK, plus storage WDC, STX, P) stay through-cycle. Structural
     growth (NVDA, AVGO, ARM) uses the standard fade, watching TV as a share
@@ -96,7 +106,9 @@ runs with the flag on for the pilot tickers only. Disable, don't delete, v1.
   Exclude restricted cash, clearing-house margin and default-fund deposits,
   customer funds, and statutory or regulatory capital. Exchanges (CME, ICE,
   NDAQ) carry large clearing balances on the balance sheet that shareholders
-  can't withdraw. Use only the unrestricted cash tags; if they're missing,
+  can't withdraw. The same applies to payments settlement cash (PYPL, V, MA),
+  brokers' customer cash (HOOD, COIN, SCHW), and stablecoin reserves (CRCL).
+  None of that is the company's cash. Use only the unrestricted cash tags; if they're missing,
   use cash minus restricted cash, and flag `cash_basis_assumed`.
   Per share = equity ÷ current diluted shares (the multi-class sum from PR #11).
 - **Leases:** FCFF stays after rent; operating leases are *not* added to debt
