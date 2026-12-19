@@ -228,6 +228,9 @@ def test_flag_on_adds_v2_block_to_valuation_stage(monkeypatch):
     import tradingagents.dataflows.sec_companyfacts as sec
 
     monkeypatch.setattr(sec, "fetch_companyfacts", lambda ticker: _payload())
+    import tradingagents.dataflows.share_basis as sb
+
+    monkeypatch.setattr(sb, "fetch_split_history", lambda ticker: [])
     record = {
         "ticker": "TEST",
         "kpi_group": "staples",
@@ -301,3 +304,48 @@ def test_operating_leases_excluded_from_debt():
     inp = v2.inputs_from_record(record, _payload(), 0.045)
     assert inp.debt == 0.0
     assert "operating_leases_excluded_from_debt" in inp.notes
+
+
+# ── 1a.2 fixes (rerun 2026-12-19) ────────────────────────────────────────────
+
+
+def test_margin_expansion_is_not_extrapolated():
+    """FCFF tripled on flat revenue: g1 follows revenue, not FCFF."""
+    rev = {str(2020 + i): 1000.0 * 1.05**i for i in range(6)}
+    fcff = {str(2020 + i): 50.0 * 1.25**i for i in range(6)}
+    g, basis = v2.baseline_growth(make(revenue=rev, fcff=fcff), False, v2.Policy())
+    assert g == pytest.approx(0.05) and "revenue/share" in basis
+
+
+def _share_payload(shares_by_year, filed_year_offset=1):
+    from tradingagents.dataflows import sec_companyfacts as sec
+
+    def fact(vals, unit):
+        return {
+            "units": {
+                unit: [
+                    {"start": f"{y}-01-01", "end": f"{y}-12-31", "val": v, "form": "10-K",
+                     "fp": "FY", "fy": y, "filed": f"{y + filed_year_offset}-02-15"}
+                    for y, v in vals.items()
+                ]
+            }
+        }
+
+    years = sorted(shares_by_year)
+    return {
+        "facts": {
+            "us-gaap": {
+                sec._REVENUE[0]: fact(dict.fromkeys(years, 1000.0), "USD"),
+                sec._DILUTED_SHARES[0]: fact(shares_by_year, "shares"),
+            }
+        }
+    }
+
+
+def test_split_adjusts_share_history():
+    # 10-for-1 split on 2024-06-01; FY2021-2022 counts were filed before it.
+    payload = _share_payload({2021: 10.0, 2022: 10.0, 2023: 10.0, 2024: 100.0})
+    hist = v2.history_from_companyfacts(payload, [("2024-06-01", 10.0)])
+    assert hist["shares"]["2021"] == pytest.approx(100.0)
+    assert hist["shares"]["2023"] == pytest.approx(100.0)  # filed Feb 2024, pre-split
+    assert hist["shares"]["2024"] == pytest.approx(100.0)
