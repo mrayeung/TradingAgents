@@ -47,6 +47,10 @@ The 2026-12-18 research trial gave 0 Buy and showed quality compounders as
     Keep them on v1, and in phase 2 move them to the bank method (justified
     P/TBV, like SEZL already is). Fixing the cluster changes screen
     outcomes, so it needs its own PR with a diff vs `main`.
+  - **Neoclouds** (CRWV, NBIS, IREN; Basket 2) currently resolve to `semis`
+    (through-cycle DCF). With heavy leverage, GPU obsolescence and negative
+    FCF, a DCF means nothing here. Keep them on v1; in phase 2, value them on
+    EV to contracted backlog/ARR, alongside early SaaS on EV/gross profit.
   - **ETFs** are never routed to any DCF. They aren't in the screen
     universe; keep it that way.
 - **Phase 2 (later, separate PRs), the non-DCF engines:**
@@ -275,6 +279,14 @@ v1.
   higher margins now (data centers, grid). Report the through-cycle and
   standard-fade values side by side for both, so the owner can decide which
   path industrial compounders take.
+- **The `industrials` through-cycle question** covers more than EME and
+  FIX. VRT (AI power) and the aggregates names (MLM, VMC, USLM, which have
+  local quarry monopolies) sit there too. If the owner picks the standard
+  fade for EME and FIX, apply the same decision to these in the same
+  follow-up.
+- **Hyperscalers** (MSFT, GOOGL, META, AMZN; not in the pilot) have the
+  same trap as midstream: AI capex counted as total capex crushes FCFF0. If
+  they're added later, report capex/CFO and TV % of EV next to the value.
 - **WMB:** FCFF deducts total capex, including growth pipeline capex, so
   midstream can look expensive. Mark that in the pilot notes. It isn't an
   engine bug; maintenance-vs-growth capex can come in phase 2.
