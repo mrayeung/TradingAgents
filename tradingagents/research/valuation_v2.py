@@ -48,7 +48,7 @@ THROUGH_CYCLE = frozenset({"through_cycle_dcf"})
 # Groups that use a DCF framework today but stay on v1 in Phase 1.
 EXCLUDED_GROUPS = frozenset({"pharma_large", "biotech_basket2", "managed_care", "midstream"})
 # Groups on a through-cycle framework that v2 values with the standard fade.
-# Owner decision after the 2026-12-18 pilot (EME/FIX): industrial compounders
+# Recommended after the 2026-12-18 pilot (EME/FIX), pending owner sign-off: industrial compounders
 # have structurally higher margins; mid-cycle averaging undervalued them.
 STANDARD_FADE_GROUPS = frozenset({"industrials"})
 # Digital lenders (loans are inventory) and neoclouds (negative FCF, leverage).
