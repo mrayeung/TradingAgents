@@ -785,3 +785,39 @@ class TestExchangesDataScreen:
         assert any("roic" in reason for reason in spgi.reasons)
         assert any("net_debt_to_ebitda" in reason for reason in spgi.reasons)
         assert not any("rotce" in reason for reason in spgi.reasons)
+
+    def test_exchanges_data_deleveraging_band(self):
+        def screen(nd, prior):
+            payload = _corporate_quality(net_debt_to_ebitda=nd)
+            if prior is not None:
+                payload["prior_net_debt_to_ebitda"] = prior
+            result = run_numeric_screen(
+                ["MSCI"],
+                lambda ticker: payload,
+                config=_cfg(),
+                as_of="2026-12-18",
+            )
+            return result.all_rows()[0]
+
+        under = screen(3.0, 3.4)
+        assert under.outcome == "pass"
+        assert not any("net_debt_to_ebitda" in reason for reason in under.reasons)
+
+        declining = screen(3.27, 3.60)
+        assert declining.outcome == "review"
+        assert any(reason.startswith("review net_debt_to_ebitda") for reason in declining.reasons)
+
+        rising = screen(3.27, 3.10)
+        assert rising.outcome == "fail"
+        assert any("net_debt_to_ebitda" in reason for reason in rising.reasons)
+        assert not any(reason.startswith("review ") for reason in rising.reasons)
+
+        missing_prior = screen(3.27, None)
+        assert missing_prior.outcome == "fail"
+
+        flat = screen(3.27, 3.27)
+        assert flat.outcome == "fail"
+
+        above_band = screen(3.60, 4.10)
+        assert above_band.outcome == "fail"
+        assert any("above max 3.5000" in reason for reason in above_band.reasons)

@@ -109,6 +109,10 @@ Circuit breaker on repeated failures.
   - Financials and utilities always carry debt: no corporate leverage test.
   - Industrials, healthcare and staples normally carry debt. Some debt is
     good; excessive debt is not.
+  - `exchanges_data` (`SPGI`, `MCO`, `MSCI`, `FDS`, `ICE`, `CME`, `NDAQ`,
+    `HLI`): ND/EBITDA ≤3.0x passes; 3.0–3.5x is `review` only when lower
+    than the prior year; above 3.5x, or 3.0–3.5x rising/flat/no prior year,
+    fails.
 - **Debt quality:** ROIC minus after-tax cost of debt. Flags:
   debt-funded payouts (3 years), maturity wall, leverage creep, implausibly
   low implied rate, discontinued debt line.

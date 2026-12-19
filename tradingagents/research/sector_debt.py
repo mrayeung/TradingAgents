@@ -282,6 +282,7 @@ def classify_debt_policy(
             "debt_check": True,
             "zero_debt_allowed": False,
             "max_nd_ebitda": float(exchanges.get("max_nd_ebitda", 3.0)),
+            "review_max_nd_ebitda": float(exchanges.get("review_max_nd_ebitda", 3.5)),
             "interest_coverage": False,
         }
 
@@ -579,6 +580,33 @@ def _drop_leverage(reasons: list[str]) -> list[str]:
             continue
         kept.append(reason)
     return kept
+
+
+def _exchanges_data_leverage_reason(raw: dict[str, Any], policy: dict[str, Any]) -> str | None:
+    """ND/EBITDA band for exchanges and data names.
+
+    ``<= 3.0x`` passes. ``3.0x < ratio <= 3.5x`` is ``review`` only when the
+    ratio is lower than the prior year. Above 3.5x, or inside the band and
+    rising / flat / missing a prior year, is a fail.
+    """
+    cap = float(policy.get("max_nd_ebitda", 3.0))
+    review_cap = float(policy.get("review_max_nd_ebitda", 3.5))
+    ratio = _num(raw.get("net_debt_to_ebitda"))
+    if ratio is None:
+        if _missing_debt(raw):
+            return "missing total_debt"
+        return "missing net_debt_to_ebitda"
+    if ratio <= cap + 1e-12:
+        return None
+    prior = _num(raw.get("prior_net_debt_to_ebitda"))
+    if ratio <= review_cap + 1e-12 and prior is not None and ratio < prior - 1e-12:
+        return (
+            f"review net_debt_to_ebitda {ratio:.4f} above {cap:.4f} "
+            f"and at most {review_cap:.4f} while declining from {prior:.4f}"
+        )
+    if ratio > review_cap + 1e-12:
+        return f"net_debt_to_ebitda {ratio:.4f} above max {review_cap:.4f}"
+    return f"net_debt_to_ebitda {ratio:.4f} above max {cap:.4f}"
 
 
 def _leverage_reason(raw: dict[str, Any], cap: float, *, captive: bool) -> str | None:
@@ -987,7 +1015,10 @@ def enforce_sector_debt(
         cap = float(policy["max_nd_ebitda"])
         if kind == "healthcare" and raw.get("major_ma") and raw.get("leverage_declining"):
             cap = float(rules.get("healthcare_ma_max_nd_ebitda", 3.5))
-        leverage = _leverage_reason(raw, cap, captive=bool(policy.get("captive_finance")))
+        if kind == "exchanges_data":
+            leverage = _exchanges_data_leverage_reason(raw, policy)
+        else:
+            leverage = _leverage_reason(raw, cap, captive=bool(policy.get("captive_finance")))
         updated = _drop_leverage(updated)
         skip_missing = leverage == "missing total_debt" and (allowlist or policy.get("zero_debt_allowed"))
         if leverage and not skip_missing:

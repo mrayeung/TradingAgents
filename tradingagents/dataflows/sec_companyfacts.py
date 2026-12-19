@@ -2202,7 +2202,62 @@ def parse_companyfacts(
         "period_ends": period_ends,
         "edgar_library": edgar_library,
     }
-    return apply_debt_policy(record, as_of)
+    record = apply_debt_policy(record, as_of)
+    record["prior_net_debt_to_ebitda"] = _prior_net_debt_to_ebitda(gaap, money, record)
+    return record
+
+
+def _point_before(points: list[tuple[str, float]], current_end: str | None) -> tuple[str, float] | None:
+    if not current_end:
+        return points[-2] if len(points) >= 2 else None
+    prior = [point for point in points if point[0] < current_end]
+    return prior[-1] if prior else None
+
+
+def _prior_net_debt_to_ebitda(gaap: dict, money: str, record: dict[str, Any]) -> float | None:
+    """Prior fiscal year's ND/EBITDA from the same filing, or None if incomplete."""
+    ends = record.get("period_ends") if isinstance(record.get("period_ends"), dict) else {}
+    current_end = str(ends.get("net_debt_to_ebitda") or ends.get("ebitda") or ends.get("cash") or "")[:10] or None
+    debt_points = _annual_points(
+        gaap,
+        (
+            "DebtLongtermAndShorttermCombinedAmount",
+            "LongTermDebtAndCapitalLeaseObligations",
+            "LongTermDebtNoncurrent",
+            "LongTermDebt",
+        ),
+        unit=money,
+        flow=False,
+    )
+    cash_points = _annual_points(gaap, _CASH, unit=money, flow=False)
+    oi_points = _annual_points(gaap, _OP_INCOME, unit=money, flow=True)
+    da_points = _annual_points(gaap, _DA, unit=money, flow=True)
+    prior_debt = record.get("prior_total_debt")
+    if not isinstance(prior_debt, (int, float)) or isinstance(prior_debt, bool):
+        found = _point_before(debt_points, current_end)
+        prior_debt = found[1] if found else None
+        prior_debt_end = found[0] if found else None
+    else:
+        prior_debt = float(prior_debt)
+        found = _point_before(debt_points, current_end)
+        prior_debt_end = found[0] if found else None
+    prior_cash_point = _point_before(cash_points, current_end)
+    prior_oi = _point_before(oi_points, current_end)
+    if prior_debt is None or prior_oi is None:
+        return None
+    da_by_end = dict(da_points)
+    prior_da = da_by_end.get(prior_oi[0])
+    if prior_da is None:
+        prior_da_point = _point_before(da_points, current_end)
+        prior_da = prior_da_point[1] if prior_da_point else None
+    if prior_da is None:
+        return None
+    ebitda = float(prior_oi[1]) + abs(float(prior_da))
+    if not ebitda:
+        return None
+    cash = float(prior_cash_point[1]) if prior_cash_point else 0.0
+    _ = prior_debt_end
+    return (float(prior_debt) - cash) / ebitda
 
 
 def fetch_companyfacts(ticker: str) -> dict:

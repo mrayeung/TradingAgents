@@ -111,6 +111,8 @@ exchanges_data:
   tickers: [SPGI, MCO, MSCI, FDS, ICE, CME, NDAQ, HLI]
   debt_required: true
   max_nd_ebitda: 3.0
+  # 3.0x–3.5x is review only when ND/EBITDA is lower than the prior year.
+  review_max_nd_ebitda: 3.5
 
 financials:
   corporate_leverage: false
