@@ -51,6 +51,12 @@ The 2026-12-18 research trial gave 0 Buy and showed quality compounders as
     (through-cycle DCF). With heavy leverage, GPU obsolescence and negative
     FCF, a DCF means nothing here. Keep them on v1; in phase 2, value them on
     EV to contracted backlog/ARR, alongside early SaaS on EV/gross profit.
+  - **Captive-finance companies** (everything on `captive_finance_tickers`,
+    e.g. CAT, PCAR, and DE when covered): their consolidated debt mostly
+    funds customer loans and leases. Subtracting it in the EV bridge would
+    count the finance arm's debt against the industrial business and crush
+    fair value. Keep them on v1. In phase 2, bridge only industrial-segment
+    debt and add the finance arm at about 1.0x its book equity.
   - **ETFs** are never routed to any DCF. They aren't in the screen
     universe; keep it that way.
 - **Phase 2 (later, separate PRs), the non-DCF engines:**
@@ -106,7 +112,8 @@ runs with the flag on for the pilot tickers only. Disable, don't delete, v1.
 - **Working capital:** FCFF uses CFO, so changes in working capital stay in.
   Don't zero out cash that working capital generates: negative-working-capital
   growers (COST, MCD) really do collect before they pay. For retail and
-  discretionary groups, and for hardware (product-cycle inventory), use the
+  discretionary groups, for hardware (product-cycle inventory), and for
+  aerospace and defense (progress payments, milestone billing), use the
   3-year average change in working capital so that one inventory swing
   doesn't drive the value. SaaS deferred revenue stays in as is; the 20% cap
   on g1 keeps it grounded.
@@ -121,6 +128,9 @@ runs with the flag on for the pilot tickers only. Disable, don't delete, v1.
   None of that is the company's cash. Use only the unrestricted cash tags; if they're missing,
   use cash minus restricted cash, and flag `cash_basis_assumed`.
   Per share = equity ÷ current diluted shares (the multi-class sum from PR #11).
+- **Spectrum and licence purchases** (telecom) are lumpy investments, not
+  recurring capex. Leave them out of FCFF0. Phase 2 can amortize them over
+  the explicit years.
 - **Leases:** FCFF stays after rent; operating leases are *not* added to debt
   (no double count). Lease-adjusted groups keep their current lease rule for
   the *screen* only.
