@@ -20,6 +20,7 @@ MAX_TOOL_CALLS = 10
 NEWS_MAX_TOOL_CALLS = 15
 MAX_IDENTICAL_TOOL_CALLS = 3
 VALUATION_TIMEOUT_S = 300
+RESEARCH_MANAGER_TIMEOUT_S = 300
 DEFAULT_TIMEOUT_S = 180
 
 _NEWS_QUERY_TOOLS = frozenset({
@@ -124,11 +125,13 @@ class AgentBudget:
 
 
 def timeout_for_agent(name: str, guards: dict | None = None) -> float:
-    """Valuation Analyst runs to 300s. Every other agent keeps the shared timeout."""
+    """Valuation Analyst and Research Manager run to 300s. Every other agent keeps the shared timeout."""
     guards = guards or {}
     label = str(name or "").strip().lower().replace(" ", "_")
     if label in {"valuation", "valuation_analyst"}:
         return float(guards.get("valuation_timeout_s", VALUATION_TIMEOUT_S))
+    if label in {"research_manager"}:
+        return float(guards.get("research_manager_timeout_s", RESEARCH_MANAGER_TIMEOUT_S))
     return float(guards.get("timeout_s", DEFAULT_TIMEOUT_S))
 
 

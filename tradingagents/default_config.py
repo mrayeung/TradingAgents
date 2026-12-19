@@ -350,6 +350,7 @@ DEFAULT_CONFIG = _apply_env_overrides({
         "max_identical_tool_calls": 3,
         "timeout_s": 180,
         "valuation_timeout_s": 300,
+        "research_manager_timeout_s": 300,
         "cost_budget_usd": 2.0,
         # Reservation for an attempt that returns no usage payload. A successful
         # response uses usage.cost, or tokens times the pinned model price.

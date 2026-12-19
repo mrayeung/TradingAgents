@@ -1,4 +1,4 @@
-"""Split-adjusted shares, latest close, News Analyst cap/dedupe, valuation timeout."""
+"""Split-adjusted shares, latest close, News Analyst cap/dedupe, agent timeouts."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from tradingagents.dataflows.share_basis import (
     latest_cover_shares,
     market_cap_mismatch,
 )
+from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.graph.conditional_logic import ConditionalLogic
 from tradingagents.runtime.guardrails import (
     NEWS_MAX_TOOL_CALLS,
@@ -334,3 +335,29 @@ def test_valuation_analyst_timeout_is_300s_and_others_stay_180s():
         {"agent_guardrails": {"timeout_s": 180, "valuation_timeout_s": 300}},
     )
     assert override.timeout_s == 300
+
+
+@pytest.mark.unit
+def test_research_manager_timeout_is_300s_and_valuation_stays_300s():
+    assert timeout_for_agent("research_manager") == 300
+    assert timeout_for_agent("Research Manager") == 300
+    assert timeout_for_agent("valuation") == 300
+    assert timeout_for_agent("Valuation Analyst") == 300
+    assert timeout_for_agent("valuation_analyst") == 300
+    assert timeout_for_agent("news") == 180
+    assert timeout_for_agent("fundamentals") == 180
+    budget = activate_agent_budget("research_manager", {"agent_guardrails": {"timeout_s": 180}})
+    assert budget.timeout_s == 300
+    valuation = activate_agent_budget("valuation", {"agent_guardrails": {"timeout_s": 180}})
+    assert valuation.timeout_s == 300
+    other = activate_agent_budget("news", {"agent_guardrails": {"timeout_s": 180}})
+    assert other.timeout_s == 180
+    override = activate_agent_budget(
+        "Research Manager",
+        {"agent_guardrails": {"timeout_s": 180, "research_manager_timeout_s": 300}},
+    )
+    assert override.timeout_s == 300
+    guards = DEFAULT_CONFIG["agent_guardrails"]
+    assert guards["research_manager_timeout_s"] == 300
+    assert guards["valuation_timeout_s"] == 300
+    assert guards["timeout_s"] == 180
