@@ -34,6 +34,21 @@ The 2026-12-18 research trial gave 0 Buy and showed quality compounders as
 | **1b** | Measured beta, 5-year ROIC-persistence buckets, value-driver TV, reverse DCF, historical P/FCF band and blend, bounded AI schema, working-capital smoothing, serial-acquirer and spectrum adjustments, unrestricted-cash tags | Later |
 | **2** | Non-DCF engines and sub-sector splits listed below | Later |
 
+### Phase 1a.1 fixes (after the 2026-12-18 pilot)
+
+- Operating leases are removed from debt in the bridge when the screen
+  included them (WSM showed −$437M "net debt" that was 100% leases).
+- Growth is measured per share (strips stock-funded deals: SPGI/IHS Markit,
+  INTU/Credit Karma) over 3 and 5 years; when the windows differ by >5pp,
+  the lower is used (pandemic peaks, inflation-era pricing).
+- Midstream (`dcf_distributable`) stays on v1 until 1b splits maintenance
+  from growth capex (WMB came out at $7 vs $72).
+- **Recommended, pending owner sign-off:** the `industrials` group uses the standard fade in v2,
+  not through-cycle. Pilot: EME −0.4% MoS standard vs −47% through-cycle;
+  FIX still Avoid either way. Covers EME, FIX, GGG, VRT, aggregates and
+  industrial gases. Through-cycle stays for semis, refiners, oilfield
+  services, airlines and other true cyclicals.
+
 ### Phase 1a: how to run the pilot
 
 Set `TRADINGAGENTS_VALUATION_V2=EME,INTU,MTD,COKE,WSM,WMB,SPGI,FIX` (or
