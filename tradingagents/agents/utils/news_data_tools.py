@@ -4,6 +4,7 @@ from langchain_core.tools import tool
 
 from tradingagents.dataflows.interface import route_to_vendor
 from tradingagents.dataflows.sec_edgar import SECEdgarUnavailableError
+from tradingagents.runtime.guardrails import cached_news_query
 
 
 @tool
@@ -22,7 +23,11 @@ def get_news(
     Returns:
         str: A formatted string containing news data
     """
-    return route_to_vendor("get_news", ticker, start_date, end_date)
+    return cached_news_query(
+        "get_news",
+        {"ticker": ticker, "start_date": start_date, "end_date": end_date},
+        lambda: route_to_vendor("get_news", ticker, start_date, end_date),
+    )
 
 @tool
 def get_global_news(
@@ -44,7 +49,11 @@ def get_global_news(
     Returns:
         str: A formatted string containing global news data
     """
-    return route_to_vendor("get_global_news", curr_date, look_back_days, limit)
+    return cached_news_query(
+        "get_global_news",
+        {"curr_date": curr_date, "look_back_days": look_back_days, "limit": limit},
+        lambda: route_to_vendor("get_global_news", curr_date, look_back_days, limit),
+    )
 
 @tool
 def get_insider_transactions(

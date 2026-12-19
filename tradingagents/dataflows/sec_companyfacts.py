@@ -582,6 +582,55 @@ def _annual_points(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool) 
     return _winning_points(gaap, tags, unit=unit, flow=flow)
 
 
+def _filed_by_end(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool) -> dict[str, str]:
+    """Latest filed date for each annual period end on the winning tag."""
+    tag, _points = annual_series(gaap, tags, unit=unit, flow=flow)
+    if not tag:
+        return {}
+    rows = _annual_flows(_series(gaap, tag, unit)) if flow else _annual_instants(_series(gaap, tag, unit))
+    filed: dict[str, str] = {}
+    for row in rows:
+        end = str(row.get("end") or "")[:10]
+        stamp = str(row.get("filed") or "")[:10]
+        if not end:
+            continue
+        prev = filed.get(end)
+        if prev is None or stamp >= prev:
+            filed[end] = stamp
+    return filed
+
+
+def _latest_filed_points(
+    gaap: dict,
+    tags: tuple[str, ...],
+    *,
+    unit: str,
+    flow: bool,
+) -> tuple[list[tuple[str, float]], dict[str, str]]:
+    """One annual point per period end, taking the latest filed fact."""
+    tag, _points = annual_series(gaap, tags, unit=unit, flow=flow)
+    if not tag:
+        return [], {}
+    rows = _annual_flows(_series(gaap, tag, unit)) if flow else _annual_instants(_series(gaap, tag, unit))
+    chosen: dict[str, tuple[str, float]] = {}
+    filed: dict[str, str] = {}
+    for row in rows:
+        end = str(row.get("end") or "")[:10]
+        stamp = str(row.get("filed") or "")[:10]
+        try:
+            value = float(row["val"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not end:
+            continue
+        prev = filed.get(end)
+        if prev is None or stamp >= prev:
+            chosen[end] = (stamp, value)
+            filed[end] = stamp
+    points = [(end, chosen[end][1]) for end in sorted(chosen)]
+    return points, filed
+
+
 def _merged_annual_points(gaap: dict, tags: tuple[str, ...], *, unit: str, flow: bool) -> list[tuple[str, float]]:
     """One point per fiscal year. The candidate whose series runs latest wins a year.
 
@@ -1536,12 +1585,19 @@ def parse_companyfacts(
     *,
     prior_close: float | None = None,
     as_of: date | str | None = None,
+    splits: list | dict | None = None,
+    provider_market_cap: float | None = None,
+    provider_shares: float | None = None,
+    filing_cover: dict | None = None,
 ) -> dict[str, Any]:
     """Build the screen record from one companyfacts document.
 
     ``sbc_adjusted_fcf`` is operating cash flow minus capex minus SBC.
-    Market cap and FCF yield use ``prior_close`` times diluted shares.
-    Missing companyfacts (no us-gaap facts) returns the skip reason.
+    Market cap and FCF yield use ``prior_close`` times current shares
+    outstanding (latest cover ``dei:EntityCommonStockSharesOutstanding``
+    when that print is current). Per-share history is split-adjusted when
+    ``splits`` is supplied. Missing companyfacts (no us-gaap facts) returns
+    the skip reason.
     """
     payload = payload or {}
     gaap = _gaap(payload)
@@ -1792,19 +1848,64 @@ def parse_companyfacts(
         cet1 = cet1 / 100.0
     cet1 = keep("cet1", cet1, cet1_end)
 
+    from tradingagents.dataflows.share_basis import (
+        adjust_series,
+        adjust_share_count,
+        market_cap_mismatch,
+        normalize_splits,
+        resolve_current_shares,
+    )
+
+    split_rows = normalize_splits(splits)
     shares, shares_end = take(_DILUTED_SHARES, unit="shares", flow=True)
+    diluted_filed = None
+    if shares_end:
+        diluted_filed = _filed_by_end(gaap, _DILUTED_SHARES, unit="shares", flow=True).get(shares_end)
     shares = keep("diluted_shares", shares, shares_end)
+    day = as_of
+    if isinstance(day, str):
+        try:
+            day = date.fromisoformat(day[:10])
+        except ValueError:
+            day = date.today()
+    if day is None:
+        day = date.today()
+    share_basis = resolve_current_shares(
+        payload,
+        splits=split_rows,
+        as_of=day,
+        provider_shares=provider_shares,
+        diluted_shares=shares,
+        diluted_filed=diluted_filed,
+        diluted_end=shares_end,
+        filing_cover=filing_cover,
+    )
+    current_shares = share_basis.get("shares_outstanding")
     market_cap = None
     price_to_tangible_book = None
     fcf_yield = None
-    if prior_close is not None and shares not in (None, 0):
-        market_cap = float(prior_close) * float(shares)
+    mcap_shares = current_shares if current_shares not in (None, 0) else shares
+    if prior_close is not None and mcap_shares not in (None, 0):
+        market_cap = float(prior_close) * float(mcap_shares)
         if tangible_book not in (None, 0):
             price_to_tangible_book = market_cap / tangible_book
         if sbc_adjusted_fcf is not None and market_cap:
             fcf_yield = sbc_adjusted_fcf / market_cap
+    mismatch = market_cap_mismatch(market_cap, provider_market_cap)
+    if share_basis.get("cover_shares_stale") and not mismatch.get("market_cap_warning"):
+        mismatch = dict(mismatch)
+        mismatch["market_cap_warning"] = (
+            "cover_shares_stale: latest dei:EntityCommonStockSharesOutstanding is not "
+            "from a current filing; current shares fell back to "
+            f"{share_basis.get('shares_outstanding_source')}."
+        )
 
-    eps_series = _annual_points(gaap, _EPS, unit=f"{money}/shares", flow=True)
+    eps_series, eps_filed = _latest_filed_points(gaap, _EPS, unit=f"{money}/shares", flow=True)
+    if not eps_series:
+        eps_series = _annual_points(gaap, _EPS, unit=f"{money}/shares", flow=True)
+        eps_filed = _filed_by_end(gaap, _EPS, unit=f"{money}/shares", flow=True)
+    if split_rows:
+        eps_series = adjust_series(eps_series, splits=split_rows, filed_by_end=eps_filed)
     eps = eps_series[-1][1] if eps_series else None
     # Utilities gate: 3-year CAGR of diluted EPS, not a one-year change.
     eps_growth = _diluted_eps_growth(eps_series)
@@ -1844,7 +1945,19 @@ def parse_companyfacts(
     ni_by_end = _aligned(_annual_points(gaap, _NET_INCOME, unit=money, flow=True))
     da_by_end = _aligned(_annual_points(gaap, _DA, unit=money, flow=True))
     gain_by_end = _aligned(_annual_points(gaap, _GAINS, unit=money, flow=True))
-    share_by_end = _aligned(_annual_points(gaap, _DILUTED_SHARES, unit="shares", flow=True))
+    share_points, share_filed = _latest_filed_points(
+        gaap, _DILUTED_SHARES, unit="shares", flow=True
+    )
+    if not share_points:
+        share_points = _annual_points(gaap, _DILUTED_SHARES, unit="shares", flow=True)
+        share_filed = _filed_by_end(gaap, _DILUTED_SHARES, unit="shares", flow=True)
+    if split_rows:
+        share_points = adjust_series(
+            share_points, splits=split_rows, filed_by_end=share_filed, share_count=True
+        )
+        if shares is not None:
+            shares = adjust_share_count(shares, diluted_filed, shares_end, split_rows)
+    share_by_end = _aligned(share_points)
     ffo_points: list[tuple[str, float]] = []
     ffo_share_points: list[tuple[str, float]] = []
     for stamp in sorted(set(ni_by_end) & set(da_by_end)):
@@ -1912,12 +2025,19 @@ def parse_companyfacts(
         flow=True,
     )
     share_buybacks = abs(buybacks) if buybacks is not None else None
-    distribution_points = _annual_points(
-        gaap,
-        ("CommonStockDividendsPerShareCashPaid", "CommonStockDividendsPerShareDeclared"),
-        unit=f"{money}/shares",
-        flow=True,
+    dps_tags = ("CommonStockDividendsPerShareCashPaid", "CommonStockDividendsPerShareDeclared")
+    distribution_points, dps_filed = _latest_filed_points(
+        gaap, dps_tags, unit=f"{money}/shares", flow=True
     )
+    if not distribution_points:
+        distribution_points = _annual_points(
+            gaap, dps_tags, unit=f"{money}/shares", flow=True
+        )
+        dps_filed = _filed_by_end(gaap, dps_tags, unit=f"{money}/shares", flow=True)
+    if split_rows:
+        distribution_points = adjust_series(
+            distribution_points, splits=split_rows, filed_by_end=dps_filed
+        )
     distribution_per_unit_history = [
         {"year": int(stamp[:4]), "amount": amount}
         for stamp, amount in distribution_points
@@ -1978,7 +2098,7 @@ def parse_companyfacts(
 
     from tradingagents.research.sector_kpis import build_edgar_library
 
-    edgar_library = build_edgar_library(gaap, money)
+    edgar_library = build_edgar_library(gaap, money, splits=split_rows)
 
     sources: dict[str, str] = {}
     for key, value in (
@@ -2034,8 +2154,20 @@ def parse_companyfacts(
         "tax_rate": tax_rate,
         "debt_components": components,
         "diluted_shares": shares,
+        "shares_outstanding": current_shares,
+        "shares_outstanding_source": share_basis.get("shares_outstanding_source"),
+        "shares_outstanding_end": share_basis.get("shares_outstanding_end"),
+        "shares_outstanding_filed": share_basis.get("shares_outstanding_filed"),
+        "shares_outstanding_classes": share_basis.get("shares_outstanding_classes"),
+        "classes_summed": share_basis.get("classes_summed"),
+        "cover_shares_stale": share_basis.get("cover_shares_stale"),
         "prior_close": prior_close,
         "market_cap": market_cap,
+        "provider_market_cap": provider_market_cap,
+        "market_cap_mismatch": mismatch.get("market_cap_mismatch"),
+        "market_cap_mismatch_pct": mismatch.get("market_cap_mismatch_pct"),
+        "market_cap_warning": mismatch.get("market_cap_warning"),
+        "split_adjusted": bool(split_rows),
         "roe": roe,
         "rotce": rotce,
         "price_to_tangible_book": price_to_tangible_book,
@@ -2070,7 +2202,62 @@ def parse_companyfacts(
         "period_ends": period_ends,
         "edgar_library": edgar_library,
     }
-    return apply_debt_policy(record, as_of)
+    record = apply_debt_policy(record, as_of)
+    record["prior_net_debt_to_ebitda"] = _prior_net_debt_to_ebitda(gaap, money, record)
+    return record
+
+
+def _point_before(points: list[tuple[str, float]], current_end: str | None) -> tuple[str, float] | None:
+    if not current_end:
+        return points[-2] if len(points) >= 2 else None
+    prior = [point for point in points if point[0] < current_end]
+    return prior[-1] if prior else None
+
+
+def _prior_net_debt_to_ebitda(gaap: dict, money: str, record: dict[str, Any]) -> float | None:
+    """Prior fiscal year's ND/EBITDA from the same filing, or None if incomplete."""
+    ends = record.get("period_ends") if isinstance(record.get("period_ends"), dict) else {}
+    current_end = str(ends.get("net_debt_to_ebitda") or ends.get("ebitda") or ends.get("cash") or "")[:10] or None
+    debt_points = _annual_points(
+        gaap,
+        (
+            "DebtLongtermAndShorttermCombinedAmount",
+            "LongTermDebtAndCapitalLeaseObligations",
+            "LongTermDebtNoncurrent",
+            "LongTermDebt",
+        ),
+        unit=money,
+        flow=False,
+    )
+    cash_points = _annual_points(gaap, _CASH, unit=money, flow=False)
+    oi_points = _annual_points(gaap, _OP_INCOME, unit=money, flow=True)
+    da_points = _annual_points(gaap, _DA, unit=money, flow=True)
+    prior_debt = record.get("prior_total_debt")
+    if not isinstance(prior_debt, (int, float)) or isinstance(prior_debt, bool):
+        found = _point_before(debt_points, current_end)
+        prior_debt = found[1] if found else None
+        prior_debt_end = found[0] if found else None
+    else:
+        prior_debt = float(prior_debt)
+        found = _point_before(debt_points, current_end)
+        prior_debt_end = found[0] if found else None
+    prior_cash_point = _point_before(cash_points, current_end)
+    prior_oi = _point_before(oi_points, current_end)
+    if prior_debt is None or prior_oi is None:
+        return None
+    da_by_end = dict(da_points)
+    prior_da = da_by_end.get(prior_oi[0])
+    if prior_da is None:
+        prior_da_point = _point_before(da_points, current_end)
+        prior_da = prior_da_point[1] if prior_da_point else None
+    if prior_da is None:
+        return None
+    ebitda = float(prior_oi[1]) + abs(float(prior_da))
+    if not ebitda:
+        return None
+    cash = float(prior_cash_point[1]) if prior_cash_point else 0.0
+    _ = prior_debt_end
+    return (float(prior_debt) - cash) / ebitda
 
 
 def fetch_companyfacts(ticker: str) -> dict:

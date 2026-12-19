@@ -3,6 +3,7 @@ from typing import Annotated
 from langchain_core.tools import tool
 
 from tradingagents.dataflows.interface import route_to_vendor
+from tradingagents.runtime.guardrails import cached_news_query
 
 
 @tool
@@ -33,4 +34,8 @@ def get_macro_indicators(
     Returns:
         str: A formatted markdown report of the macro series
     """
-    return route_to_vendor("get_macro_indicators", indicator, curr_date, look_back_days)
+    return cached_news_query(
+        "get_macro_indicators",
+        {"indicator": indicator, "curr_date": curr_date, "look_back_days": look_back_days},
+        lambda: route_to_vendor("get_macro_indicators", indicator, curr_date, look_back_days),
+    )

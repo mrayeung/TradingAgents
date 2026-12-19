@@ -282,3 +282,44 @@ def test_quantized_tag_rejected_even_if_field_unknown():
     zdr = {(PERMASLUG, e["tag"]) for e in eps}
     reasons = {c.tag: c.rejected for c in r.build_candidates(eps, zdr, r.RoutingPolicy())}
     assert reasons == {"wafer/mxfp4": "quantized (tag fp4)", "x/nvfp4": "quantized (tag fp4)"}
+
+
+def test_parallel_refreshes_do_not_race(tmp_path):
+    """Many runs refreshing at once must not crash, corrupt, or drop models."""
+    import threading
+
+    path = tmp_path / "routing.json"
+    calls = []
+    errors = []
+    base = two_model_fetcher()
+
+    def counting(p):
+        calls.append(p)
+        return base(p)
+
+    def worker(model):
+        try:
+            r.ensure_routing([model], path=path, fetch=counting)
+        except Exception as exc:  # pragma: no cover - the failure we guard against
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(m,)) for m in [MODEL, OTHER] * 8]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    data = r.load_routing(path)
+    assert set(data["models"]) == {MODEL, OTHER}
+    # Each model is fetched once: later runs see the refresh made under the lock.
+    assert sum(c.startswith("/models/") for c in calls) == 2
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_save_routing_uses_unique_temp_files(tmp_path):
+    path = tmp_path / "routing.json"
+    r.save_routing({"models": {}}, path)
+    r.save_routing({"models": {"a": {}}}, path)
+    assert r.load_routing(path) == {"models": {"a": {}}}
+    assert not list(tmp_path.glob("*.tmp"))
