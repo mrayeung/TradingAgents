@@ -5,7 +5,7 @@ They are not the LangGraph tool-call cycle inside an analyst. Each body
 stays in this module so turning the config flag back on has something to
 run; ``run_trigger_loop`` does not call the body while the flag is false.
 
-The research terminal does not schedule them. On-demand, Sunday weekly
+The research terminal does not schedule them. On-demand, Monday weekly
 research, daily Tier 0, mid-week Tier 2 triggers, Monday desk, and
 quarterly research jobs live in ``schedules.py``.
 """

@@ -15,7 +15,7 @@ are:
   09:30 cash open.
 * ``quarterly_post_earnings_13f`` — first Monday on or after the 20th of
   February, May, August, and November.
-* ``research_weekly`` — Sunday 18:00 America/Los_Angeles. Full Tier 0
+* ``research_weekly`` — Monday 03:00 America/Los_Angeles. Full Tier 0
   code screen, Tier 1 Flash triage, then Tier 2 promotion.
 * ``midweek_tier2_triggers`` — Wednesday 18:00 America/Los_Angeles.
   Tier 2 only for tickers that match a filing, price-drop, or Basket 2
@@ -143,12 +143,13 @@ def default_schedules() -> dict[str, dict]:
             "cadence": "weekly",
             "use_llm": True,
             "timezone": "America/Los_Angeles",
-            "weekday": 6,
-            "times": ["18:00"],
-            "cron": "0 18 * * 0",
+            "weekday": 0,
+            "times": ["03:00"],
+            "cron": "0 3 * * 1",
             "concurrency": 8,
             "description": (
-                "Sunday 18:00 America/Los_Angeles. Tier 0 code screen, "
+                "Monday 03:00 America/Los_Angeles, on Friday's closes and before "
+                "the Monday 05:30 desk run. Tier 0 code screen, "
                 "Tier 1 Flash triage, Tier 2 promotion."
             ),
             "steps": [
@@ -489,7 +490,7 @@ def run_weekly_research(
     top_n: int | None = None,
     sectors: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Sunday full Tier 0 → 1 → 2 research lane."""
+    """Monday weekly full Tier 0 → 1 → 2 research lane."""
     result = run_tiered_research(
         tickers,
         provider,

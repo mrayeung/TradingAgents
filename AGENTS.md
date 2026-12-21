@@ -67,7 +67,8 @@ The owner pays per token. Keep it lean.
 
 Set by `TERMINAL_MODE` (`research` is the default; `trading_desk` alias `desk`).
 
-- **Research** (weekly Sunday 18:00 PT, concurrency 8). Analyst pod:
+- **Research** (weekly Monday 03:00 PT on Friday's closes, finishing before the
+  05:30 desk run; concurrency 8). Analyst pod:
   fundamentals, valuation, news → bull/bear → research manager → portfolio
   manager as batch ranker. Trader and risk debators are **off**. The former
   nightly 00:30 PT clock stays in config as `research_nightly` with

@@ -232,7 +232,7 @@ def research_tier0(body: _Tier0Body) -> dict:
 
 @router.post("/research/schedules/research-weekly")
 def research_weekly_full(body: _ResearchWeeklyBody) -> dict:
-    """Sunday full Tier 0 → 1 → 2. Flash memos run only when the caller asks."""
+    """Monday weekly full Tier 0 → 1 → 2. Flash memos run only when the caller asks."""
     if not body.metrics:
         raise HTTPException(status_code=400, detail="metrics are required")
     result = run_weekly_research(

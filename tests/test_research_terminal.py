@@ -1113,7 +1113,7 @@ class TestResearchCadence:
         assert weekly_desk["times"] == ["05:30"]
         assert rows["trading_desk_on_demand"]["cadence"] == "on_demand"
         assert rows["research_nightly"]["enabled"] is False
-        assert rows["research_weekly"]["cron"] == "0 18 * * 0"
+        assert rows["research_weekly"]["cron"] == "0 3 * * 1"
         assert rows["daily_tier0_code_screen"]["use_llm"] is False
 
         morning = datetime(2026, 12, 14, 5, 30, tzinfo=ZoneInfo("America/Los_Angeles"))

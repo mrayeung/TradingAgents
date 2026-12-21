@@ -122,7 +122,7 @@ def test_tier0_makes_no_llm_call_and_tier1_calls_flash_once_per_passer(tmp_path)
 
 
 @pytest.mark.unit
-def test_research_lane_is_sunday_1800_pt_and_old_clocks_stay_disabled():
+def test_research_lane_is_monday_0300_pt_and_old_clocks_stay_disabled():
     rows = {row["id"]: row for row in schedule_definitions(DEFAULT_CONFIG)}
     nightly = rows["research_nightly"]
     assert nightly["enabled"] is False
@@ -132,9 +132,9 @@ def test_research_lane_is_sunday_1800_pt_and_old_clocks_stay_disabled():
     assert nightly["times"] == ["00:30"]
     weekly = rows["research_weekly"]
     assert weekly["enabled"] is True
-    assert weekly["cron"] == "0 18 * * 0"
+    assert weekly["cron"] == "0 3 * * 1"
     assert weekly["timezone"] == "America/Los_Angeles"
-    assert weekly["times"] == ["18:00"]
+    assert weekly["times"] == ["03:00"]
     desk = rows["trading_desk_twice_daily"]
     assert desk["enabled"] is False
     assert desk["times"] == ["05:30", "12:30"]
@@ -142,8 +142,8 @@ def test_research_lane_is_sunday_1800_pt_and_old_clocks_stay_disabled():
     zone = ZoneInfo("America/Los_Angeles")
     slot = datetime(2026, 12, 18, 0, 30, tzinfo=zone)
     assert is_due("research_nightly", slot, DEFAULT_CONFIG) is False
-    sunday = datetime(2026, 12, 20, 18, 0, tzinfo=zone)
-    assert is_due("research_weekly", sunday, DEFAULT_CONFIG) is True
+    monday_research = datetime(2026, 12, 21, 3, 0, tzinfo=zone)
+    assert is_due("research_weekly", monday_research, DEFAULT_CONFIG) is True
     morning = datetime(2026, 12, 21, 5, 30, tzinfo=zone)
     desk_cfg = dict(DEFAULT_CONFIG)
     desk_cfg["terminal_mode"] = "trading_desk"
