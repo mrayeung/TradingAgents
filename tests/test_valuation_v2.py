@@ -865,17 +865,37 @@ def test_reverse_dcf_boundary_handling_never_nan():
 
 
 def test_best_10y_rev_cagr_takes_max_window_min_total_per_share():
-    # A 3-year burst of 20% inside otherwise 5% growth: best window is that burst.
+    # A 3-year burst of 20% inside otherwise 5% growth: best window is that 3y CAGR.
     rev = {str(2015 + i): 100.0 * 1.05**i for i in range(8)}
     rev.update({"2023": rev["2022"] * 1.20, "2024": rev["2022"] * 1.20**2, "2025": rev["2022"] * 1.20**3})
     shares = dict.fromkeys(rev, 100.0)
-    best, basis = v2.best_10y_rev_cagr(make(revenue=rev, shares_hist=shares))
+    inp = make(revenue=rev, shares_hist=shares)
+    best, basis = v2.best_10y_rev_cagr(inp)
     assert best == pytest.approx(0.20, abs=1e-9)
-    assert "min(total, revenue/share)" in basis
+    assert best == pytest.approx(v2._window_growth(inp, 3))
+    assert "min(total, revenue/share)" in basis and "best 3y" in basis
     # Buybacks inflate per-share growth; the min() rule keeps the firm CAGR.
     shrinking = {str(2015 + i): 100.0 * 0.90**i for i in range(11)}
     best_ps, _ = v2.best_10y_rev_cagr(make(revenue=rev, shares_hist=shrinking))
     assert best_ps == pytest.approx(best)
+
+
+def test_best_10y_rev_cagr_ignores_one_year_spike():
+    # Steady 5% growth with a one-year 85% jump that then reverts (COKE-style).
+    rev = {str(2015 + i): 100.0 * 1.05**i for i in range(11)}
+    rev["2017"] = rev["2016"] * 1.85
+    inp = make(revenue=rev, shares_hist=dict.fromkeys(rev, 100.0))
+    one_year = rev["2017"] / rev["2016"] - 1.0
+    assert one_year == pytest.approx(0.85)
+    g3 = v2._window_growth(inp, 3)
+    g5 = v2._window_growth(inp, 5)
+    g10 = v2._window_growth(inp, 10)
+    expected = max(g3, g5, g10)
+    best, basis = v2.best_10y_rev_cagr(inp)
+    assert best == pytest.approx(expected)
+    assert best < 0.10
+    assert best != pytest.approx(one_year)
+    assert "best 3y" in basis or "best 5y" in basis or "best 10y" in basis
 
 
 def test_reverse_dcf_avoid_rule_fires_only_when_mos_negative_and_growth_rich():
