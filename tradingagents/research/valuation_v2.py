@@ -1,4 +1,4 @@
-"""Valuation v2, Phase 1b-2 market anchors (behind a flag; see docs/VALUATION_V2_SPEC.md).
+"""Valuation v2, Phase 1b-3 known gaps (behind a flag; see docs/VALUATION_V2_SPEC.md).
 
 Phase 1a is the smallest change that fixes v1's main error (every DCF name
 valued as ``FCF0 / (WACC - 3%)``):
@@ -16,9 +16,14 @@ Phase 1b-2 adds market anchors: each name's own historical P/FCF band,
 a Durable-only 70/30 DCF/band blend, reverse DCF implied growth, and the
 reverse-DCF Avoid rule.
 
+Phase 1b-3 closes the three known gaps from the out-of-sample test:
+serial-acquirer acquisition spend charged to DCF FCFF0, capex above D&A
+treated as fading growth capex when g1 exceeds terminal growth, and
+unrestricted cash only in the equity bridge. Midstream stays on v1 until
+Phase 2.
+
 Deferred to later 1b PRs: the value-driver terminal value, the bounded AI
-schema, working-capital smoothing, serial-acquirer adjustments, capex
-above D&A as growth capex, and unrestricted-cash tags.
+schema, and working-capital smoothing.
 
 Off by default. ``TRADINGAGENTS_VALUATION_V2`` turns it on: ``all`` for every
 eligible name, or a comma-separated ticker list for the pilot. When the
@@ -54,6 +59,7 @@ V2_FRAMEWORKS = frozenset(
 )
 THROUGH_CYCLE = frozenset({"through_cycle_dcf"})
 # Groups that use a DCF framework today but stay on v1 in Phase 1.
+# Midstream stays on v1 until Phase 2.
 EXCLUDED_GROUPS = frozenset({"pharma_large", "biotech_basket2", "managed_care", "midstream"})
 # Groups on a through-cycle framework that v2 values with the standard fade.
 # Recommended after the 2026-12-18 pilot (EME/FIX), pending owner sign-off: industrial compounders
@@ -88,6 +94,13 @@ DCF_BLEND_WEIGHT = 0.70  # Durable only; Medium/Short stay 100% DCF
 REVERSE_DCF_G_LOW = -0.10
 REVERSE_DCF_G_HIGH = 0.60
 REVERSE_DCF_AVOID_GAP = 0.05  # implied g1 > best 10y revenue CAGR + 5pp
+
+# Serial acquirer: 5-year cash acquisitions above 25% of cumulative FCFF,
+# and material spend (above 10% of that year's FCFF) in at least 3 of 5 years.
+SERIAL_ACQUIRER_YEARS = 5
+SERIAL_ACQUIRER_FCFF_SHARE = 0.25
+SERIAL_ACQUIRER_YEAR_SHARE = 0.10
+SERIAL_ACQUIRER_MIN_YEARS = 4  # serial, not a one- to three-year deal burst
 
 
 @dataclass(frozen=True)
@@ -240,6 +253,16 @@ class Inputs:
     equity_fcf: dict[str, float] = field(default_factory=dict)  # CFO − capex − SBC
     period_ends: dict[str, str] = field(default_factory=dict)  # fiscal year → YYYY-MM-DD
     year_end_prices: dict[str, float] = field(default_factory=dict)  # split-adjusted FYE close
+    cash_basis: str = ""
+    cash_tag: str = ""
+    restricted_cash: float = 0.0
+    client_funds_cash: float = 0.0
+    acquisitions: dict[str, float] = field(default_factory=dict)
+    capex: dict[str, float] = field(default_factory=dict)
+    da: dict[str, float] = field(default_factory=dict)
+    fcff_reported: dict[str, float] = field(default_factory=dict)
+    growth_capex0: float = 0.0
+    growth_capex_applied: bool = False
 
 
 def _year_map(points: list[tuple[str, float]]) -> dict[str, float]:
@@ -260,6 +283,8 @@ def history_from_companyfacts(payload: dict, splits: Any = None) -> dict[str, di
         "capex": _year_map(sec._merged_annual_points(gaap, sec._CAPEX, unit=money, flow=True)),
         "sbc": _year_map(sec._merged_annual_points(gaap, sec._SBC, unit=money, flow=True)),
         "interest": _year_map(sec._merged_annual_points(gaap, sec._INTEREST_FALLBACK, unit=money, flow=True)),
+        "da": sec.depreciation_by_year(payload),
+        "acquisitions": sec.acquisitions_by_year(payload),
     }
     from tradingagents.dataflows.share_basis import adjust_share_count
 
@@ -902,12 +927,15 @@ def dcf_equity_per_share(
     cash: float,
     debt: float,
     shares: float,
+    growth_capex0: float = 0.0,
 ) -> float | None:
     """Base-path DCF equity value per share at a chosen g1. None if not finite."""
     if shares <= 0 or wacc <= gt:
         return None
     try:
-        res = dcf_value(fcff0, growth_path(g1, BUCKETS[bucket], gt), wacc, gt)
+        res = dcf_value(
+            fcff0, growth_path(g1, BUCKETS[bucket], gt), wacc, gt, growth_capex0, g1
+        )
         equity = res["ev"] + cash - debt
         per_share = equity / shares
     except (ValueError, ZeroDivisionError, OverflowError):
@@ -928,6 +956,7 @@ def solve_implied_g1(
     shares: float,
     g_low: float = REVERSE_DCF_G_LOW,
     g_high: float = REVERSE_DCF_G_HIGH,
+    growth_capex0: float = 0.0,
 ) -> dict[str, Any]:
     """Solve for the base-case g1 that equates DCF value to today's price.
 
@@ -944,8 +973,12 @@ def solve_implied_g1(
         result["reverse_dcf_basis"] = "price, FCFF0 or shares missing"
         result["flags"] = ["reverse_dcf_infeasible"]
         return result
-    v_low = dcf_equity_per_share(fcff0, g_low, bucket, wacc, gt, cash, debt, shares)
-    v_high = dcf_equity_per_share(fcff0, g_high, bucket, wacc, gt, cash, debt, shares)
+    v_low = dcf_equity_per_share(
+        fcff0, g_low, bucket, wacc, gt, cash, debt, shares, growth_capex0
+    )
+    v_high = dcf_equity_per_share(
+        fcff0, g_high, bucket, wacc, gt, cash, debt, shares, growth_capex0
+    )
     if v_low is None or v_high is None:
         result["reverse_dcf_basis"] = "DCF value not finite at the search bounds"
         result["flags"] = ["reverse_dcf_infeasible"]
@@ -980,7 +1013,9 @@ def solve_implied_g1(
     mid = 0.5 * (lo + hi)
     for _ in range(80):
         mid = 0.5 * (lo + hi)
-        value_mid = dcf_equity_per_share(fcff0, mid, bucket, wacc, gt, cash, debt, shares)
+        value_mid = dcf_equity_per_share(
+            fcff0, mid, bucket, wacc, gt, cash, debt, shares, growth_capex0
+        )
         if value_mid is None:
             result["reverse_dcf_basis"] = "DCF value not finite during bisection"
             result["flags"] = ["reverse_dcf_infeasible"]
@@ -1040,6 +1075,221 @@ def blend_fair_values(
         "blended_bull": _mix(dcf_bull),
         "blend_applied": use_band,
     }
+
+
+# ── Phase 1b-3 known gaps ────────────────────────────────────────────────────
+
+
+def maintenance_fcff_by_year(
+    history: dict[str, dict[str, float]], tax_rate: float
+) -> tuple[dict[str, float], dict[str, float]]:
+    """FCFF after maintenance capex, and growth capex, for years with D&A.
+
+    Maintenance capex is ``min(capex, D&A)``. Growth capex is the excess of
+    capex over D&A. Years without D&A keep reported capex and zero growth capex.
+    """
+    reported = fcff_by_year(history, tax_rate)
+    maint: dict[str, float] = {}
+    growth: dict[str, float] = {}
+    for year, fcff in reported.items():
+        capex = abs(float(history.get("capex", {}).get(year, 0.0)))
+        da = history.get("da", {}).get(year)
+        if da is None or float(da) <= 0:
+            maint[year] = fcff
+            growth[year] = 0.0
+            continue
+        da_value = abs(float(da))
+        growth_capex = max(0.0, capex - da_value)
+        maint[year] = fcff + growth_capex
+        growth[year] = growth_capex
+    return maint, growth
+
+
+def serial_acquirer_adjustment(
+    fcff: dict[str, float], acquisitions: dict[str, float]
+) -> dict[str, Any]:
+    """Charge recurring acquisition spend when the 5-year test fires.
+
+    Spec: if acquisition spend over 5 years exceeds 25% of cumulative FCFF,
+    subtract the 5-year average acquisition spend from FCFF0. A one- to
+    three-year deal burst is not serial: material spend (above 10% of that
+    year's FCFF) must appear in at least 4 of the 5 years.
+    """
+    empty = {
+        "serial_acquirer": False,
+        "acquisition_avg_5y": 0.0,
+        "acquisition_sum_5y": 0.0,
+        "fcff_sum_5y": None,
+        "acquisition_years_material": 0,
+        "serial_acquirer_basis": "insufficient history or spend below the serial-acquirer test",
+        "flags": [],
+    }
+    years = sorted(fcff)[-SERIAL_ACQUIRER_YEARS:]
+    if len(years) < SERIAL_ACQUIRER_YEARS:
+        empty["serial_acquirer_basis"] = (
+            f"{len(years)} FCFF years (need {SERIAL_ACQUIRER_YEARS})"
+        )
+        return empty
+    acq_sum = 0.0
+    fcff_sum = 0.0
+    material = 0
+    for year in years:
+        spend = abs(float(acquisitions.get(year, 0.0)))
+        cash = float(fcff[year])
+        acq_sum += spend
+        fcff_sum += cash
+        hurdle = SERIAL_ACQUIRER_YEAR_SHARE * abs(cash) if cash else 0.0
+        if spend > 0 and (cash <= 0 or spend > hurdle):
+            material += 1
+    share = (acq_sum / fcff_sum) if fcff_sum > 0 else None
+    fires = (
+        fcff_sum > 0
+        and acq_sum > SERIAL_ACQUIRER_FCFF_SHARE * fcff_sum
+        and material >= SERIAL_ACQUIRER_MIN_YEARS
+    )
+    avg = acq_sum / len(years)
+    basis = (
+        f"5y acquisitions {acq_sum:.4g} vs FCFF {fcff_sum:.4g} "
+        f"({share:.1%}); material years {material}/{SERIAL_ACQUIRER_YEARS}"
+        if share is not None
+        else f"5y acquisitions {acq_sum:.4g}; cumulative FCFF not positive"
+    )
+    flags = ["serial_acquirer"] if fires else []
+    return {
+        "serial_acquirer": fires,
+        "acquisition_avg_5y": avg if fires else 0.0,
+        "acquisition_sum_5y": acq_sum,
+        "fcff_sum_5y": fcff_sum,
+        "acquisition_years_material": material,
+        "serial_acquirer_basis": basis,
+        "flags": flags,
+    }
+
+
+def growth_capex_adjustment(
+    capex: dict[str, float],
+    da: dict[str, float],
+    years: list[str],
+    g1: float | None = None,
+    gt: float | None = None,
+) -> dict[str, Any]:
+    """Fire when latest capex exceeds D&A and g1 exceeds terminal growth.
+
+    If ``g1 <= gT``, total capex stays in FCFF and ``growth_capex`` is not set.
+    """
+    empty = {
+        "growth_capex_applied": False,
+        "capex_latest": None,
+        "da_latest": None,
+        "growth_capex_latest": 0.0,
+        "growth_capex_basis": "capex at or below D&A, or D&A missing",
+        "flags": [],
+    }
+    if not years:
+        return empty
+    latest = years[-1]
+    capex_latest = capex.get(latest)
+    da_latest = da.get(latest)
+    if capex_latest is None or da_latest is None or float(da_latest) <= 0:
+        empty["capex_latest"] = None if capex_latest is None else abs(float(capex_latest))
+        empty["da_latest"] = None if da_latest is None else abs(float(da_latest))
+        if capex_latest is not None and (da_latest is None or float(da_latest) <= 0):
+            empty["flags"] = ["da_missing"]
+            empty["growth_capex_basis"] = "D&A missing; total capex stays in FCFF"
+        return empty
+    capex_value = abs(float(capex_latest))
+    da_value = abs(float(da_latest))
+    growth = max(0.0, capex_value - da_value)
+    if capex_value <= da_value:
+        return {
+            "growth_capex_applied": False,
+            "capex_latest": capex_value,
+            "da_latest": da_value,
+            "growth_capex_latest": 0.0,
+            "growth_capex_basis": (
+                f"latest capex {capex_value:.4g} ≤ D&A {da_value:.4g}; "
+                "total capex stays in FCFF"
+            ),
+            "flags": [],
+        }
+    if g1 is not None and gt is not None and g1 <= gt:
+        return {
+            "growth_capex_applied": False,
+            "capex_latest": capex_value,
+            "da_latest": da_value,
+            "growth_capex_latest": 0.0,
+            "growth_capex_basis": (
+                f"latest capex {capex_value:.4g} > D&A {da_value:.4g}, but "
+                f"g1 {g1:.2%} ≤ gT {gt:.2%}; total capex stays in FCFF"
+            ),
+            "flags": [],
+        }
+    return {
+        "growth_capex_applied": True,
+        "capex_latest": capex_value,
+        "da_latest": da_value,
+        "growth_capex_latest": growth,
+        "growth_capex_basis": (
+            f"latest capex {capex_value:.4g} > D&A {da_value:.4g}; "
+            f"maintenance capex = D&A, growth capex {growth:.4g} fades with g"
+        ),
+        "flags": ["growth_capex"],
+    }
+
+
+def apply_known_gaps(
+    inp: Inputs, g1: float | None = None, gt: float | None = None
+) -> dict[str, Any]:
+    """1b-3 cash-flow adjustments. Does not mutate ``inp``.
+
+    The P/FCF band keeps reported equity FCF. Acquisition spend is charged
+    only to DCF FCFF0. Growth capex splits only when ``g1 > gT``.
+    """
+    reported = dict(inp.fcff_reported or inp.fcff)
+    growth_info = growth_capex_adjustment(inp.capex, inp.da, sorted(reported), g1, gt)
+    growth_by_year: dict[str, float] = {}
+    if growth_info["growth_capex_applied"]:
+        fcff = {}
+        for year, value in reported.items():
+            capex = abs(float(inp.capex.get(year, 0.0)))
+            da = inp.da.get(year)
+            if da is None or float(da) <= 0:
+                fcff[year] = value
+                growth_by_year[year] = 0.0
+                continue
+            growth_capex = max(0.0, capex - abs(float(da)))
+            fcff[year] = value + growth_capex
+            growth_by_year[year] = growth_capex
+    else:
+        fcff = reported
+    serial = serial_acquirer_adjustment(reported, inp.acquisitions)
+    charge = float(serial["acquisition_avg_5y"]) if serial["serial_acquirer"] else 0.0
+    flags = list(growth_info.get("flags") or []) + list(serial.get("flags") or [])
+    return {
+        "fcff": fcff,
+        "fcff_reported": reported,
+        "equity_fcf": dict(inp.equity_fcf),
+        "growth": growth_info,
+        "growth_by_year": growth_by_year,
+        "serial": serial,
+        "acquisition_charge": charge,
+        "flags": flags,
+    }
+
+
+def starting_growth_capex(
+    growth_by_year: dict[str, float], fcff_basis: str, through_cycle: bool
+) -> float:
+    years = sorted(growth_by_year)
+    if not years:
+        return 0.0
+    if through_cycle:
+        window = [growth_by_year[y] for y in years[-10:]]
+        return statistics.fmean(window) if window else 0.0
+    if fcff_basis.startswith("3-year average"):
+        last3 = [growth_by_year[y] for y in years[-3:]]
+        return statistics.fmean(last3) if last3 else 0.0
+    return float(growth_by_year[years[-1]])
 
 
 # ── engine ───────────────────────────────────────────────────────────────────
@@ -1237,11 +1487,38 @@ def growth_path(g1: float, high_years: int, gt: float, horizon: int = 10) -> lis
     return path
 
 
-def dcf_value(fcff0: float, path: list[float], wacc: float, gt: float) -> dict[str, float]:
+def dcf_value(
+    fcff0: float,
+    path: list[float],
+    wacc: float,
+    gt: float,
+    growth_capex0: float = 0.0,
+    g1: float | None = None,
+) -> dict[str, float]:
+    """Two-stage FCFF DCF. Optional growth capex fades with the year's growth.
+
+    When ``growth_capex0`` is 0 the path is the 1a/1b-2 reported-FCFF path.
+    When the growth-capex rule fires, ``fcff0`` is after maintenance capex
+    (D&A) and each year's     growth capex is ``growth_capex0`` scaled by firm
+    growth and by ``min(1, g_t / g1)``. High-growth years still pay today's
+    growth capex; fade years pay less when growth declines. The charge never
+    rises above the high-growth amount if the path ticks up toward gT.
+    """
     pv = 0.0
+    cf_maint = fcff0
     cf = fcff0
+    gc0 = float(growth_capex0 or 0.0)
     for t, g in enumerate(path, start=1):
-        cf *= 1 + g
+        cf_maint *= 1 + g
+        gc = 0.0
+        if gc0 and fcff0:
+            scale = cf_maint / fcff0
+            # Fade only reduces the growth-capex charge. If g1 is below gT the
+            # path can rise toward terminal growth; that must not increase the
+            # charge above the high-growth amount (WMB g1 ~2% vs gT 2.5%).
+            factor = min(1.0, max(g, 0.0) / g1) if g1 is not None and g1 > 0 else 1.0
+            gc = gc0 * scale * factor
+        cf = cf_maint - gc
         pv += cf / (1 + wacc) ** t
     tv = cf * (1 + gt) / (wacc - gt)
     pv_tv = tv / (1 + wacc) ** len(path)
@@ -1285,7 +1562,73 @@ def value(
 ) -> dict[str, Any]:
     cluster = cluster or inp.cluster
     through_cycle = uses_through_cycle(framework, group, inp.ticker, cluster)
-    fcff0, fcff_basis = starting_fcff(inp, through_cycle, policy)
+    g1_preview, _g_basis_preview = baseline_growth(inp, through_cycle, policy)
+    rates_preview = discount_rate(inp, policy)
+    gt_preview = min(policy.terminal_growth_cap, float(rates_preview["rf"]))
+    gaps = apply_known_gaps(inp, g1_preview, gt_preview)
+    work = Inputs(
+        ticker=inp.ticker,
+        price=inp.price,
+        shares=inp.shares,
+        cash=inp.cash,
+        debt=inp.debt,
+        revenue=inp.revenue,
+        fcff=gaps["fcff"],
+        shares_hist=inp.shares_hist,
+        interest=inp.interest,
+        tax_rate=inp.tax_rate,
+        roic=inp.roic,
+        market_cap=inp.market_cap,
+        rf=inp.rf,
+        notes=list(inp.notes),
+        beta=inp.beta,
+        beta_raw=inp.beta_raw,
+        beta_basis=inp.beta_basis,
+        roic_hist=inp.roic_hist,
+        cluster=inp.cluster,
+        equity_fcf=gaps["equity_fcf"],
+        period_ends=inp.period_ends,
+        year_end_prices=inp.year_end_prices,
+        cash_basis=inp.cash_basis,
+        cash_tag=inp.cash_tag,
+        restricted_cash=inp.restricted_cash,
+        client_funds_cash=inp.client_funds_cash,
+        acquisitions=inp.acquisitions,
+        capex=inp.capex,
+        da=inp.da,
+        fcff_reported=gaps["fcff_reported"],
+    )
+    reported_inp = Inputs(
+        ticker=inp.ticker,
+        price=inp.price,
+        shares=inp.shares,
+        cash=inp.cash,
+        debt=inp.debt,
+        revenue=inp.revenue,
+        fcff=gaps["fcff_reported"],
+    )
+    fcff0, fcff_basis = starting_fcff(reported_inp, through_cycle, policy)
+    growth_capex0 = 0.0
+    if gaps["growth"]["growth_capex_applied"] and fcff0 is not None:
+        growth_capex0 = starting_growth_capex(
+            gaps["growth_by_year"], fcff_basis, through_cycle
+        )
+        # Keep the 1a FCFF0 normalize rule on reported cash flow, then add
+        # back the matching growth capex. The DCF deducts that growth capex
+        # in high-growth years and fades it later.
+        fcff0 = fcff0 + growth_capex0
+        fcff_basis = (
+            f"{fcff_basis}; growth capex {growth_capex0:.4g} added back to "
+            "maintenance FCFF0 and faded with g"
+        )
+    acquisition_charge = float(gaps["acquisition_charge"] or 0.0)
+    fcff0_before_acquisitions = fcff0
+    if fcff0 is not None and acquisition_charge:
+        fcff0 = fcff0 - acquisition_charge
+        fcff_basis = (
+            f"{fcff_basis}; serial acquirer: minus 5y average acquisition spend "
+            f"{acquisition_charge:.4g}"
+        )
     out: dict[str, Any] = {
         "ticker": inp.ticker,
         "framework": framework,
@@ -1293,9 +1636,37 @@ def value(
         "fcff0_basis": fcff_basis,
     }
     if fcff0 is None or fcff0 <= 0 or inp.shares <= 0:
-        out.update({"status": "not_valued", "reason": "FCFF0 missing or not positive, or no shares"})
+        reason = "FCFF0 missing or not positive, or no shares"
+        if (
+            fcff0_before_acquisitions is not None
+            and fcff0_before_acquisitions > 0
+            and acquisition_charge
+            and (fcff0 is None or fcff0 <= 0)
+        ):
+            reason = (
+                "serial-acquirer charge exceeds FCFF0 "
+                f"({fcff0_before_acquisitions:.4g} minus 5y average acquisitions "
+                f"{acquisition_charge:.4g})"
+            )
+        out.update(
+            {
+                "status": "not_valued",
+                "reason": reason,
+                "fcff0_before_acquisitions": fcff0_before_acquisitions,
+                "serial_acquirer": bool(gaps["serial"]["serial_acquirer"]),
+                "acquisition_avg_5y": gaps["serial"]["acquisition_avg_5y"],
+                "acquisition_sum_5y": gaps["serial"]["acquisition_sum_5y"],
+                "fcff_sum_5y": gaps["serial"]["fcff_sum_5y"],
+                "acquisition_years_material": gaps["serial"]["acquisition_years_material"],
+                "serial_acquirer_basis": gaps["serial"]["serial_acquirer_basis"],
+                "growth_capex_applied": bool(gaps["growth"]["growth_capex_applied"]),
+                "growth_capex_basis": gaps["growth"]["growth_capex_basis"],
+                "cash_basis": inp.cash_basis,
+                "flags": list(gaps.get("flags") or []) + list(inp.notes),
+            }
+        )
         return out
-    g1, g_basis = baseline_growth(inp, through_cycle, policy)
+    g1, g_basis = baseline_growth(work, through_cycle, policy)
     rates = discount_rate(inp, policy)
     wacc = float(rates["wacc"])
     gt = min(policy.terminal_growth_cap, float(rates["rf"]))
@@ -1310,7 +1681,7 @@ def value(
         g = _clamp(g1 + dg, 0.0, 0.25)
         b = _ORDER[max(0, min(2, idx + dstep))]
         w = wacc + dw
-        res = dcf_value(fcff0, growth_path(g, BUCKETS[b], gt), w, gt)
+        res = dcf_value(fcff0, growth_path(g, BUCKETS[b], gt), w, gt, growth_capex0, g)
         equity = res["ev"] + inp.cash - inp.debt
         scenarios[name] = {
             "g1": g,
@@ -1325,7 +1696,7 @@ def value(
     dcf_base = scenarios["base"]["per_share"]
     dcf_bull = scenarios["bull"]["per_share"]
     band = historical_pfcf_band(
-        inp.equity_fcf,
+        work.equity_fcf,
         inp.shares_hist,
         inp.year_end_prices,
         inp.price,
@@ -1335,9 +1706,17 @@ def value(
         bucket, dcf_bear, dcf_base, dcf_bull, band.get("band_value")
     )
     reverse = solve_implied_g1(
-        fcff0, inp.price, bucket, wacc, gt, inp.cash, inp.debt, inp.shares
+        fcff0,
+        inp.price,
+        bucket,
+        wacc,
+        gt,
+        inp.cash,
+        inp.debt,
+        inp.shares,
+        growth_capex0=growth_capex0,
     )
-    best_cagr, best_cagr_basis = best_10y_rev_cagr(inp)
+    best_cagr, best_cagr_basis = best_10y_rev_cagr(work)
     fair_bear = float(blend["blended_bear"])
     fair_base = float(blend["blended_base"])
     fair_bull = float(blend["blended_bull"])
@@ -1348,6 +1727,7 @@ def value(
         flags.append("tv_share_above_80pct")
     flags.extend(band.get("flags") or [])
     flags.extend(reverse.get("flags") or [])
+    flags.extend(gaps.get("flags") or [])
     reverse_avoid = (
         mos < 0
         and implied is not None
@@ -1371,6 +1751,35 @@ def value(
             "status": "valued",
             "price": inp.price,
             "fcff0": fcff0,
+            "fcff0_before_acquisitions": fcff0_before_acquisitions,
+            "fcff0_reported": starting_fcff(
+                Inputs(
+                    ticker=inp.ticker,
+                    price=inp.price,
+                    shares=inp.shares,
+                    cash=inp.cash,
+                    debt=inp.debt,
+                    revenue=inp.revenue,
+                    fcff=gaps["fcff_reported"],
+                ),
+                through_cycle,
+                policy,
+            )[0],
+            "serial_acquirer": bool(gaps["serial"]["serial_acquirer"]),
+            "acquisition_avg_5y": gaps["serial"]["acquisition_avg_5y"],
+            "acquisition_sum_5y": gaps["serial"]["acquisition_sum_5y"],
+            "fcff_sum_5y": gaps["serial"]["fcff_sum_5y"],
+            "acquisition_years_material": gaps["serial"]["acquisition_years_material"],
+            "serial_acquirer_basis": gaps["serial"]["serial_acquirer_basis"],
+            "growth_capex_applied": bool(gaps["growth"]["growth_capex_applied"]),
+            "growth_capex0": growth_capex0,
+            "capex_latest": gaps["growth"]["capex_latest"],
+            "da_latest": gaps["growth"]["da_latest"],
+            "growth_capex_basis": gaps["growth"]["growth_capex_basis"],
+            "cash_basis": inp.cash_basis,
+            "cash_tag": inp.cash_tag,
+            "restricted_cash": inp.restricted_cash,
+            "client_funds_cash": inp.client_funds_cash,
             "g1": g1,
             "g1_basis": g_basis,
             "terminal_growth": gt,
@@ -1419,7 +1828,7 @@ def value(
 
 def format_text(result: dict[str, Any]) -> str:
     if result.get("status") != "valued":
-        return f"Valuation v2 (Phase 1b-2): not valued — {result.get('reason')}."
+        return f"Valuation v2 (Phase 1b-3): not valued — {result.get('reason')}."
     s = result["scenarios"]
     r = result["rates"]
     beta = r.get("beta")
@@ -1430,7 +1839,7 @@ def format_text(result: dict[str, Any]) -> str:
     dcf_base = result.get("dcf_base", s["base"]["per_share"])
     dcf_bull = result.get("dcf_bull", s["bull"]["per_share"])
     lines = [
-        "Valuation v2 (Phase 1b-2, code-computed; use these numbers verbatim, do not set your own fair value or rating):",
+        "Valuation v2 (Phase 1b-3, code-computed; use these numbers verbatim, do not set your own fair value or rating):",
         f"- FCFF0 {result['fcff0']:.4g} ({result['fcff0_basis']}); g1 {result['g1']:.2%} ({result['g1_basis']}); "
         f"fade bucket {result['bucket']} ({result.get('bucket_basis', '')}; {result['fade_path']} path); "
         f"terminal growth {result['terminal_growth']:.2%}.",
@@ -1480,6 +1889,23 @@ def format_text(result: dict[str, Any]) -> str:
     lines.append(
         f"- Terminal value share of EV (base) {s['base']['tv_share']:.0%}. Rating (by rule): {result['rating']}."
     )
+    if result.get("serial_acquirer"):
+        lines.append(
+            f"- Serial acquirer: 5y average acquisition spend "
+            f"{float(result.get('acquisition_avg_5y') or 0.0):.4g} charged to FCFF0 "
+            f"({result.get('serial_acquirer_basis')})."
+        )
+    if result.get("growth_capex_applied"):
+        lines.append(
+            f"- Growth capex: {result.get('growth_capex_basis')}; "
+            f"FCFF0 growth-capex charge {float(result.get('growth_capex0') or 0.0):.4g}."
+        )
+    if result.get("cash_basis"):
+        lines.append(
+            f"- Bridge cash basis: {result.get('cash_basis')}; "
+            f"restricted cash {float(result.get('restricted_cash') or 0.0):.4g}; "
+            f"client-fund cash {float(result.get('client_funds_cash') or 0.0):.4g}."
+        )
     if result.get("flags"):
         lines.append(f"- Flags: {', '.join(result['flags'])}.")
     return "\n".join(lines)
@@ -1513,14 +1939,36 @@ def inputs_from_record(
     interest_years = sorted(hist.get("interest", {}))
     ticker = str(record.get("ticker") or "")
     cluster = str(record.get("cluster") or "") or universe_cluster(ticker)
+    cash = num("cash") or 0.0
+    cash_basis = "screen cash"
+    cash_tag = ""
+    restricted_cash = 0.0
+    client_funds_cash = 0.0
+    try:
+        from tradingagents.dataflows.sec_companyfacts import resolve_unrestricted_cash
+
+        resolved = resolve_unrestricted_cash(payload)
+        if resolved.get("cash") is not None:
+            cash = float(resolved["cash"])
+            cash_basis = str(resolved.get("cash_basis") or "")
+            cash_tag = str(resolved.get("cash_tag") or "")
+            restricted_cash = float(resolved.get("restricted_cash") or 0.0)
+            client_funds_cash = float(resolved.get("client_funds_cash") or 0.0)
+            for flag in resolved.get("flags") or []:
+                if flag not in notes:
+                    notes.append(flag)
+    except Exception:
+        notes.append("cash_basis_assumed")
+        cash_basis = "screen cash; unrestricted tags unavailable"
+    fcff = fcff_by_year(hist, tax_used)
     return Inputs(
         ticker=ticker,
         price=price,
         shares=shares,
-        cash=num("cash") or 0.0,
+        cash=cash,
         debt=debt,
         revenue=hist.get("revenue", {}),
-        fcff=fcff_by_year(hist, tax_used),
+        fcff=fcff,
         shares_hist=hist.get("shares", {}),
         interest=num("interest_expense") or (hist["interest"][interest_years[-1]] if interest_years else None),
         tax_rate=tax,
@@ -1532,6 +1980,14 @@ def inputs_from_record(
         cluster=cluster,
         equity_fcf=equity_fcf_by_year(hist),
         period_ends=period_ends_from_companyfacts(payload),
+        cash_basis=cash_basis,
+        cash_tag=cash_tag,
+        restricted_cash=restricted_cash,
+        client_funds_cash=client_funds_cash,
+        acquisitions=hist.get("acquisitions", {}),
+        capex=hist.get("capex", {}),
+        da=hist.get("da", {}),
+        fcff_reported=fcff,
     )
 
 

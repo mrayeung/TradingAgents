@@ -105,6 +105,57 @@ _CASH = (
     # PACCAR stopped tagging the two tags above. This one is current.
     "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalentsIncludingDisposalGroupAndDiscontinuedOperations",
 )
+# Valuation v2 bridge cash. The screen still uses ``_CASH`` (newest tag wins).
+# Unrestricted corporate cash is preferred even when a combined tag is newer.
+_CASH_UNRESTRICTED = (
+    "CashAndCashEquivalentsAtCarryingValue",
+    "Cash",
+    "CashAndCashEquivalents",
+    # CPRT stopped tagging carrying-value cash in FY2019. The fair-value
+    # disclosure is the current unrestricted cash line.
+    "CashAndCashEquivalentsFairValueDisclosure",
+)
+_CASH_RESTRICTED_INCLUSIVE = (
+    "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+    "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalentsIncludingDisposalGroupAndDiscontinuedOperations",
+)
+_RESTRICTED_CASH = (
+    "RestrictedCashAndCashEquivalents",
+    "RestrictedCashAndCashEquivalentsAtCarryingValue",
+    "RestrictedCash",
+)
+_RESTRICTED_CASH_CURRENT = (
+    "RestrictedCashCurrent",
+    "RestrictedCashAndCashEquivalentsCurrent",
+)
+_RESTRICTED_CASH_NONCURRENT = (
+    "RestrictedCashNoncurrent",
+    "RestrictedCashAndCashEquivalentsNoncurrent",
+)
+# Client, clearing, settlement and broker cash. Never added to the v2 bridge.
+_CLIENT_FUNDS_CASH = (
+    "FundsHeldForClients",
+    "CashAndSecuritiesSegregatedUnderFederalAndOtherRegulations",
+    "CashSegregatedUnderFederalAndOtherRegulations",
+    "CashSegregatedUnderOtherRegulations",
+    "CashAndCashEquivalentsSegregatedUnderFederalAndOtherRegulations",
+    "GoodFaithAndMarginDepositsWithBrokerDealers",
+    "DepositsWithClearingOrganizationsAndOthers",
+)
+# Cash paid for businesses. First tag that reports a fiscal year wins that year.
+_ACQUISITIONS = (
+    "PaymentsToAcquireBusinessesNetOfCashAcquired",
+    "PaymentsToAcquireBusinessesGross",
+    "PaymentsToAcquireBusinessesAndInterestInAffiliates",
+    "PaymentsToAcquireBusinesses",
+)
+_DA_PRIMARY = (
+    "DepreciationDepletionAndAmortization",
+    "DepreciationAndAmortization",
+    "DepreciationAmortizationAndAccretionNet",
+)
+_DA_DEPRECIATION = ("Depreciation",)
+_DA_AMORTIZATION = ("AmortizationOfIntangibleAssets",)
 # Current portion is one concept. Short-term borrowings and finance leases
 # are added beside it. Commercial paper is left out so it is not stacked
 # on top of ShortTermBorrowings.
@@ -2263,6 +2314,207 @@ def _prior_net_debt_to_ebitda(gaap: dict, money: str, record: dict[str, Any]) ->
     cash = float(prior_cash_point[1]) if prior_cash_point else 0.0
     _ = prior_debt_end
     return (float(prior_debt) - cash) / ebitda
+
+
+def _latest_instant_point(gaap: dict, tags: tuple[str, ...], money: str) -> tuple[str | None, str | None, float | None]:
+    """Newest annual instant across ``tags``: (tag, period, value)."""
+    best_end = ""
+    best_tag: str | None = None
+    best_val: float | None = None
+    for tag in tags:
+        points = _points_for_tag(gaap, tag, unit=money, flow=False)
+        if not points:
+            continue
+        end, value = points[-1]
+        if end > best_end:
+            best_end = end
+            best_tag = tag
+            best_val = float(value)
+    if best_tag is None:
+        return None, None, None
+    return best_tag, best_end, best_val
+
+
+def _instant_on_period(gaap: dict, tags: tuple[str, ...], money: str, period: str | None) -> float | None:
+    """Value of the first tag that reports ``period``.
+
+    A stale prior-year balance is not reused. CPRT last tagged restricted
+    cash in FY2022; subtracting that figure from FY2026 cash understated
+    the bridge.
+    """
+    if period:
+        for tag in tags:
+            for end, value in _points_for_tag(gaap, tag, unit=money, flow=False):
+                if end == period:
+                    return float(value)
+        return None
+    _tag, _end, value = _latest_instant_point(gaap, tags, money)
+    return value
+
+
+def _restricted_cash_amount(gaap: dict, money: str, period: str | None) -> float:
+    combined = _instant_on_period(gaap, _RESTRICTED_CASH, money, period)
+    if combined is not None:
+        return abs(float(combined))
+    current = _instant_on_period(gaap, _RESTRICTED_CASH_CURRENT, money, period) or 0.0
+    noncurrent = _instant_on_period(gaap, _RESTRICTED_CASH_NONCURRENT, money, period) or 0.0
+    return abs(float(current)) + abs(float(noncurrent))
+
+
+def _client_funds_cash_amount(gaap: dict, money: str, period: str | None) -> float:
+    total = 0.0
+    for tag in _CLIENT_FUNDS_CASH:
+        value = None
+        if period:
+            for end, point in _points_for_tag(gaap, tag, unit=money, flow=False):
+                if end == period:
+                    value = float(point)
+                    break
+        if value is None:
+            points = _points_for_tag(gaap, tag, unit=money, flow=False)
+            if points and (period is None or points[-1][0][:4] == str(period)[:4]):
+                value = float(points[-1][1])
+        if value is not None:
+            total += abs(value)
+    return total
+
+
+def resolve_unrestricted_cash(payload: dict) -> dict[str, Any]:
+    """Corporate cash for the valuation v2 EV-to-equity bridge.
+
+    Prefer an unrestricted cash tag for the latest balance-sheet date. Client
+    funds, clearing deposits, settlement cash and restricted cash stay out.
+    When only a restricted-inclusive tag is current, subtract restricted and
+    client-fund cash and flag ``cash_basis_assumed``. The screen's ``cash``
+    field is unchanged.
+    """
+    gaap = _gaap(payload)
+    empty = {
+        "cash": None,
+        "period": None,
+        "cash_tag": None,
+        "cash_basis": "missing",
+        "unrestricted_cash": None,
+        "restricted_cash": 0.0,
+        "client_funds_cash": 0.0,
+        "combined_cash": None,
+        "flags": [],
+    }
+    if not gaap:
+        return empty
+    money = _money_unit(gaap)
+    u_tag, u_end, u_val = _latest_instant_point(gaap, _CASH_UNRESTRICTED, money)
+    c_tag, c_end, c_val = _latest_instant_point(gaap, _CASH_RESTRICTED_INCLUSIVE, money)
+    latest_end = max([end for end in (u_end, c_end) if end], default=None)
+    flags: list[str] = []
+    restricted = _restricted_cash_amount(gaap, money, latest_end)
+    client_funds = _client_funds_cash_amount(gaap, money, latest_end)
+    unrestricted_current = (
+        u_val is not None
+        and u_end is not None
+        and (c_end is None or u_end[:4] >= c_end[:4])
+    )
+    if unrestricted_current:
+        cash = max(0.0, float(u_val))
+        basis = f"unrestricted tag {u_tag}"
+        tag = u_tag
+        period = u_end
+        excluded = restricted + client_funds
+        if excluded > 0 and excluded >= 0.01 * max(cash, 1.0):
+            flags.append("client_funds_excluded")
+    elif c_val is not None:
+        cash = max(0.0, float(c_val) - restricted - client_funds)
+        basis = (
+            f"restricted-inclusive tag {c_tag} minus restricted cash "
+            f"{restricted:.4g} minus client-fund cash {client_funds:.4g}"
+        )
+        tag = c_tag
+        period = c_end
+        flags.append("cash_basis_assumed")
+        excluded = restricted + client_funds
+        if excluded > 0 and excluded >= 0.01 * max(float(c_val), 1.0):
+            flags.append("client_funds_excluded")
+    elif u_val is not None:
+        cash = max(0.0, float(u_val))
+        basis = f"stale unrestricted tag {u_tag}"
+        tag = u_tag
+        period = u_end
+        flags.append("cash_basis_assumed")
+    else:
+        return empty
+    return {
+        "cash": cash,
+        "period": period,
+        "cash_tag": tag,
+        "cash_basis": basis,
+        "unrestricted_cash": None if u_val is None else float(u_val),
+        "restricted_cash": restricted,
+        "client_funds_cash": client_funds,
+        "combined_cash": None if c_val is None else float(c_val),
+        "flags": flags,
+    }
+
+
+def acquisitions_by_year(payload: dict) -> dict[str, float]:
+    """Cash spent on business acquisitions, one figure per fiscal year.
+
+    ``PaymentsToAcquireBusinessesNetOfCashAcquired`` wins a year when present.
+    Synonyms fill years the primary tag does not cover (ACN after FY2020).
+    """
+    gaap = _gaap(payload)
+    if not gaap:
+        return {}
+    money = _money_unit(gaap)
+    by_year: dict[str, float] = {}
+    for tag in _ACQUISITIONS:
+        for end, value in _merged_annual_points(gaap, (tag,), unit=money, flow=True):
+            year = end[:4]
+            if year not in by_year:
+                by_year[year] = abs(float(value))
+    return by_year
+
+
+def depreciation_by_year(payload: dict) -> dict[str, float]:
+    """Cash-flow D&A by fiscal year for the growth-capex split.
+
+    Prefer a combined D&A tag. When a filer only tags depreciation (MSFT),
+    add amortization of intangibles when that tag is present for the year.
+    """
+    gaap = _gaap(payload)
+    if not gaap:
+        return {}
+    money = _money_unit(gaap)
+    primary = {
+        tag: _year_map_local(_merged_annual_points(gaap, (tag,), unit=money, flow=True))
+        for tag in _DA_PRIMARY
+    }
+    depreciation = _year_map_local(
+        _merged_annual_points(gaap, _DA_DEPRECIATION, unit=money, flow=True)
+    )
+    amortization = _year_map_local(
+        _merged_annual_points(gaap, _DA_AMORTIZATION, unit=money, flow=True)
+    )
+    years = set(depreciation) | set(amortization)
+    for series in primary.values():
+        years.update(series)
+    out: dict[str, float] = {}
+    for year in years:
+        chosen = None
+        for tag in _DA_PRIMARY:
+            if year in primary[tag]:
+                chosen = abs(float(primary[tag][year]))
+                break
+        if chosen is None and year in depreciation:
+            chosen = abs(float(depreciation[year]))
+            if year in amortization:
+                chosen += abs(float(amortization[year]))
+        if chosen is not None and chosen > 0:
+            out[year] = chosen
+    return out
+
+
+def _year_map_local(points: list[tuple[str, float]]) -> dict[str, float]:
+    return {end[:4]: float(value) for end, value in points}
 
 
 def fetch_companyfacts(ticker: str) -> dict:
