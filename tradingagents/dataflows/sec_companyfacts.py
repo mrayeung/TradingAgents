@@ -10,6 +10,7 @@ not know) is reported as ``no fundamentals source``.
 from __future__ import annotations
 
 import calendar
+import re
 from collections import Counter
 from datetime import date
 from typing import Any
@@ -28,6 +29,7 @@ _OCF = (
 _CAPEX = (
     "PaymentsToAcquirePropertyPlantAndEquipment",
     "PaymentsToAcquireOtherPropertyPlantAndEquipment",
+    "PaymentsToAcquirePropertyPlantAndEquipmentAndIntangibleAssets",
     "PaymentsForCapitalImprovements",
     "PaymentsToAcquireProductiveAssets",
     # Successor used after filers stop reporting PaymentsToAcquireProductiveAssets
@@ -260,6 +262,41 @@ _LOANS = (
     "LoansReceivableNet",
 )
 _DEPOSITS = ("Deposits", "DepositsDomestic", "InterestBearingDeposits")
+# Customer deposit liabilities. Asset-side "deposits in banks" are cash, not
+# a lending balance sheet.
+_DEPOSIT_LIABILITIES = (
+    "Deposits",
+    "DepositsLiabilities",
+    "InterestBearingDepositLiabilities",
+    "NoninterestBearingDepositLiabilities",
+    "InterestBearingDepositLiabilitiesDomestic",
+    "InterestBearingDepositLiabilitiesForeign",
+    "NoninterestBearingDepositLiabilitiesDomestic",
+    "NoninterestBearingDepositLiabilitiesForeign",
+    "CustomerDeposits",
+    "CustomerDepositsCurrent",
+)
+_LOAN_ASSETS = (
+    "LoansAndLeasesReceivableNetReportedAmount",
+    "LoansAndLeasesReceivableNetOfDeferredIncome",
+    "LoansReceivableNet",
+    "FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLoss",
+    "FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLossCurrent",
+    "NotesAndLoansReceivableNetCurrent",
+    "CreditCardReceivables",
+)
+_MARKETABLE_CURRENT = (
+    "CashCashEquivalentsAndShortTermInvestments",
+    "MarketableSecuritiesCurrent",
+    "ShortTermInvestments",
+    "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
+    "AvailableForSaleSecuritiesCurrent",
+)
+# Deposit or loan stock at or above this share of assets is a bank, card,
+# broker-sweep, or consumer-finance balance sheet. Payments networks and
+# software lenders sit below it.
+LENDING_ASSET_SHARE = 0.10
+CASH_RUNWAY_POSITIVE_QUARTERS = 999.0
 
 REIT_AFFO_CHECK = (
     "FFO proxy is net income + real-estate D&A - gains on property sales "
@@ -290,6 +327,10 @@ def sec_lookup_symbol(ticker: str) -> str | None:
 _IFRS_TO_GAAP = {
     "CashFlowsFromUsedInOperatingActivities": "NetCashProvidedByUsedInOperatingActivities",
     "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities": "PaymentsToAcquirePropertyPlantAndEquipment",
+    # Sony and other IFRS 20-F filers use this combined purchase line. The
+    # us-gaap productive-assets tag can stop years earlier.
+    "PurchaseOfPropertyPlantAndEquipmentIntangibleAssetsOtherThanGoodwillInvestmentPropertyAndOtherNoncurrentAssets": "PaymentsToAcquirePropertyPlantAndEquipment",
+    "PurchaseOfPropertyPlantAndEquipment": "PaymentsToAcquirePropertyPlantAndEquipment",
     "ExpenseFromSharebasedPaymentTransactionsWithEmployees": "ShareBasedCompensation",
     "AdjustmentsForSharebasedPayments": "ShareBasedCompensation",
     "AdjustmentsForDepreciationAndAmortisationExpense": "DepreciationDepletionAndAmortization",
@@ -406,10 +447,15 @@ def _gaap(payload: dict) -> dict:
     ifrs = facts.get("ifrs-full") or {}
     if not isinstance(ifrs, dict) or not ifrs:
         return merged
+    incoming_by_target: dict[str, Any] = {}
     for source, target in _IFRS_TO_GAAP.items():
         incoming = ifrs.get(source)
         if incoming is None:
             continue
+        previous = incoming_by_target.get(target)
+        if previous is None or _latest_annual_end(incoming) > _latest_annual_end(previous):
+            incoming_by_target[target] = incoming
+    for target, incoming in incoming_by_target.items():
         current = merged.get(target)
         if current is None or _latest_annual_end(incoming) > _latest_annual_end(current):
             merged[target] = incoming
@@ -1917,6 +1963,27 @@ def parse_companyfacts(
     diluted_filed = None
     if shares_end:
         diluted_filed = _filed_by_end(gaap, _DILUTED_SHARES, unit="shares", flow=True).get(shares_end)
+    from tradingagents.dataflows.share_basis import latest_cover_shares, scale_share_count
+
+    cover_ref = latest_cover_shares(payload)
+    share_reference = None
+    if isinstance(provider_shares, (int, float)) and not isinstance(provider_shares, bool) and provider_shares > 0:
+        share_reference = float(provider_shares)
+    elif cover_ref and cover_ref.get("shares"):
+        share_reference = float(cover_ref["shares"])
+    elif (
+        isinstance(provider_market_cap, (int, float))
+        and prior_close not in (None, 0)
+        and provider_market_cap
+    ):
+        share_reference = float(provider_market_cap) / float(prior_close)
+    else:
+        eps_guess, _eps_end = take(_EPS, unit=f"{money}/shares", flow=True)
+        ni_guess, _ni_end = take(_NET_INCOME, unit=money, flow=True)
+        if eps_guess not in (None, 0) and ni_guess not in (None, 0):
+            share_reference = abs(float(ni_guess) / float(eps_guess))
+    if shares is not None:
+        shares = scale_share_count(float(shares), share_reference)
     shares = keep("diluted_shares", shares, shares_end)
     day = as_of
     if isinstance(day, str):
@@ -2007,6 +2074,11 @@ def parse_companyfacts(
     if not share_points:
         share_points = _annual_points(gaap, _DILUTED_SHARES, unit="shares", flow=True)
         share_filed = _filed_by_end(gaap, _DILUTED_SHARES, unit="shares", flow=True)
+    if share_reference and share_points:
+        share_points = [
+            (stamp, scale_share_count(value, share_reference) or value)
+            for stamp, value in share_points
+        ]
     if split_rows:
         share_points = adjust_series(
             share_points, splits=split_rows, filed_by_end=share_filed, share_count=True
@@ -2258,6 +2330,18 @@ def parse_companyfacts(
         "period_ends": period_ends,
         "edgar_library": edgar_library,
     }
+    cash_like, cash_like_end = cash_and_marketable_securities(payload)
+    burn_ocf = latest_ocf if latest_ocf is not None else ocf
+    burn_capex = latest_capex if latest_capex is not None else capex
+    runway = compute_cash_runway(cash_like, burn_ocf, burn_capex)
+    if runway is not None and cash_like_end:
+        period_ends["cash_runway"] = cash_like_end
+    lending = lending_balance_sheet(payload)
+    record["cash_runway"] = runway
+    record["cash_and_marketable_securities"] = cash_like
+    record["deposit_liabilities"] = lending.get("deposits")
+    record["loans_receivable"] = lending.get("loans")
+    record["lending_balance_sheet"] = lending.get("lending_balance_sheet")
     record = apply_debt_policy(record, as_of)
     record["prior_net_debt_to_ebitda"] = _prior_net_debt_to_ebitda(gaap, money, record)
     return record
@@ -2377,6 +2461,153 @@ def _client_funds_cash_amount(gaap: dict, money: str, period: str | None) -> flo
         if value is not None:
             total += abs(value)
     return total
+
+
+def _latest_instant_amount(gaap: dict, tags: tuple[str, ...], money: str) -> tuple[float | None, str | None]:
+    _tag, end, value = _latest_instant_point(gaap, tags, money)
+    if value is None:
+        return None, None
+    return abs(float(value)), end
+
+
+def lending_balance_sheet(payload: dict | None) -> dict[str, Any]:
+    """Deposit and loan stocks versus assets, for the v2 Phase 2 exclusion."""
+    gaap = _gaap(payload or {})
+    empty = {
+        "deposits": None,
+        "loans": None,
+        "assets": None,
+        "deposit_share": None,
+        "loan_share": None,
+        "lending_balance_sheet": False,
+        "reason": "",
+    }
+    if not gaap:
+        return empty
+    money = _money_unit(gaap)
+    assets, assets_end = _latest_instant_amount(gaap, _ASSETS, money)
+    deposits, deposit_end = _latest_instant_amount(gaap, _DEPOSIT_LIABILITIES, money)
+    combined, combined_end = _latest_instant_amount(
+        gaap, ("Deposits", "DepositsLiabilities", "InterestBearingDepositLiabilities"), money
+    )
+    if combined is not None:
+        deposits, deposit_end = combined, combined_end
+    else:
+        parts = []
+        part_end = None
+        for tag in (
+            "InterestBearingDepositLiabilitiesDomestic",
+            "InterestBearingDepositLiabilitiesForeign",
+            "NoninterestBearingDepositLiabilitiesDomestic",
+            "NoninterestBearingDepositLiabilitiesForeign",
+            "NoninterestBearingDepositLiabilities",
+            "CustomerDeposits",
+            "CustomerDepositsCurrent",
+        ):
+            value, end = _latest_instant_amount(gaap, (tag,), money)
+            if value is None or not end:
+                continue
+            if assets_end and end[:4] < assets_end[:4]:
+                continue
+            parts.append(value)
+            part_end = end if part_end is None else max(part_end, end)
+        if parts:
+            deposits, deposit_end = sum(parts), part_end
+    loans, loan_end = _latest_instant_amount(gaap, _LOAN_ASSETS, money)
+    if deposits is not None and assets_end and deposit_end and deposit_end[:4] < assets_end[:4]:
+        deposits = None
+    if loans is not None and assets_end and loan_end and loan_end[:4] < assets_end[:4]:
+        loans = None
+    deposit_share = (deposits / assets) if deposits is not None and assets not in (None, 0) else None
+    loan_share = (loans / assets) if loans is not None and assets not in (None, 0) else None
+    lending = bool(
+        (deposit_share is not None and deposit_share >= LENDING_ASSET_SHARE)
+        or (loan_share is not None and loan_share >= LENDING_ASSET_SHARE)
+    )
+    reason = ""
+    if lending and deposit_share is not None and deposit_share >= LENDING_ASSET_SHARE:
+        reason = (
+            f"deposit liabilities {deposit_share:.1%} of assets; "
+            "lending balance sheet stays on v1 until Phase 2"
+        )
+    elif lending:
+        reason = (
+            f"loans receivable {loan_share:.1%} of assets; "
+            "lending balance sheet stays on v1 until Phase 2"
+        )
+    return {
+        "deposits": deposits,
+        "loans": loans,
+        "assets": assets,
+        "deposit_share": deposit_share,
+        "loan_share": loan_share,
+        "lending_balance_sheet": lending,
+        "reason": reason,
+    }
+
+
+def cash_and_marketable_securities(payload: dict | None) -> tuple[float | None, str | None]:
+    """Unrestricted cash plus current marketable securities."""
+    gaap = _gaap(payload or {})
+    if not gaap:
+        return None, None
+    money = _money_unit(gaap)
+    combined, combined_end = _latest_instant_amount(
+        gaap, ("CashCashEquivalentsAndShortTermInvestments",), money
+    )
+    cash, cash_end = _latest_instant_amount(gaap, _CASH_UNRESTRICTED, money)
+    if cash is None:
+        cash, cash_end = _latest_instant_amount(gaap, _CASH, money)
+    marketable = None
+    marketable_end = None
+    for tag in (
+        "MarketableSecuritiesCurrent",
+        "ShortTermInvestments",
+        "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
+        "AvailableForSaleSecuritiesCurrent",
+    ):
+        value, end = _latest_instant_amount(gaap, (tag,), money)
+        if value is None:
+            continue
+        if marketable_end is None or (end and end > marketable_end):
+            marketable, marketable_end = value, end
+    if combined is not None and (
+        cash is None or (combined_end and cash_end and combined_end[:4] >= cash_end[:4])
+    ):
+        return combined, combined_end
+    total = 0.0
+    found = False
+    period = cash_end
+    if cash is not None:
+        total += cash
+        found = True
+    if marketable is not None and (
+        cash_end is None or marketable_end is None or marketable_end[:4] >= cash_end[:4]
+    ):
+        total += marketable
+        found = True
+        if marketable_end and (period is None or marketable_end > period):
+            period = marketable_end
+    if not found:
+        return None, combined_end or cash_end
+    return total, period
+
+
+def compute_cash_runway(
+    cash_like: float | None,
+    operating_cash_flow: float | None,
+    capex: float | None,
+) -> float | None:
+    """Quarters of cash at the current burn. Cash-flow-positive names get 999."""
+    if cash_like is None or operating_cash_flow is None:
+        return None
+    spend = abs(float(capex)) if capex is not None else 0.0
+    burn = max(0.0, -(float(operating_cash_flow) - spend))
+    if burn <= 0:
+        return CASH_RUNWAY_POSITIVE_QUARTERS
+    if cash_like < 0:
+        return 0.0
+    return 4.0 * float(cash_like) / burn
 
 
 def resolve_unrestricted_cash(payload: dict) -> dict[str, Any]:
@@ -2517,8 +2748,172 @@ def _year_map_local(points: list[tuple[str, float]]) -> dict[str, float]:
     return {end[:4]: float(value) for end, value in points}
 
 
+def _fetch_companyfacts_cik(cik: str) -> dict:
+    padded = str(cik).zfill(10)
+    url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{padded}.json"
+    try:
+        body = _get(url).json()
+    except SECEdgarUnavailableError as exc:
+        if "404" in str(exc):
+            raise SECEdgarUnavailableError(NO_FUNDAMENTALS_REASON) from exc
+        raise
+    if not isinstance(body, dict):
+        raise SECEdgarUnavailableError(NO_FUNDAMENTALS_REASON)
+    return body
+
+
+def annual_history_years(payload: dict | None) -> list[str]:
+    """Distinct fiscal years with an annual revenue, operating cash flow, or asset print."""
+    gaap = _gaap(payload or {})
+    if not gaap:
+        return []
+    money = _money_unit(gaap)
+    years: set[str] = set()
+    for tags, flow in ((_REVENUE, True), (_OCF, True), (_ASSETS, False)):
+        for end, _value in _merged_annual_points(gaap, tags, unit=money, flow=flow):
+            years.add(end[:4])
+    return sorted(years)
+
+
+def companyfacts_are_sparse(payload: dict | None) -> bool:
+    """True when a successor CIK has too little annual history to screen."""
+    gaap = _gaap(payload or {})
+    years = annual_history_years(payload)
+    return (not gaap) or len(gaap) < 150 or len(years) < 3
+
+
+def merge_companyfacts(successor: dict, predecessor: dict) -> dict:
+    """Predecessor history plus any newer successor facts, tag by tag."""
+    merged = {
+        "cik": successor.get("cik") or predecessor.get("cik"),
+        "entityName": successor.get("entityName") or predecessor.get("entityName"),
+        "facts": {},
+        "predecessor_cik": str(predecessor.get("cik") or ""),
+        "successor_cik": str(successor.get("cik") or ""),
+    }
+    succ_facts = successor.get("facts") if isinstance(successor.get("facts"), dict) else {}
+    pred_facts = predecessor.get("facts") if isinstance(predecessor.get("facts"), dict) else {}
+    taxonomies = set(succ_facts) | set(pred_facts)
+    for taxonomy in taxonomies:
+        succ_tax = succ_facts.get(taxonomy) if isinstance(succ_facts.get(taxonomy), dict) else {}
+        pred_tax = pred_facts.get(taxonomy) if isinstance(pred_facts.get(taxonomy), dict) else {}
+        out_tax: dict = {}
+        for tag in set(succ_tax) | set(pred_tax):
+            succ_node = succ_tax.get(tag) if isinstance(succ_tax.get(tag), dict) else {}
+            pred_node = pred_tax.get(tag) if isinstance(pred_tax.get(tag), dict) else {}
+            succ_units = succ_node.get("units") if isinstance(succ_node.get("units"), dict) else {}
+            pred_units = pred_node.get("units") if isinstance(pred_node.get("units"), dict) else {}
+            units: dict = {}
+            for unit in set(succ_units) | set(pred_units):
+                rows = []
+                for source in (pred_units.get(unit) or [], succ_units.get(unit) or []):
+                    if isinstance(source, list):
+                        rows.extend(row for row in source if isinstance(row, dict))
+                units[unit] = rows
+            node = dict(pred_node or succ_node)
+            node["units"] = units
+            out_tax[tag] = node
+        merged["facts"][taxonomy] = out_tax
+    return merged
+
+
+_HOLDING_NAME_WORDS = {
+    "holdings",
+    "holding",
+    "group",
+    "corp",
+    "corporation",
+    "inc",
+    "incorporated",
+    "company",
+    "co",
+    "ltd",
+    "plc",
+    "the",
+    "lp",
+}
+
+
+def _company_name_key(name: str) -> str:
+    spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(name or ""))
+    tokens = re.findall(r"[a-z0-9]+", spaced.casefold())
+    kept = [token for token in tokens if token not in _HOLDING_NAME_WORDS]
+    return "".join(kept)
+
+
+def _search_company_ciks(query: str) -> list[tuple[str, str]]:
+    """SEC company-search hits as ``(cik, title)``. Empty on any failure."""
+    text = " ".join(str(query or "").split())
+    if not text:
+        return []
+    from urllib.parse import quote
+
+    url = (
+        "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&company="
+        f"{quote(text)}&type=10-K&dateb=&owner=exclude&count=20&output=atom"
+    )
+    try:
+        raw = _get(url).text
+    except Exception:
+        return []
+    hits: list[tuple[str, str]] = []
+    cik_match = re.search(r"<cik>(\d+)</cik>", raw, flags=re.IGNORECASE)
+    name_match = re.search(r"<conformed-name>([^<]+)</conformed-name>", raw, flags=re.IGNORECASE)
+    if cik_match:
+        hits.append((cik_match.group(1).zfill(10), name_match.group(1) if name_match else ""))
+        return hits
+    for cik, title in re.findall(
+        r"CIK=(\d+).*?<title[^>]*>([^<]+)</title>",
+        raw,
+        flags=re.IGNORECASE | re.DOTALL,
+    ):
+        hits.append((str(cik).zfill(10), title))
+    return hits
+
+
+def find_predecessor_cik(
+    successor_cik: str,
+    successor_name: str,
+    *,
+    search_hits: list[tuple[str, str]] | None = None,
+) -> str | None:
+    """Predecessor CIK whose name matches the successor after dropping Holdings."""
+    succ = str(successor_cik).zfill(10)
+    key = _company_name_key(successor_name)
+    if not key:
+        return None
+    spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", successor_name or "")
+    queries = [successor_name, spaced, " ".join(
+        token for token in re.findall(r"[A-Za-z0-9]+", spaced) if token.casefold() not in _HOLDING_NAME_WORDS
+    )]
+    hits = list(search_hits) if search_hits is not None else []
+    if search_hits is None:
+        seen_q = set()
+        for query in queries:
+            folded = query.casefold().strip()
+            if not folded or folded in seen_q:
+                continue
+            seen_q.add(folded)
+            hits.extend(_search_company_ciks(query))
+    candidates: list[str] = []
+    for cik, title in hits:
+        padded = str(cik).zfill(10)
+        if padded == succ:
+            continue
+        title_key = _company_name_key(title) if title else ""
+        if title_key and title_key != key and key not in title_key and title_key not in key:
+            continue
+        if padded not in candidates:
+            candidates.append(padded)
+    return candidates[0] if candidates else None
+
+
 def fetch_companyfacts(ticker: str) -> dict:
-    """GET companyfacts for one SEC ticker. Raises when the filer is absent."""
+    """GET companyfacts for one SEC ticker. Raises when the filer is absent.
+
+    When the ticker map points at a sparse successor CIK after a holding-
+    company reorganization, predecessor facts are merged in.
+    """
     symbol = sec_lookup_symbol(ticker)
     if symbol is None:
         raise SECEdgarUnavailableError(NO_FUNDAMENTALS_REASON)
@@ -2528,13 +2923,25 @@ def fetch_companyfacts(ticker: str) -> dict:
         if "not found in SEC EDGAR" in str(exc):
             raise SECEdgarUnavailableError(NO_FUNDAMENTALS_REASON) from exc
         raise
-    url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
-    try:
-        body = _get(url).json()
-    except SECEdgarUnavailableError as exc:
-        if "404" in str(exc):
-            raise SECEdgarUnavailableError(NO_FUNDAMENTALS_REASON) from exc
-        raise
-    if not isinstance(body, dict) or not _gaap(body):
+    body = _fetch_companyfacts_cik(cik)
+    if not _gaap(body):
         raise SECEdgarUnavailableError(NO_FUNDAMENTALS_REASON)
-    return body
+    if not companyfacts_are_sparse(body):
+        return body
+    try:
+        from tradingagents.dataflows.sec_edgar import _get_submissions
+
+        submissions = _get_submissions(cik)
+        name = str(submissions.get("name") or body.get("entityName") or "")
+    except Exception:
+        name = str(body.get("entityName") or "")
+    predecessor = find_predecessor_cik(cik, name)
+    if not predecessor:
+        return body
+    try:
+        older = _fetch_companyfacts_cik(predecessor)
+    except Exception:
+        return body
+    if len(annual_history_years(older)) <= len(annual_history_years(body)):
+        return body
+    return merge_companyfacts(body, older)

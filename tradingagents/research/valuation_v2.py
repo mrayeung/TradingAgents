@@ -59,8 +59,19 @@ V2_FRAMEWORKS = frozenset(
 )
 THROUGH_CYCLE = frozenset({"through_cycle_dcf"})
 # Groups that use a DCF framework today but stay on v1 in Phase 1.
-# Midstream stays on v1 until Phase 2.
-EXCLUDED_GROUPS = frozenset({"pharma_large", "biotech_basket2", "managed_care", "midstream"})
+# Midstream and LNG / energy infrastructure stay on v1 until Phase 2.
+EXCLUDED_GROUPS = frozenset({"pharma_large", "biotech_basket2", "managed_care", "midstream", "lng"})
+# Cluster labels for contracted energy infrastructure. Midstream is already
+# excluded by KPI group; the cluster rule catches a remapped row.
+ENERGY_INFRA_CLUSTERS = frozenset(
+    {
+        "midstream",
+        "lng export",
+        "lng",
+        "lng terminals",
+        "energy infrastructure",
+    }
+)
 # Groups on a through-cycle framework that v2 values with the standard fade.
 # Recommended after the 2026-12-18 pilot (EME/FIX), pending owner sign-off: industrial compounders
 # have structurally higher margins; mid-cycle averaging undervalued them.
@@ -72,6 +83,27 @@ EXCLUDED_TICKERS = frozenset({"SOFI", "NU", "AFRM", "CRWV", "NBIS", "IREN"})
 # Railroads (UNP, CP) and waste stay on the standard fade. Screen outcomes
 # are unchanged: this routing is v2-only.
 LTL_THROUGH_CYCLE_CLUSTERS = frozenset({"freight"})
+# Memory, storage, refiners, and oilfield services are true cyclicals.
+# Technology/Storage is disk and flash; Real Estate/Storage is a REIT and
+# is kept off this path by KPI group.
+THROUGH_CYCLE_CLUSTERS = frozenset(
+    {
+        "freight",
+        "memory",
+        "storage",
+        "refiners",
+        "energy equipment",
+    }
+)
+# KPI groups that are cyclical even when the cluster label is missing on the
+# live screen record. Semis stay on the framework/cluster rule so a future
+# structural-growth split is not forced through-cycle by group alone.
+THROUGH_CYCLE_GROUPS = frozenset({"refiners", "oilfield_services"})
+MIN_VALUATION_YEARS = 7
+# A spin or restructuring that cuts revenue and does not recover is a new
+# usable-history start. A one-year cyclical dip that recovers is not.
+STRUCTURAL_REVENUE_DROP = 0.55
+STRUCTURAL_REVENUE_RECOVERY = 0.70
 # Long-run window for the slump guard: the longest available from 10 down to
 # 7 years (SEC companyfacts history is often one year short of a full 10).
 LONG_WINDOW_YEARS = (10, 9, 8, 7)
@@ -174,17 +206,48 @@ def _captive_tickers() -> set[str]:
     return found
 
 
-def eligible(ticker: str | None, framework: str, group: str) -> tuple[bool, str]:
+def eligible(
+    ticker: str | None,
+    framework: str,
+    group: str,
+    cluster: str | None = None,
+    payload: dict | None = None,
+    record: dict | None = None,
+) -> tuple[bool, str]:
     if framework not in V2_FRAMEWORKS:
         return False, f"framework {framework} is not a Phase 1 DCF"
     if group in EXCLUDED_GROUPS:
         return False, f"group {group} stays on v1 in Phase 1"
+    label = (cluster or "").strip().lower()
+    if not label:
+        label = universe_cluster(ticker).strip().lower()
+    if label in ENERGY_INFRA_CLUSTERS or group in {"lng", "midstream"}:
+        return False, f"cluster {label or group} stays on v1 until Phase 2"
     symbol = (ticker or "").upper()
     if symbol in EXCLUDED_TICKERS:
         return False, f"{symbol} stays on v1 in Phase 1"
     if symbol and symbol in _captive_tickers():
         return False, f"{symbol} is captive finance; stays on v1 in Phase 1"
+    lending_reason = _lending_exclusion(payload, record)
+    if lending_reason:
+        return False, lending_reason
     return True, ""
+
+
+def _lending_exclusion(payload: dict | None, record: dict | None) -> str:
+    if isinstance(record, dict) and record.get("lending_balance_sheet"):
+        return "deposit-taking or lending balance sheet stays on v1 until Phase 2"
+    if payload is None:
+        return ""
+    try:
+        from tradingagents.dataflows.sec_companyfacts import lending_balance_sheet
+
+        lending = lending_balance_sheet(payload)
+    except Exception:
+        return ""
+    if lending.get("lending_balance_sheet"):
+        return str(lending.get("reason") or "lending balance sheet stays on v1 until Phase 2")
+    return ""
 
 
 def enabled_for(ticker: str | None, env: dict[str, str] | None = None) -> bool:
@@ -196,18 +259,24 @@ def enabled_for(ticker: str | None, env: dict[str, str] | None = None) -> bool:
 
 def universe_cluster(ticker: str | None) -> str:
     """Cluster label from ``config/universe.csv``, or empty when unknown."""
+    _tab, cluster = universe_tab_cluster(ticker)
+    return cluster
+
+
+def universe_tab_cluster(ticker: str | None) -> tuple[str, str]:
+    """``(tab, cluster)`` from ``config/universe.csv``, or empty strings."""
     symbol = (ticker or "").upper()
     if not symbol:
-        return ""
+        return "", ""
     try:
         from tradingagents.research.universe import load_universe
 
         for row in load_universe():
             if row.ticker == symbol:
-                return row.cluster
+                return str(row.tab or ""), str(row.cluster or "")
     except Exception:
-        return ""
-    return ""
+        return "", ""
+    return "", ""
 
 
 def is_ltl_trucking(ticker: str | None, cluster: str | None = None) -> bool:
@@ -218,12 +287,58 @@ def is_ltl_trucking(ticker: str | None, cluster: str | None = None) -> bool:
     return label in LTL_THROUGH_CYCLE_CLUSTERS
 
 
+def is_through_cycle_cluster(
+    ticker: str | None, cluster: str | None = None, group: str | None = None
+) -> bool:
+    """Cluster-based through-cycle routing for cyclical industries."""
+    if (group or "") == "reits":
+        return False
+    label = (cluster or "").strip().lower()
+    tab = ""
+    if not label:
+        tab, label = universe_tab_cluster(ticker)
+        label = label.strip().lower()
+        tab = tab.strip().lower()
+    elif label == "storage":
+        tab, _cluster = universe_tab_cluster(ticker)
+        tab = tab.strip().lower()
+    if label == "storage" and tab and tab != "technology":
+        return False
+    return label in THROUGH_CYCLE_CLUSTERS
+
+
 def uses_through_cycle(
     framework: str, group: str, ticker: str | None = None, cluster: str | None = None
 ) -> bool:
-    if is_ltl_trucking(ticker, cluster):
+    if is_ltl_trucking(ticker, cluster) or is_through_cycle_cluster(ticker, cluster, group):
+        return True
+    if (group or "") in THROUGH_CYCLE_GROUPS:
         return True
     return framework in THROUGH_CYCLE and group not in STANDARD_FADE_GROUPS
+
+
+def usable_history_years(revenue: dict[str, float], fcff: dict[str, float]) -> list[str]:
+    """Fiscal years that can support a DCF, after a spin or short listing.
+
+    Years are the intersection of revenue and FCFF. After the latest
+    structural revenue break that does not recover, only the post-break
+    years count.
+    """
+    years = sorted(set(revenue) & set(fcff))
+    if len(years) < 2:
+        return years
+    break_year = None
+    for index in range(1, len(years)):
+        prev = float(revenue[years[index - 1]])
+        cur = float(revenue[years[index]])
+        if prev <= 0 or cur / prev > (1.0 - STRUCTURAL_REVENUE_DROP):
+            continue
+        later = [float(revenue[year]) for year in years[index:]]
+        if later and max(later) < STRUCTURAL_REVENUE_RECOVERY * prev:
+            break_year = years[index]
+    if break_year:
+        years = [year for year in years if year >= break_year]
+    return years
 
 
 # ── inputs ───────────────────────────────────────────────────────────────────
@@ -269,11 +384,18 @@ def _year_map(points: list[tuple[str, float]]) -> dict[str, float]:
     return {end[:4]: float(value) for end, value in points}
 
 
-def history_from_companyfacts(payload: dict, splits: Any = None) -> dict[str, dict[str, float]]:
+def history_from_companyfacts(
+    payload: dict, splits: Any = None, fx_rate: float | None = None
+) -> dict[str, dict[str, float]]:
     """Annual revenue, OCF, capex, SBC, interest and split-adjusted diluted
     shares by fiscal year. Share counts filed before a later split are scaled
     to today's basis (the same rule the screen uses since PR #11)."""
     from tradingagents.dataflows import sec_companyfacts as sec
+    from tradingagents.dataflows.share_basis import (
+        adjust_share_count,
+        latest_cover_shares,
+        scale_share_count,
+    )
 
     gaap = sec._gaap(payload)
     money = sec._money_unit(gaap)
@@ -286,16 +408,19 @@ def history_from_companyfacts(payload: dict, splits: Any = None) -> dict[str, di
         "da": sec.depreciation_by_year(payload),
         "acquisitions": sec.acquisitions_by_year(payload),
     }
-    from tradingagents.dataflows.share_basis import adjust_share_count
-
     share_points = sec._merged_annual_points(gaap, sec._DILUTED_SHARES, unit="shares", flow=True)
     filed = sec._filed_by_end(gaap, sec._DILUTED_SHARES, unit="shares", flow=True)
-    series["shares"] = {
-        end[:4]: adjust_share_count(float(value), filed.get(end), end, splits or [])
-        for end, value in share_points
-    }
+    cover = latest_cover_shares(payload)
+    reference = float(cover["shares"]) if cover and cover.get("shares") else None
+    series["shares"] = {}
+    for end, value in share_points:
+        adjusted = adjust_share_count(float(value), filed.get(end), end, splits or [])
+        series["shares"][end[:4]] = scale_share_count(adjusted, reference) or adjusted
     if not series["interest"]:
         series["interest"] = _year_map(sec._merged_annual_points(gaap, sec._INTEREST_EXPENSE, unit=money, flow=True))
+    if money != "USD" and fx_rate not in (None, 0):
+        for key in ("revenue", "ocf", "capex", "sbc", "interest", "da", "acquisitions"):
+            series[key] = {year: float(value) * float(fx_rate) for year, value in series[key].items()}
     return series
 
 
@@ -1911,6 +2036,83 @@ def format_text(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _listing_shares(record: dict[str, Any]) -> float | None:
+    """Current shares on the listing basis, with a market-cap sanity check."""
+    from tradingagents.dataflows.share_basis import scale_share_count, share_counts_disagree
+
+    def num(key: str) -> float | None:
+        value = record.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value)
+
+    shares = num("shares_outstanding") or num("diluted_shares")
+    price = num("prior_close")
+    provider_shares = num("provider_shares")
+    provider_mcap = num("provider_market_cap")
+    implied = None
+    if provider_shares not in (None, 0):
+        implied = provider_shares
+    elif provider_mcap not in (None, 0) and price not in (None, 0):
+        implied = provider_mcap / price
+    if shares is None:
+        return implied
+    if implied not in (None, 0):
+        shares = scale_share_count(shares, implied) or shares
+        if share_counts_disagree(shares, implied) or abs(shares - implied) / implied > 0.25:
+            return implied
+    return shares
+
+
+def _listing_fx_rate(record: dict[str, Any], payload: dict) -> tuple[float | None, str]:
+    """USD per unit of reporting currency. Empty reason means conversion is ready."""
+    from tradingagents.dataflows.sec_companyfacts import _gaap, _money_unit
+
+    reporting = str(record.get("reporting_currency") or record.get("currency") or "").upper()
+    if not reporting:
+        reporting = _money_unit(_gaap(payload))
+    if reporting in {"", "USD"}:
+        return 1.0, ""
+    rate = record.get("fx_rate")
+    if isinstance(rate, (int, float)) and not isinstance(rate, bool) and rate > 0:
+        return float(rate), ""
+    try:
+        from tradingagents.dataflows.eodhd import fetch_fx_to_usd
+
+        quoted = fetch_fx_to_usd(reporting, str(record.get("prior_close_date") or "") or None)
+    except Exception:
+        quoted = None
+    if quoted and quoted.get("fx_rate"):
+        return float(quoted["fx_rate"]), ""
+    fallback = _yfinance_fx_to_usd(reporting)
+    if fallback:
+        return fallback, ""
+    return None, f"reporting currency {reporting} cannot be converted to the USD listing"
+
+
+def _yfinance_fx_to_usd(code: str) -> float | None:
+    """USD value of one unit of ``code`` from the yfinance FX fallback."""
+    symbol = (code or "").strip().upper()
+    if not symbol or symbol == "USD":
+        return 1.0
+    try:
+        import yfinance as yf
+
+        direct = yf.Ticker(f"{symbol}USD=X").history(period="5d")
+        if direct is not None and not direct.empty:
+            close = float(direct["Close"].iloc[-1])
+            if close > 0:
+                return close
+        inverse = yf.Ticker(f"USD{symbol}=X").history(period="5d")
+        if inverse is not None and not inverse.empty:
+            close = float(inverse["Close"].iloc[-1])
+            if close > 0:
+                return 1.0 / close
+    except Exception:
+        return None
+    return None
+
+
 def inputs_from_record(
     record: dict[str, Any], payload: dict, rf: float | None, splits: Any = None
 ) -> Inputs | None:
@@ -1923,11 +2125,18 @@ def inputs_from_record(
         return float(value)
 
     price = num("prior_close")
-    shares = num("shares_outstanding") or num("diluted_shares")
+    shares = _listing_shares(record)
     if not price or not shares:
         return None
-    hist = history_from_companyfacts(payload, splits)
+    fx_rate, fx_reason = _listing_fx_rate(record, payload)
+    if fx_reason:
+        record["_v2_fx_reason"] = fx_reason
+        return None
+    hist = history_from_companyfacts(payload, splits, fx_rate=fx_rate)
     debt = num("total_debt") or 0.0
+    converted = str(record.get("fx_status") or "") == "converted"
+    if fx_rate not in (None, 1.0) and not converted:
+        debt = debt * float(fx_rate)
     notes: list[str] = []
     lease = num("operating_lease_liability")
     if record.get("operating_leases_included_in_debt") and lease:
@@ -1940,6 +2149,8 @@ def inputs_from_record(
     ticker = str(record.get("ticker") or "")
     cluster = str(record.get("cluster") or "") or universe_cluster(ticker)
     cash = num("cash") or 0.0
+    if fx_rate not in (None, 1.0) and not converted:
+        cash = cash * float(fx_rate)
     cash_basis = "screen cash"
     cash_tag = ""
     restricted_cash = 0.0
@@ -1954,6 +2165,10 @@ def inputs_from_record(
             cash_tag = str(resolved.get("cash_tag") or "")
             restricted_cash = float(resolved.get("restricted_cash") or 0.0)
             client_funds_cash = float(resolved.get("client_funds_cash") or 0.0)
+            if fx_rate not in (None, 1.0):
+                cash *= float(fx_rate)
+                restricted_cash *= float(fx_rate)
+                client_funds_cash *= float(fx_rate)
             for flag in resolved.get("flags") or []:
                 if flag not in notes:
                     notes.append(flag)
@@ -1970,7 +2185,10 @@ def inputs_from_record(
         revenue=hist.get("revenue", {}),
         fcff=fcff,
         shares_hist=hist.get("shares", {}),
-        interest=num("interest_expense") or (hist["interest"][interest_years[-1]] if interest_years else None),
+        interest=(
+            (num("interest_expense") * float(fx_rate) if num("interest_expense") is not None and fx_rate not in (None, 1.0) and not converted else num("interest_expense"))
+            or (hist["interest"][interest_years[-1]] if interest_years else None)
+        ),
         tax_rate=tax,
         roic=num("roic"),
         market_cap=num("market_cap"),
@@ -1996,13 +2214,19 @@ def run_for_record(record: dict[str, Any], framework: str, group: str) -> dict[s
     ticker = record.get("ticker")
     if not enabled_for(ticker):
         return None
-    ok, why = eligible(ticker, framework, group)
+    cluster = str(record.get("cluster") or "") or universe_cluster(str(ticker) if ticker else None)
+    ok, why = eligible(ticker, framework, group, cluster=cluster, record=record)
     if not ok:
         return {"status": "not_eligible", "reason": why}
     try:
         from tradingagents.dataflows.sec_companyfacts import fetch_companyfacts
 
         payload = fetch_companyfacts(str(ticker))
+        ok, why = eligible(
+            ticker, framework, group, cluster=cluster, payload=payload, record=record
+        )
+        if not ok:
+            return {"status": "not_eligible", "reason": why}
         rf, _src = resolve_rf()
         try:
             from tradingagents.dataflows.share_basis import fetch_split_history
@@ -2012,7 +2236,19 @@ def run_for_record(record: dict[str, Any], framework: str, group: str) -> dict[s
             splits = []
         inp = inputs_from_record(record, payload, rf, splits)
         if inp is None:
-            return {"status": "not_valued", "reason": "price or shares missing"}
+            reason = str(record.get("_v2_fx_reason") or "price or shares missing")
+            return {"status": "not_valued", "reason": reason}
+        usable = usable_history_years(inp.revenue, inp.fcff)
+        if len(usable) < MIN_VALUATION_YEARS:
+            return {
+                "status": "not_valued",
+                "reason": (
+                    f"usable annual history {len(usable)}y is under "
+                    f"{MIN_VALUATION_YEARS} years"
+                ),
+                "flags": ["short_history"],
+                "usable_history_years": len(usable),
+            }
         measured = resolve_beta(str(ticker))
         inp.beta = float(measured["beta"])
         inp.beta_raw = measured.get("beta_raw")
@@ -2021,7 +2257,7 @@ def run_for_record(record: dict[str, Any], framework: str, group: str) -> dict[s
         inp.year_end_prices = resolve_year_end_prices(
             str(ticker), inp.period_ends, years
         )
-        cluster = str(record.get("cluster") or inp.cluster or "")
+        cluster = str(record.get("cluster") or inp.cluster or cluster or "")
         return value(inp, framework, group=group, cluster=cluster)
     except Exception as exc:  # never break v1 over the pilot
         return {"status": "error", "reason": f"{type(exc).__name__}: {exc}"}

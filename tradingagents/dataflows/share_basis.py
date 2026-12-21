@@ -109,6 +109,47 @@ def adjust_share_count(value: float | None, filed: Any, period_end: Any, splits:
     return float(value) * factor
 
 
+_SHARE_SCALES = (1.0, 1_000.0, 1_000_000.0, 1_000_000_000.0)
+_SHARE_SCALE_TOLERANCE = 0.35
+_SHARE_DISAGREE_RATIO = 1.5
+
+
+def scale_share_count(value: float | None, reference: float | None) -> float | None:
+    """Lift a thousands/millions XBRL print onto the same units as ``reference``.
+
+    Some 10-K weighted-average diluted counts are filed as millions (716.4
+    instead of 716,400,000). A cover or price-source count in actual shares
+    is the reference. The scale that lands within 35% of the reference wins.
+    """
+    if value is None:
+        return None
+    reported = float(value)
+    if reported <= 0:
+        return reported
+    if reference in (None, 0):
+        return reported
+    ref = abs(float(reference))
+    best = reported
+    best_gap = abs(reported - ref) / ref
+    for scale in _SHARE_SCALES:
+        scaled = reported * scale
+        gap = abs(scaled - ref) / ref
+        if gap < best_gap:
+            best = scaled
+            best_gap = gap
+    if best_gap <= _SHARE_SCALE_TOLERANCE:
+        return best
+    return reported
+
+
+def share_counts_disagree(left: float | None, right: float | None) -> bool:
+    """True when two share counts differ by more than 1.5x."""
+    if left in (None, 0) or right in (None, 0):
+        return False
+    ratio = abs(float(left)) / abs(float(right))
+    return ratio > _SHARE_DISAGREE_RATIO or ratio < 1.0 / _SHARE_DISAGREE_RATIO
+
+
 def _dei(payload: dict | None) -> dict:
     facts = (payload or {}).get("facts") if isinstance(payload, dict) else None
     if not isinstance(facts, dict):
@@ -248,19 +289,27 @@ def parse_filing_cover_shares(html: str, *, ticker: str = "") -> dict[str, Any] 
             continue
         context = contexts.get(attrs.get("contextref") or "") or {}
         member = None
+        subsidiary = False
         for item in context.get("members") or []:
             dimension = str(item.get("dimension") or "")
+            if "LegalEntityAxis" in dimension:
+                # Airline covers also tag the operating subsidiary (1,000
+                # shares). That print is not the listed parent.
+                subsidiary = True
             if "ClassOfStock" in dimension or "StatementClassOfStock" in dimension:
                 member = item.get("member")
-                break
         rows.append({
             "shares": float(value),
             "class": _class_label(member),
             "member": member,
             "end": context.get("instant"),
+            "subsidiary": subsidiary,
         })
     if not rows:
         return None
+    parent_rows = [row for row in rows if not row.get("subsidiary")]
+    if parent_rows:
+        rows = parent_rows
     latest_end = max((str(row.get("end") or "") for row in rows), default="")
     chosen = [row for row in rows if str(row.get("end") or "") == latest_end] or rows
     # One print per class. A repeated cover fact does not double-count.
@@ -515,10 +564,31 @@ def resolve_current_shares(
     filing_cover: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Pick current shares outstanding and record the basis."""
-    cover = filing_cover if isinstance(filing_cover, dict) and filing_cover.get("shares") else latest_cover_shares(payload)
+    facts_cover = latest_cover_shares(payload)
+    cover = filing_cover if isinstance(filing_cover, dict) and filing_cover.get("shares") else facts_cover
     splits = normalize_splits(splits)
+    reference = None
+    if isinstance(provider_shares, (int, float)) and not isinstance(provider_shares, bool) and provider_shares > 0:
+        reference = float(provider_shares)
+    elif facts_cover and facts_cover.get("shares"):
+        reference = float(facts_cover["shares"])
+    elif diluted_shares not in (None, 0):
+        reference = float(diluted_shares)
+    if cover and cover.get("shares") is not None:
+        scaled_cover = scale_share_count(float(cover["shares"]), reference)
+        if scaled_cover is not None:
+            cover = dict(cover)
+            cover["shares"] = scaled_cover
+        # A subsidiary 1,000-share print, or any cover 10x away from the
+        # price-source / companyfacts count, is not the listed share count.
+        if reference and share_counts_disagree(cover.get("shares"), reference):
+            if facts_cover and not share_counts_disagree(facts_cover.get("shares"), reference):
+                cover = facts_cover
+            elif isinstance(provider_shares, (int, float)) and provider_shares > 0:
+                cover = None
     if cover_shares_are_current(cover, as_of):
         shares = adjust_share_count(cover["shares"], cover.get("filed"), cover.get("end"), splits)
+        shares = scale_share_count(shares, reference) or shares
         return {
             "shares_outstanding": shares,
             "shares_outstanding_source": cover["source"],
@@ -540,6 +610,7 @@ def resolve_current_shares(
         }
     if diluted_shares not in (None, 0):
         shares = adjust_share_count(float(diluted_shares), diluted_filed, diluted_end, splits)
+        shares = scale_share_count(shares, reference) or shares
         return {
             "shares_outstanding": shares,
             "shares_outstanding_source": "diluted_shares_fallback",

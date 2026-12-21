@@ -1477,6 +1477,10 @@ def attach_sector_kpis(
     """Copy the resolved group, memo lines, and EDGAR KPIs onto a screen record."""
     raw = dict(record or {})
     symbol = ticker or raw.get("ticker")
+    if cluster:
+        raw["cluster"] = cluster
+    if tab:
+        raw["tab"] = tab
     resolution = resolve_kpi_group(
         ticker=str(symbol) if symbol else None,
         basket=basket,
@@ -1519,6 +1523,10 @@ def attach_sector_kpis(
             "ticker": raw.get("ticker") or symbol,
             "kpi_group": resolution.group,
             "valuation_model": spec["valuation_model"],
+            # The live v2 hook routes on cluster. The screen record does not
+            # carry it unless we stamp the universe row here.
+            "cluster": cluster or raw.get("cluster") or "",
+            "tab": tab or raw.get("tab") or "",
         }
     )
     raw.update(
