@@ -1,4 +1,4 @@
-"""Valuation v2, Phase 1a (behind a flag; see docs/VALUATION_V2_SPEC.md).
+"""Valuation v2, Phase 1b-1 calibration (behind a flag; see docs/VALUATION_V2_SPEC.md).
 
 Phase 1a is the smallest change that fixes v1's main error (every DCF name
 valued as ``FCF0 / (WACC - 3%)``):
@@ -8,9 +8,13 @@ valued as ``FCF0 / (WACC - 3%)``):
 2. An EV-to-equity bridge: EV + cash - total debt, over current shares.
 3. Ratings set by code from the margin of safety, not by the agents.
 
-Deferred to Phase 1b: beta, ROIC-persistence buckets, the value-driver
-terminal value, reverse DCF, the historical P/FCF band, the bounded AI
-schema, working-capital smoothing, and serial-acquirer adjustments.
+Phase 1b-1 adds the calibration rules from the 2026-12-20 out-of-sample
+plan: measured beta, 5-year ROIC-persistence buckets, the temporary-slump
+growth guard, and LTL trucking on the through-cycle path.
+
+Deferred to later 1b PRs: the value-driver terminal value, reverse DCF,
+the historical P/FCF band, the bounded AI schema, working-capital
+smoothing, serial-acquirer adjustments, and unrestricted-cash tags.
 
 Off by default. ``TRADINGAGENTS_VALUATION_V2`` turns it on: ``all`` for every
 eligible name, or a comma-separated ticker list for the pilot. When the
@@ -53,12 +57,27 @@ EXCLUDED_GROUPS = frozenset({"pharma_large", "biotech_basket2", "managed_care", 
 STANDARD_FADE_GROUPS = frozenset({"industrials"})
 # Digital lenders (loans are inventory) and neoclouds (negative FCF, leverage).
 EXCLUDED_TICKERS = frozenset({"SOFI", "NU", "AFRM", "CRWV", "NBIS", "IREN"})
+# LTL trucking sits in waste_rails_distribution (baseline DCF) with railroads
+# and waste. Freight volumes are cyclical, so v2 values LTL through-cycle.
+# Railroads (UNP, CP) and waste stay on the standard fade. Screen outcomes
+# are unchanged: this routing is v2-only.
+LTL_THROUGH_CYCLE_CLUSTERS = frozenset({"freight"})
+LTL_THROUGH_CYCLE_TICKERS = frozenset({"ODFL"})
+
+BETA_BENCHMARK = "SPY"
+BETA_MIN_MONTHS = 36
+BETA_BLUME_WEIGHT = 0.67
+BETA_FLOOR = 0.70
+BETA_CAP = 1.50
+ROIC_DURABLE = 0.15
+ROIC_PERSISTENCE_YEARS = 5
+ROIC_MEDIUM_YEARS = 4
 
 
 @dataclass(frozen=True)
 class Policy:
     erp: float = 0.05
-    beta: float = 1.0  # Phase 1a: market beta for everyone; Phase 1b measures it.
+    beta: float = 1.0  # Fallback when 5y monthly history vs SPY is missing.
     size_premium: float = 0.01
     size_cutoff: float = 2e9
     rf_default: float = 0.045
@@ -146,6 +165,40 @@ def enabled_for(ticker: str | None, env: dict[str, str] | None = None) -> bool:
     return not tickers or (ticker or "").upper() in tickers
 
 
+def universe_cluster(ticker: str | None) -> str:
+    """Cluster label from ``config/universe.csv``, or empty when unknown."""
+    symbol = (ticker or "").upper()
+    if not symbol:
+        return ""
+    try:
+        from tradingagents.research.universe import load_universe
+
+        for row in load_universe():
+            if row.ticker == symbol:
+                return row.cluster
+    except Exception:
+        return ""
+    return ""
+
+
+def is_ltl_trucking(ticker: str | None, cluster: str | None = None) -> bool:
+    """LTL freight is cyclical; railroads in the same KPI group are not."""
+    if (ticker or "").upper() in LTL_THROUGH_CYCLE_TICKERS:
+        return True
+    label = (cluster or "").strip().lower()
+    if not label:
+        label = universe_cluster(ticker).strip().lower()
+    return label in LTL_THROUGH_CYCLE_CLUSTERS
+
+
+def uses_through_cycle(
+    framework: str, group: str, ticker: str | None = None, cluster: str | None = None
+) -> bool:
+    if is_ltl_trucking(ticker, cluster):
+        return True
+    return framework in THROUGH_CYCLE and group not in STANDARD_FADE_GROUPS
+
+
 # ── inputs ───────────────────────────────────────────────────────────────────
 
 
@@ -165,6 +218,11 @@ class Inputs:
     market_cap: float | None = None
     rf: float | None = None
     notes: list[str] = field(default_factory=list)
+    beta: float | None = None  # Blume-adjusted and clamped; None → policy.beta
+    beta_raw: float | None = None
+    beta_basis: str = ""
+    roic_hist: dict[str, float] = field(default_factory=dict)
+    cluster: str = ""
 
 
 def _year_map(points: list[tuple[str, float]]) -> dict[str, float]:
@@ -212,6 +270,197 @@ def fcff_by_year(history: dict[str, dict[str, float]], tax_rate: float) -> dict[
     return out
 
 
+def _flow_years(gaap: dict, tags: tuple[str, ...], money: str) -> dict[str, float]:
+    from tradingagents.dataflows import sec_companyfacts as sec
+
+    return _year_map(sec._merged_annual_points(gaap, tags, unit=money, flow=True))
+
+
+def _stock_years(gaap: dict, tags: tuple[str, ...], money: str) -> dict[str, float]:
+    from tradingagents.dataflows import sec_companyfacts as sec
+
+    return _year_map(sec._merged_annual_points(gaap, tags, unit=money, flow=False))
+
+
+def _pretax_by_year(gaap: dict, money: str) -> dict[str, float]:
+    """Combined pretax, or domestic + foreign, matching the screen's latest-year rule."""
+    from tradingagents.dataflows import sec_companyfacts as sec
+
+    standard = _flow_years(gaap, sec._PRETAX, money)
+    domestic = _flow_years(gaap, sec._PRETAX_DOMESTIC, money)
+    foreign = _flow_years(gaap, sec._PRETAX_FOREIGN, money)
+    years = set(standard) | set(domestic) | set(foreign)
+    out: dict[str, float] = {}
+    for year in years:
+        combined = None
+        if year in domestic and year in foreign:
+            combined = domestic[year] + foreign[year]
+        elif year in domestic:
+            combined = domestic[year]
+        elif year in foreign:
+            combined = foreign[year]
+        if combined is not None and (year not in standard):
+            out[year] = combined
+        elif year in standard:
+            out[year] = standard[year]
+        elif combined is not None:
+            out[year] = combined
+    return out
+
+
+def _interest_by_year(gaap: dict, money: str) -> dict[str, float]:
+    from tradingagents.dataflows import sec_companyfacts as sec
+
+    expense = _flow_years(gaap, sec._INTEREST_EXPENSE, money)
+    fallback = _flow_years(gaap, sec._INTEREST_FALLBACK, money)
+    years = set(expense) | set(fallback)
+    out: dict[str, float] = {}
+    for year in years:
+        if year in expense:
+            out[year] = abs(expense[year])
+        elif year in fallback:
+            out[year] = abs(fallback[year])
+    return out
+
+
+def _debt_maps(gaap: dict, money: str) -> dict[str, dict[str, float]]:
+    from tradingagents.dataflows import sec_companyfacts as sec
+
+    tags = {
+        "long_term_noncurrent": sec._LONG_TERM_NONCURRENT,
+        "long_term_current": sec._LONG_TERM_CURRENT,
+        "capital_lease_debt": sec._CAPITAL_LEASE_DEBT,
+        "capital_lease_debt_current": sec._CAPITAL_LEASE_DEBT_CURRENT,
+        "combined_debt": sec._COMBINED_DEBT,
+        "long_term_fallback": sec._LONG_TERM_FALLBACK,
+        "debt_and_capital_lease": sec._DEBT_AND_CAPITAL_LEASE,
+        "debt_instrument_carrying": sec._DEBT_INSTRUMENT_CARRYING,
+        "short_term_borrowings": sec._SHORT_TERM,
+        "convertible_noncurrent": sec._CONVERTIBLE_NONCURRENT,
+        "convertible_current": sec._CONVERTIBLE_CURRENT,
+        "loans_payable": sec._LOANS_PAYABLE,
+        "senior_notes": sec._SENIOR_NOTES,
+        "notes_payable": sec._NOTES_PAYABLE,
+        "bank_notes": sec._BANK_NOTES,
+        "royalty_financing": sec._ROYALTY_FINANCING,
+        "finance_lease": sec._FINANCE_LEASE,
+        "finance_lease_noncurrent": sec._FINANCE_LEASE_NONCURRENT,
+        "finance_lease_current": sec._FINANCE_LEASE_CURRENT,
+    }
+    return {key: _stock_years(gaap, group, money) for key, group in tags.items()}
+
+
+def _debt_components_for_year(maps: dict[str, dict[str, float]], year: str) -> dict[str, dict[str, Any]]:
+    period = f"{year}-12-31"
+    components: dict[str, dict[str, Any]] = {}
+    for key, series in maps.items():
+        value = series.get(year)
+        components[key] = {
+            "value": value,
+            "period": period if value is not None else None,
+            "tag": key,
+        }
+    return components
+
+
+def _screen_tax_rate(tax: float | None, pretax: float | None) -> float:
+    if tax is not None and pretax not in (None, 0):
+        return min(max(tax / pretax, 0.0), 0.5)
+    return 0.21
+
+
+def _operating_capital_roic(
+    nopat: float,
+    ppe: float | None,
+    current_assets: float | None,
+    current_liabilities: float | None,
+    cash: float,
+    short_term_debt: float,
+) -> float | None:
+    """Same denominator as ``_apply_operating_capital_roic``."""
+    nwc = None
+    if current_assets is not None and current_liabilities is not None:
+        nwc = max(0.0, (current_assets - cash) - (current_liabilities - short_term_debt))
+    denominator = None
+    if ppe is not None and ppe > 0 and nwc is not None and ppe + nwc > 0:
+        denominator = ppe + nwc
+    elif ppe is not None and ppe > 0:
+        denominator = ppe
+    if denominator is None:
+        return None
+    return nopat / denominator
+
+
+def roic_by_year(payload: dict) -> dict[str, float]:
+    """Annual ROIC from companyfacts, using the screen's NOPAT / invested-capital rule.
+
+    NOPAT is operating income after the screen tax rate (effective rate
+    clamped to 0–50%, else 21%). Invested capital is equity + total debt −
+    cash. When equity or invested capital is not positive, the denominator
+    is operating capital (net PP&E plus non-negative net working capital).
+    """
+    from tradingagents.dataflows import sec_companyfacts as sec
+
+    gaap = sec._gaap(payload)
+    if not gaap:
+        return {}
+    money = sec._money_unit(gaap)
+    oi = _flow_years(gaap, sec._OP_INCOME, money)
+    tax = _flow_years(gaap, sec._TAX, money)
+    pretax = _pretax_by_year(gaap, money)
+    interest = _interest_by_year(gaap, money)
+    equity = _stock_years(gaap, sec._EQUITY, money)
+    cash = _stock_years(gaap, sec._CASH, money)
+    ppe = _stock_years(gaap, sec._PPE, money)
+    current_assets = _stock_years(gaap, sec._CURRENT_ASSETS, money)
+    current_liabilities = _stock_years(gaap, sec._CURRENT_LIABILITIES, money)
+    current_portion = _stock_years(gaap, ("LongTermDebtCurrent", "DebtCurrent"), money)
+    borrowings = _stock_years(gaap, sec._SHORT_TERM, money)
+    lease_current = _stock_years(gaap, ("FinanceLeaseLiabilityCurrent",), money)
+    debt_maps = _debt_maps(gaap, money)
+
+    years = set(oi) | set(pretax)
+    out: dict[str, float] = {}
+    for year in sorted(years):
+        operating_income = oi.get(year)
+        if operating_income is None and year in pretax and year in interest:
+            operating_income = pretax[year] + interest[year]
+        if operating_income is None:
+            continue
+        tax_rate = _screen_tax_rate(tax.get(year), pretax.get(year))
+        nopat = float(operating_income) * (1.0 - tax_rate)
+        eq = equity.get(year)
+        cash_value = float(cash.get(year) or 0.0)
+        assembled = sec._assemble_total_debt(_debt_components_for_year(debt_maps, year), None)
+        debt = assembled.get("total_debt")
+        debt_value = float(debt) if isinstance(debt, (int, float)) else 0.0
+        invested = None
+        if eq is not None:
+            invested = float(eq) + debt_value - cash_value
+        short_term = sum(
+            abs(float(part))
+            for part in (current_portion.get(year), borrowings.get(year), lease_current.get(year))
+            if isinstance(part, (int, float))
+        )
+        negative_equity = eq is not None and eq <= 0
+        negative_invested = invested is not None and invested <= 0
+        if eq is not None and invested and not negative_equity and not negative_invested:
+            out[year] = nopat / invested
+            continue
+        if negative_equity or negative_invested or eq is None:
+            roic = _operating_capital_roic(
+                nopat,
+                ppe.get(year),
+                current_assets.get(year),
+                current_liabilities.get(year),
+                cash_value,
+                short_term,
+            )
+            if roic is not None:
+                out[year] = roic
+    return out
+
+
 def resolve_rf(policy: Policy = DEFAULT_POLICY) -> tuple[float, str]:
     raw = os.environ.get(RF_ENV)
     if raw:
@@ -233,6 +482,128 @@ def resolve_rf(policy: Policy = DEFAULT_POLICY) -> tuple[float, str]:
     return policy.rf_default, "default"
 
 
+# ── beta ─────────────────────────────────────────────────────────────────────
+
+
+def month_end_closes(points: list[tuple[str, float]]) -> dict[str, float]:
+    """Last close in each calendar month. ``points`` are ``(YYYY-MM-DD, close)``."""
+    by_month: dict[str, float] = {}
+    for day, close in sorted(points, key=lambda row: row[0]):
+        if close is None:
+            continue
+        try:
+            value = float(close)
+        except (TypeError, ValueError):
+            continue
+        if value <= 0:
+            continue
+        by_month[str(day)[:7]] = value
+    return by_month
+
+
+def monthly_returns(points: list[tuple[str, float]]) -> dict[str, float]:
+    closes = month_end_closes(points)
+    months = sorted(closes)
+    out: dict[str, float] = {}
+    for prev, cur in zip(months, months[1:], strict=False):
+        start = closes[prev]
+        if start > 0:
+            out[cur] = closes[cur] / start - 1.0
+    return out
+
+
+def raw_beta(
+    stock_returns: dict[str, float],
+    market_returns: dict[str, float],
+    min_months: int = BETA_MIN_MONTHS,
+) -> float | None:
+    keys = sorted(set(stock_returns) & set(market_returns))
+    if len(keys) < min_months:
+        return None
+    xs = [market_returns[k] for k in keys]
+    ys = [stock_returns[k] for k in keys]
+    mean_x = statistics.fmean(xs)
+    mean_y = statistics.fmean(ys)
+    var = sum((x - mean_x) ** 2 for x in xs)
+    if var <= 0:
+        return None
+    cov = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys, strict=True))
+    return cov / var
+
+
+def blume_adjust(raw: float) -> float:
+    return BETA_BLUME_WEIGHT * raw + (1.0 - BETA_BLUME_WEIGHT)
+
+
+def clamp_beta(value: float) -> float:
+    return _clamp(value, BETA_FLOOR, BETA_CAP)
+
+
+def measured_beta_from_closes(
+    stock_closes: list[tuple[str, float]],
+    market_closes: list[tuple[str, float]],
+) -> dict[str, Any]:
+    """5-year monthly beta vs the benchmark, Blume-adjusted and clamped."""
+    fallback = {
+        "beta": 1.0,
+        "beta_raw": None,
+        "beta_blume": None,
+        "beta_basis": "fallback 1.0: missing 5y monthly history vs SPY",
+    }
+    raw = raw_beta(monthly_returns(stock_closes), monthly_returns(market_closes))
+    if raw is None or not math.isfinite(raw):
+        return fallback
+    blume = blume_adjust(raw)
+    used = clamp_beta(blume)
+    basis = (
+        f"5y monthly vs SPY raw {raw:.3f}, Blume {blume:.3f}, "
+        f"clamped [{BETA_FLOOR:.2f}, {BETA_CAP:.2f}] → {used:.3f}"
+    )
+    return {"beta": used, "beta_raw": raw, "beta_blume": blume, "beta_basis": basis}
+
+
+def _daily_closes(ticker: str) -> list[tuple[str, float]]:
+    """Daily closes from the existing 5-year OHLCV cache (split- and dividend-adjusted)."""
+    from tradingagents.dataflows.stockstats_utils import load_ohlcv
+
+    frame = load_ohlcv(ticker, date.today().isoformat())
+    rows: list[tuple[str, float]] = []
+    if frame is None or getattr(frame, "empty", True):
+        return rows
+    for _, row in frame.iterrows():
+        day = str(row.get("Date") or "")[:10]
+        close = row.get("Close")
+        try:
+            value = float(close)
+        except (TypeError, ValueError):
+            continue
+        if day and value > 0:
+            rows.append((day, value))
+    return rows
+
+
+def resolve_beta(
+    ticker: str,
+    stock_closes: list[tuple[str, float]] | None = None,
+    market_closes: list[tuple[str, float]] | None = None,
+) -> dict[str, Any]:
+    """Measured beta, or 1.0 when history is missing or the price cache is offline."""
+    fallback = {
+        "beta": 1.0,
+        "beta_raw": None,
+        "beta_blume": None,
+        "beta_basis": "fallback 1.0: missing 5y monthly history vs SPY",
+    }
+    try:
+        stock = stock_closes if stock_closes is not None else _daily_closes(ticker)
+        market = market_closes if market_closes is not None else _daily_closes(BETA_BENCHMARK)
+        if not stock or not market:
+            return fallback
+        return measured_beta_from_closes(stock, market)
+    except Exception:
+        return fallback
+
+
 # ── engine ───────────────────────────────────────────────────────────────────
 
 
@@ -245,6 +616,10 @@ def _cagr(series: dict[str, float], years: int) -> float | None:
     if first <= 0 or last <= 0:
         return None
     return (last / first) ** (1 / span) - 1
+
+
+def _has_span(series: dict[str, float], years: int) -> bool:
+    return len(series) >= years + 1
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -268,24 +643,39 @@ def _window_growth(inp: Inputs, years: int) -> float | None:
     per-share revenue overstates it after big buybacks (COKE's 2024
     repurchase). The lower of the two removes both.
     """
+    if years >= 10 and not _has_span(inp.revenue, years):
+        return None
     total = _cagr(inp.revenue, years)
-    per_share = _cagr(_per_share(inp.revenue, inp.shares_hist), years) if inp.shares_hist else None
+    per_share = None
+    if inp.shares_hist:
+        share_series = _per_share(inp.revenue, inp.shares_hist)
+        if years >= 10 and not _has_span(share_series, years):
+            per_share = None
+        else:
+            per_share = _cagr(share_series, years)
     vals = [v for v in (total, per_share) if v is not None]
     return min(vals) if vals else None
 
 
 def baseline_growth(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[float, str]:
-    """Revenue-per-share growth over 3 and 5 years.
+    """Revenue growth over 3 and 5 years, with a temporary-slump guard.
 
     Revenue only, not FCFF: FCFF growth in a margin-expansion phase (EME, FIX,
     COKE in 2021-25) would be extrapolated for 7+ years. Here FCFF grows with
-    revenue at today's margin. Per share strips stock-funded deals. When the
-    two windows differ by more than 5pp, the lower is used.
+    revenue at today's margin. Each window uses the lower of total and
+    per-share revenue (1a.3). When the 3- and 5-year windows differ by more
+    than 5pp, the lower is used. If the 3-year CAGR is negative while the
+    5-year and 10-year CAGRs are positive, the 10-year CAGR is used instead
+    so a temporary slump does not lock g1 at zero.
     """
     g3 = _window_growth(inp, 3)
     g5 = _window_growth(inp, 5)
+    g10 = _window_growth(inp, 10)
+    slump = g3 is not None and g3 < 0 and g5 is not None and g5 > 0 and g10 is not None and g10 > 0
     vals = [v for v in (g3, g5) if v is not None]
-    if not vals:
+    if slump:
+        g, how = g10, "temporary-slump guard: 3y negative, 5y and 10y positive; using 10y CAGR"
+    elif not vals:
         g, how = 0.0, "no usable history"
     elif len(vals) == 2 and abs(g3 - g5) > 0.05:
         g, how = min(vals), "lower of 3y/5y (windows differ >5pp)"
@@ -294,7 +684,11 @@ def baseline_growth(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[f
     cap = policy.g1_cap_cycle if through_cycle else policy.g1_cap
     g3s = "n/a" if g3 is None else f"{g3:.2%}"
     g5s = "n/a" if g5 is None else f"{g5:.2%}"
-    return _clamp(g, 0.0, cap), f"min(revenue, revenue/share) CAGR 3y {g3s}, 5y {g5s}; {how}"
+    g10s = "n/a" if g10 is None else f"{g10:.2%}"
+    return (
+        _clamp(g, 0.0, cap),
+        f"min(revenue, revenue/share) CAGR 3y {g3s}, 5y {g5s}, 10y {g10s}; {how}",
+    )
 
 
 def starting_fcff(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[float | None, str]:
@@ -315,33 +709,74 @@ def starting_fcff(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[flo
     return latest, f"latest fiscal year {years[-1]}"
 
 
-def discount_rate(inp: Inputs, policy: Policy) -> dict[str, float]:
+def discount_rate(inp: Inputs, policy: Policy) -> dict[str, float | str | None]:
     rf = inp.rf if inp.rf is not None else policy.rf_default
+    beta = inp.beta if inp.beta is not None else policy.beta
     mcap = inp.market_cap or inp.price * inp.shares
     size = policy.size_premium if mcap and mcap < policy.size_cutoff else 0.0
-    coe = rf + policy.beta * policy.erp + size
+    coe = rf + beta * policy.erp + size
     tax = inp.tax_rate if inp.tax_rate is not None else policy.tax_default
     tax = _clamp(tax, policy.tax_floor, policy.tax_cap)
+    basis = inp.beta_basis or (
+        "measured beta" if inp.beta is not None else "default beta 1.0 (history not supplied)"
+    )
+    rates: dict[str, float | str | None] = {
+        "rf": rf,
+        "beta": beta,
+        "beta_raw": inp.beta_raw,
+        "beta_basis": basis,
+        "coe": coe,
+        "tax": tax,
+    }
     if inp.debt <= inp.cash or inp.debt <= 0:
         # Net cash: discount at the cost of equity (intentional, conservative).
-        return {"rf": rf, "coe": coe, "kd_after_tax": 0.0, "weight_debt": 0.0, "wacc": coe, "tax": tax}
+        rates.update({"kd_after_tax": 0.0, "weight_debt": 0.0, "wacc": coe})
+        return rates
     kd = (abs(inp.interest) / inp.debt) if inp.interest else rf
     kd = _clamp(kd, rf, rf + 0.06)
     wd = inp.debt / (inp.debt + mcap)
     wacc = (1 - wd) * coe + wd * kd * (1 - tax)
-    return {"rf": rf, "coe": coe, "kd_after_tax": kd * (1 - tax), "weight_debt": wd, "wacc": wacc, "tax": tax}
+    rates.update({"kd_after_tax": kd * (1 - tax), "weight_debt": wd, "wacc": wacc})
+    return rates
 
 
 def default_bucket(roic: float | None, wacc: float) -> str:
-    """Phase 1a proxy from current ROIC, capped at Medium.
+    """Fallback when fewer than 5 years of ROIC history exist.
 
-    Durable (7 high-growth years) needs evidence of ROIC persistence, which
-    Phase 1b measures. Until then the base case tops out at Medium; the bull
-    case still steps up to Durable.
+    Durable needs 5-year persistence. Until that history is available the
+    base case tops out at Medium; the bull case can still step up to Durable.
     """
     if roic is not None and roic > wacc:
         return "Medium"
     return "Short"
+
+
+def persistence_bucket(
+    roic_hist: dict[str, float] | None, current_roic: float | None, wacc: float
+) -> tuple[str, str]:
+    """Default fade bucket from measured ROIC persistence.
+
+    Durable: ROIC ≥ 15% in each of the last 5 years.
+    Medium: ROIC > WACC in at least 4 of the last 5 years.
+    Short: everything else.
+    Fewer than 5 years of history falls back to the current-ROIC proxy.
+    """
+    hist = roic_hist or {}
+    years = sorted(hist)[-ROIC_PERSISTENCE_YEARS:]
+    values = [hist[y] for y in years]
+    if len(values) < ROIC_PERSISTENCE_YEARS:
+        bucket = default_bucket(current_roic, wacc)
+        return (
+            bucket,
+            f"fallback: {len(values)} years of ROIC history (need {ROIC_PERSISTENCE_YEARS}); "
+            f"current-ROIC proxy → {bucket}",
+        )
+    if all(v >= ROIC_DURABLE for v in values):
+        return "Durable", "ROIC ≥ 15% in each of the last 5 years"
+    above = sum(1 for v in values if v > wacc)
+    if above >= ROIC_MEDIUM_YEARS:
+        return "Medium", f"ROIC > WACC in {above} of the last 5 years"
+    return "Short", f"ROIC > WACC in {above} of the last 5 years"
 
 
 def growth_path(g1: float, high_years: int, gt: float, horizon: int = 10) -> list[float]:
@@ -381,9 +816,14 @@ def rate(mos: float, bear_value: float, price: float, policy: Policy) -> str:
 
 
 def value(
-    inp: Inputs, framework: str, policy: Policy = DEFAULT_POLICY, group: str = ""
+    inp: Inputs,
+    framework: str,
+    policy: Policy = DEFAULT_POLICY,
+    group: str = "",
+    cluster: str = "",
 ) -> dict[str, Any]:
-    through_cycle = framework in THROUGH_CYCLE and group not in STANDARD_FADE_GROUPS
+    cluster = cluster or inp.cluster
+    through_cycle = uses_through_cycle(framework, group, inp.ticker, cluster)
     fcff0, fcff_basis = starting_fcff(inp, through_cycle, policy)
     out: dict[str, Any] = {
         "ticker": inp.ticker,
@@ -396,9 +836,9 @@ def value(
         return out
     g1, g_basis = baseline_growth(inp, through_cycle, policy)
     rates = discount_rate(inp, policy)
-    wacc = rates["wacc"]
-    gt = min(policy.terminal_growth_cap, rates["rf"])
-    bucket = default_bucket(inp.roic, wacc)
+    wacc = float(rates["wacc"])
+    gt = min(policy.terminal_growth_cap, float(rates["rf"]))
+    bucket, bucket_basis = persistence_bucket(inp.roic_hist, inp.roic, wacc)
     idx = _ORDER.index(bucket)
     scenarios: dict[str, dict[str, Any]] = {}
     for name, dg, dstep, dw in (
@@ -434,7 +874,11 @@ def value(
             "g1_basis": g_basis,
             "terminal_growth": gt,
             "bucket": bucket,
+            "bucket_basis": bucket_basis,
             "rates": rates,
+            "beta": rates["beta"],
+            "beta_raw": rates["beta_raw"],
+            "beta_basis": rates["beta_basis"],
             "net_cash": inp.cash - inp.debt,
             "scenarios": scenarios,
             "fair_value_base": base,
@@ -448,14 +892,20 @@ def value(
 
 def format_text(result: dict[str, Any]) -> str:
     if result.get("status") != "valued":
-        return f"Valuation v2 (Phase 1a): not valued — {result.get('reason')}."
+        return f"Valuation v2 (Phase 1b-1): not valued — {result.get('reason')}."
     s = result["scenarios"]
     r = result["rates"]
+    beta = r.get("beta")
+    beta_s = "n/a" if beta is None else f"{float(beta):.2f}"
+    raw = r.get("beta_raw")
+    raw_s = "" if raw is None else f", raw {float(raw):.2f}"
     lines = [
-        "Valuation v2 (Phase 1a, code-computed; use these numbers verbatim, do not set your own fair value or rating):",
+        "Valuation v2 (Phase 1b-1, code-computed; use these numbers verbatim, do not set your own fair value or rating):",
         f"- FCFF0 {result['fcff0']:.4g} ({result['fcff0_basis']}); g1 {result['g1']:.2%} ({result['g1_basis']}); "
-        f"fade bucket {result['bucket']} ({result['fade_path']} path); terminal growth {result['terminal_growth']:.2%}.",
-        f"- WACC {r['wacc']:.2%} (rf {r['rf']:.2%}, cost of equity {r['coe']:.2%}, debt weight {r['weight_debt']:.0%}); "
+        f"fade bucket {result['bucket']} ({result.get('bucket_basis', '')}; {result['fade_path']} path); "
+        f"terminal growth {result['terminal_growth']:.2%}.",
+        f"- WACC {float(r['wacc']):.2%} (β {beta_s}{raw_s}; rf {float(r['rf']):.2%}, "
+        f"cost of equity {float(r['coe']):.2%}, debt weight {float(r['weight_debt']):.0%}); "
         f"net cash {result['net_cash']:.4g}.",
         f"- Fair value per share: bear {s['bear']['per_share']:.2f} / base {s['base']['per_share']:.2f} / "
         f"bull {s['bull']['per_share']:.2f}; price {result['price']:.2f}; margin of safety {result['margin_of_safety']:.1%}.",
@@ -492,8 +942,10 @@ def inputs_from_record(
     tax = num("tax_rate")
     tax_used = _clamp(tax if tax is not None else Policy.tax_default, Policy.tax_floor, Policy.tax_cap)
     interest_years = sorted(hist.get("interest", {}))
+    ticker = str(record.get("ticker") or "")
+    cluster = str(record.get("cluster") or "") or universe_cluster(ticker)
     return Inputs(
-        ticker=str(record.get("ticker") or ""),
+        ticker=ticker,
         price=price,
         shares=shares,
         cash=num("cash") or 0.0,
@@ -507,6 +959,8 @@ def inputs_from_record(
         market_cap=num("market_cap"),
         rf=rf,
         notes=notes,
+        roic_hist=roic_by_year(payload),
+        cluster=cluster,
     )
 
 
@@ -532,7 +986,12 @@ def run_for_record(record: dict[str, Any], framework: str, group: str) -> dict[s
         inp = inputs_from_record(record, payload, rf, splits)
         if inp is None:
             return {"status": "not_valued", "reason": "price or shares missing"}
-        return value(inp, framework, group=group)
+        measured = resolve_beta(str(ticker))
+        inp.beta = float(measured["beta"])
+        inp.beta_raw = measured.get("beta_raw")
+        inp.beta_basis = str(measured.get("beta_basis") or "")
+        cluster = str(record.get("cluster") or inp.cluster or "")
+        return value(inp, framework, group=group, cluster=cluster)
     except Exception as exc:  # never break v1 over the pilot
         return {"status": "error", "reason": f"{type(exc).__name__}: {exc}"}
 

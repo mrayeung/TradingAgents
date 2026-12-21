@@ -54,6 +54,22 @@ def test_v1_text_unchanged_when_flag_off(monkeypatch):
     out = run_group_valuation({"ticker": "EME", "kpi_group": "staples", "sbc_adjusted_fcf": 100.0})
     assert "valuation_v2" not in out["outputs"]
     assert "Valuation v2" not in out["text"]
+    assert [row["wacc"] for row in out["outputs"]["scenarios"]] == [0.07, 0.09, 0.11]
+
+
+def test_flag_off_does_not_measure_beta_or_change_v1(monkeypatch):
+    monkeypatch.delenv(v2.FLAG_ENV, raising=False)
+
+    def boom(*_a, **_k):
+        raise AssertionError("flag-off path must not measure beta")
+
+    monkeypatch.setattr(v2, "resolve_beta", boom)
+    record = {"ticker": "ODFL", "kpi_group": "waste_rails_distribution", "sbc_adjusted_fcf": 80.0}
+    out = run_group_valuation(record)
+    assert "valuation_v2" not in out["outputs"]
+    assert out["framework"] == "baseline_dcf"
+    assert "Valuation v2" not in out["text"]
+    assert "through-cycle" not in out["text"].casefold()
 
 
 # ── eligibility ──────────────────────────────────────────────────────────────
@@ -231,6 +247,16 @@ def test_flag_on_adds_v2_block_to_valuation_stage(monkeypatch):
     import tradingagents.dataflows.share_basis as sb
 
     monkeypatch.setattr(sb, "fetch_split_history", lambda ticker: [])
+    monkeypatch.setattr(
+        v2,
+        "resolve_beta",
+        lambda ticker, stock_closes=None, market_closes=None: {
+            "beta": 1.0,
+            "beta_raw": None,
+            "beta_blume": None,
+            "beta_basis": "fallback 1.0: missing 5y monthly history vs SPY",
+        },
+    )
     record = {
         "ticker": "TEST",
         "kpi_group": "staples",
@@ -243,7 +269,7 @@ def test_flag_on_adds_v2_block_to_valuation_stage(monkeypatch):
     }
     out = run_group_valuation(record)
     assert out["outputs"]["valuation_v2"]["status"] == "valued"
-    assert "Valuation v2 (Phase 1a" in out["text"]
+    assert "Valuation v2 (Phase 1b-1" in out["text"]
     # v1 scenarios are still there alongside it.
     assert out["outputs"]["scenarios"]
 
@@ -366,3 +392,240 @@ def test_bull_case_can_reach_durable():
     res = v2.value(make(roic=0.40), "baseline_dcf")
     assert res["bucket"] == "Medium"
     assert res["scenarios"]["bull"]["bucket"] == "Durable"
+    assert "fallback" in res["bucket_basis"]
+
+
+# ── 1b-1 calibration ─────────────────────────────────────────────────────────
+
+
+def _month_ends(n_returns: int, start="2019-01"):
+    year, month = (int(p) for p in start.split("-"))
+    out = []
+    for _ in range(n_returns + 1):
+        out.append(f"{year:04d}-{month:02d}-28")
+        month += 1
+        if month == 13:
+            month = 1
+            year += 1
+    return out
+
+
+def _closes_from_returns(returns, start_price=100.0):
+    days = _month_ends(len(returns))
+    price = start_price
+    points = [(days[0], price)]
+    for day, ret in zip(days[1:], returns, strict=True):
+        price *= 1.0 + ret
+        points.append((day, price))
+    return points
+
+
+def test_blume_adjustment_and_clamp():
+    assert v2.blume_adjust(1.0) == pytest.approx(1.0)
+    assert v2.blume_adjust(1.2) == pytest.approx(0.67 * 1.2 + 0.33)
+    assert v2.clamp_beta(v2.blume_adjust(0.20)) == pytest.approx(0.70)
+    assert v2.clamp_beta(v2.blume_adjust(2.50)) == pytest.approx(1.50)
+    assert v2.clamp_beta(v2.blume_adjust(1.20)) == pytest.approx(0.67 * 1.2 + 0.33)
+
+
+def test_measured_beta_from_five_year_monthly_returns():
+    market = [0.01 if i % 2 == 0 else -0.008 for i in range(60)]
+    stock = [1.2 * r for r in market]
+    measured = v2.measured_beta_from_closes(_closes_from_returns(stock), _closes_from_returns(market))
+    assert measured["beta_raw"] == pytest.approx(1.2, abs=1e-9)
+    assert measured["beta_blume"] == pytest.approx(0.67 * 1.2 + 0.33)
+    assert measured["beta"] == pytest.approx(0.67 * 1.2 + 0.33)
+    assert "Blume" in measured["beta_basis"]
+
+
+def test_measured_beta_clamps_high_and_low_raw():
+    market = [0.01 if i % 2 == 0 else -0.01 for i in range(60)]
+    high = v2.measured_beta_from_closes(
+        _closes_from_returns([2.5 * r for r in market]), _closes_from_returns(market)
+    )
+    low = v2.measured_beta_from_closes(
+        _closes_from_returns([0.2 * r for r in market]), _closes_from_returns(market)
+    )
+    assert high["beta_raw"] == pytest.approx(2.5, abs=1e-9)
+    assert high["beta"] == pytest.approx(1.50)
+    assert low["beta_raw"] == pytest.approx(0.2, abs=1e-9)
+    assert low["beta"] == pytest.approx(0.70)
+
+
+def test_beta_missing_history_falls_back_to_one():
+    market = [0.01] * 10
+    stock = [0.012] * 10
+    measured = v2.measured_beta_from_closes(_closes_from_returns(stock), _closes_from_returns(market))
+    assert measured["beta"] == 1.0
+    assert measured["beta_raw"] is None
+    assert "fallback 1.0" in measured["beta_basis"]
+    offline = v2.resolve_beta("TEST", stock_closes=[], market_closes=[])
+    assert offline["beta"] == 1.0
+
+
+def test_resolve_beta_offline_loader_falls_back(monkeypatch):
+    def boom(_ticker):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(v2, "_daily_closes", boom)
+    measured = v2.resolve_beta("EME")
+    assert measured["beta"] == 1.0
+    assert "fallback 1.0" in measured["beta_basis"]
+
+
+def test_discount_rate_uses_measured_beta():
+    high = v2.discount_rate(make(beta=1.40, beta_raw=1.60, beta_basis="measured"), v2.Policy())
+    base = v2.discount_rate(make(), v2.Policy())
+    assert high["beta"] == pytest.approx(1.40)
+    assert high["coe"] - base["coe"] == pytest.approx(0.40 * 0.05)
+    assert high["beta_raw"] == pytest.approx(1.60)
+
+
+def test_roic_persistence_durable_medium_short():
+    durable = {str(2021 + i): 0.18 for i in range(5)}
+    medium = {str(2021 + i): (0.12 if i else 0.08) for i in range(5)}  # 4 of 5 > 9% WACC
+    short = {str(2021 + i): (0.12 if i < 3 else 0.04) for i in range(5)}  # 3 of 5
+    assert v2.persistence_bucket(durable, 0.18, 0.09)[0] == "Durable"
+    assert v2.persistence_bucket(medium, 0.12, 0.09)[0] == "Medium"
+    assert v2.persistence_bucket(short, 0.04, 0.09)[0] == "Short"
+    # 15% exactly in every year is Durable even if WACC is higher.
+    floor = {str(2021 + i): 0.15 for i in range(5)}
+    assert v2.persistence_bucket(floor, 0.15, 0.16)[0] == "Durable"
+
+
+def test_roic_persistence_fallback_without_five_years():
+    bucket, basis = v2.persistence_bucket({"2024": 0.20, "2025": 0.22}, 0.22, 0.09)
+    assert bucket == "Medium"
+    assert "fallback" in basis and "need 5" in basis
+    bucket, basis = v2.persistence_bucket({}, 0.05, 0.09)
+    assert bucket == "Short" and "fallback" in basis
+
+
+def test_value_uses_durable_when_roic_persists():
+    hist = {str(2021 + i): 0.20 for i in range(5)}
+    res = v2.value(make(roic=0.20, roic_hist=hist), "baseline_dcf")
+    assert res["bucket"] == "Durable"
+    assert res["scenarios"]["bear"]["bucket"] == "Medium"
+    assert "15%" in res["bucket_basis"]
+
+
+def _roic_payload(roic_target=0.20, years=range(2021, 2026)):
+    """Invested capital 500, tax 21% → ROIC ≈ target when OI = target * 500 / 0.79."""
+    from tradingagents.dataflows import sec_companyfacts as sec
+
+    def fact(vals, instant=False):
+        rows = []
+        for y, v in vals.items():
+            row = {"end": f"{y}-12-31", "val": v, "form": "10-K", "fp": "FY", "fy": y, "filed": f"{y + 1}-02-15"}
+            if not instant:
+                row["start"] = f"{y}-01-01"
+            rows.append(row)
+        return {"units": {"USD": rows}}
+
+    oi = roic_target * 500.0 / 0.79
+    return {
+        "facts": {
+            "us-gaap": {
+                sec._OP_INCOME[0]: fact(dict.fromkeys(years, oi)),
+                sec._TAX[0]: fact(dict.fromkeys(years, 21.0)),
+                sec._PRETAX[0]: fact(dict.fromkeys(years, 100.0)),
+                sec._EQUITY[0]: fact(dict.fromkeys(years, 400.0), instant=True),
+                sec._CASH[0]: fact(dict.fromkeys(years, 0.0), instant=True),
+                sec._LONG_TERM_NONCURRENT[0]: fact(dict.fromkeys(years, 100.0), instant=True),
+            }
+        }
+    }
+
+
+def test_roic_by_year_matches_screen_formula():
+    hist = v2.roic_by_year(_roic_payload(0.20))
+    assert sorted(hist) == [str(y) for y in range(2021, 2026)]
+    for value in hist.values():
+        assert value == pytest.approx(0.20, rel=1e-6)
+    bucket, basis = v2.persistence_bucket(hist, 0.20, 0.09)
+    assert bucket == "Durable" and "15%" in basis
+
+
+def test_temporary_slump_guard_uses_ten_year_cagr():
+    # Grow through 2022, then a 3-year decline that still leaves 5y and 10y positive.
+    rev = {str(2015 + i): 100.0 * 1.08**i for i in range(6)}  # 2015-2020
+    rev.update({"2021": 160.0, "2022": 175.0, "2023": 165.0, "2024": 155.0, "2025": 150.0})
+    inp = make(revenue=rev, fcff={y: v * 0.1 for y, v in rev.items()})
+    g3 = v2._window_growth(inp, 3)
+    g5 = v2._window_growth(inp, 5)
+    g10 = v2._window_growth(inp, 10)
+    assert g3 < 0 < g5 and g10 > 0
+    g, basis = v2.baseline_growth(inp, through_cycle=False, policy=v2.Policy())
+    assert g == pytest.approx(min(g10, 0.20))
+    assert "temporary-slump guard" in basis and "10y" in basis
+
+
+def test_temporary_slump_guard_does_not_fire_when_five_year_also_negative():
+    rev = {str(2015 + i): 200.0 - 5.0 * i for i in range(11)}
+    inp = make(revenue=rev, fcff=dict.fromkeys(rev, 10.0))
+    g, basis = v2.baseline_growth(inp, False, v2.Policy())
+    assert g == 0.0
+    assert "temporary-slump guard" not in basis
+
+
+def test_temporary_slump_guard_does_not_fire_without_ten_year_history():
+    rev = {"2020": 100.0, "2021": 110.0, "2022": 120.0, "2023": 115.0, "2024": 108.0, "2025": 100.0}
+    inp = make(revenue=rev, fcff=dict.fromkeys(rev, 10.0))
+    g3 = v2._window_growth(inp, 3)
+    assert g3 < 0
+    _g, basis = v2.baseline_growth(inp, False, v2.Policy())
+    assert "temporary-slump guard" not in basis
+    assert "10y n/a" in basis
+
+
+def test_temporary_slump_guard_does_not_fire_when_three_year_is_positive():
+    rev = {str(2015 + i): 100.0 * 1.06**i for i in range(11)}
+    g, basis = v2.baseline_growth(make(revenue=rev), False, v2.Policy())
+    assert g == pytest.approx(0.06)
+    assert "temporary-slump guard" not in basis
+
+
+def test_ltl_trucking_uses_through_cycle_railroads_stay_baseline():
+    hist = {
+        "revenue": {str(2016 + i): 1000.0 for i in range(10)},
+        "fcff": {str(2016 + i): (300.0 if i == 9 else 100.0) for i in range(10)},
+    }
+    odfl = v2.value(
+        make(ticker="ODFL", cluster="Freight", **hist),
+        "baseline_dcf",
+        group="waste_rails_distribution",
+        cluster="Freight",
+    )
+    unp = v2.value(
+        make(ticker="UNP", cluster="Rails", **hist),
+        "baseline_dcf",
+        group="waste_rails_distribution",
+        cluster="Rails",
+    )
+    cp = v2.value(
+        make(ticker="CP", cluster="Rails", **hist),
+        "baseline_dcf",
+        group="waste_rails_distribution",
+        cluster="Rails",
+    )
+    wm = v2.value(
+        make(ticker="WM", cluster="Waste", **hist),
+        "baseline_dcf",
+        group="waste_rails_distribution",
+        cluster="Waste",
+    )
+    assert odfl["fade_path"] == "through-cycle"
+    assert "mid-cycle" in odfl["fcff0_basis"]
+    assert unp["fade_path"] == cp["fade_path"] == wm["fade_path"] == "standard"
+    assert v2.uses_through_cycle("baseline_dcf", "waste_rails_distribution", "ODFL", "Freight")
+    assert not v2.uses_through_cycle("baseline_dcf", "waste_rails_distribution", "UNP", "Rails")
+    # Screen framework for the shared KPI group is unchanged.
+    from tradingagents.research.sector_kpis import framework_id, group_spec
+
+    assert framework_id(group_spec("waste_rails_distribution")["valuation_model"]) == "baseline_dcf"
+
+
+def test_format_text_shows_wacc_beta():
+    text = v2.format_text(v2.value(make(beta=0.85, beta_raw=0.78, beta_basis="measured"), "baseline_dcf"))
+    assert "WACC" in text and "β 0.85" in text and "raw 0.78" in text
+
