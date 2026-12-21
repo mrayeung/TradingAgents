@@ -189,10 +189,11 @@ Circuit breaker on repeated failures.
   earns a management fee and takes no underwriting risk.
 - **Clusters to split:** storage (WDC, STX, SNDK, P) is currently mapped to
   `semis`; give it its own cluster.
-- **Valuation v2:** see `docs/VALUATION_V2_SPEC.md`. Phase 1a plus 1b-1
+- **Valuation v2:** see `docs/VALUATION_V2_SPEC.md`. Phase 1a, 1b-1
   calibration (measured beta, 5-year ROIC-persistence buckets, temporary-
-  slump g1 guard, LTL through-cycle routing) live in
+  slump g1 guard, LTL through-cycle routing) and 1b-2 market anchors
+  (historical P/FCF band, Durable-only 70/30 blend, reverse DCF) live in
   `tradingagents/research/valuation_v2.py`, off unless
   `TRADINGAGENTS_VALUATION_V2` is set (a ticker list or `all`). Pilot: EME,
-  INTU, MTD, COKE, WSM, WMB, SPGI, FIX. Later 1b PRs (market anchors, known
-  gaps, AI schema) and Phase 2 come later; don't start them without the owner.
+  INTU, MTD, COKE, WSM, WMB, SPGI, FIX. Later 1b PRs (known gaps, AI
+  schema) and Phase 2 come later; don't start them without the owner.

@@ -44,6 +44,10 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Valuation v2 Phase 1b-2 (flag off).** Historical P/FCF band, Durable-only
+  70/30 DCF/band blend, reverse DCF implied growth, and the reverse-DCF Avoid
+  rule. `TRADINGAGENTS_VALUATION_V2` stays off by default.
+
 - **Three-tier research lane.** Tier 0 is the code screen. Tier 1 is one
   Flash memo per passer. Tier 2 promotes the top 3 per sector plus
   materiality and catalyst hits. The research clock is 00:30 PT with

@@ -221,12 +221,25 @@ def _needs_same_day_refresh(data_file, curr_date_dt, today_date) -> bool:
     return time.time() - os.path.getmtime(data_file) > OHLCV_CACHE_TTL_SECONDS
 
 
-def load_ohlcv(symbol: str, curr_date: str) -> pd.DataFrame:
+def load_ohlcv(
+    symbol: str,
+    curr_date: str,
+    *,
+    years: int = 5,
+    auto_adjust: bool = True,
+) -> pd.DataFrame:
     """Fetch OHLCV data with caching, filtered to prevent look-ahead bias.
 
-    Downloads 5 years of data up to today and caches per symbol. On
-    subsequent calls the cache is reused. Rows after curr_date are
-    filtered out so backtests never see future prices.
+    Downloads ``years`` of data up to today (default 5, matching the
+    historical cache key) and caches per symbol and window. On subsequent
+    calls the cache is reused. Rows after curr_date are filtered out so
+    backtests never see future prices.
+
+    ``auto_adjust=True`` (default) keeps the split- and dividend-adjusted
+    closes used by indicators and beta. Pass ``auto_adjust=False`` for
+    split-adjusted, dividend-unadjusted closes (valuation P/FCF bands).
+    A non-default window or adjustment writes a separate cache file so the
+    5-year default path stays byte-identical.
     """
     # Resolve broker/forex symbols (XAUUSD+ -> GC=F) to Yahoo's convention,
     # then reject values that would escape the cache directory when
@@ -237,9 +250,10 @@ def load_ohlcv(symbol: str, curr_date: str) -> pd.DataFrame:
     config = get_config()
     curr_date_dt = pd.to_datetime(curr_date).normalize()
 
-    # Cache uses a fixed window (5y to today) so one file per symbol.
+    lookback = int(years) if years and int(years) > 0 else 5
+    # Cache uses a fixed window (lookback to today) so one file per symbol.
     today_date = pd.Timestamp.today()
-    start_date = today_date - pd.DateOffset(years=5)
+    start_date = today_date - pd.DateOffset(years=lookback)
     start_str = start_date.strftime("%Y-%m-%d")
     # yfinance ``end`` is EXCLUSIVE; request tomorrow so today's row is included
     # when curr_date is the current day (#986). Look-ahead is still prevented by
@@ -247,9 +261,10 @@ def load_ohlcv(symbol: str, curr_date: str) -> pd.DataFrame:
     end_str = (today_date + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
 
     os.makedirs(config["data_cache_dir"], exist_ok=True)
+    adj_tag = "" if auto_adjust else "-unadj"
     data_file = os.path.join(
         config["data_cache_dir"],
-        f"{safe_symbol}-YFin-data-{start_str}-{end_str}.csv",
+        f"{safe_symbol}-YFin-data-{start_str}-{end_str}{adj_tag}.csv",
     )
 
     # A cached file may be empty if a prior fetch failed (unknown symbol,
@@ -276,7 +291,7 @@ def load_ohlcv(symbol: str, curr_date: str) -> pd.DataFrame:
             end=end_str,
             multi_level_index=False,
             progress=False,
-            auto_adjust=True,
+            auto_adjust=auto_adjust,
         ))
         downloaded = _ensure_date_column(downloaded.reset_index())
         # Only cache real data — never persist an empty frame.
