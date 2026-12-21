@@ -191,9 +191,10 @@ Circuit breaker on repeated failures.
   `semis`; give it its own cluster.
 - **Valuation v2:** see `docs/VALUATION_V2_SPEC.md`. Phase 1a, 1b-1
   calibration (measured beta, 5-year ROIC-persistence buckets, temporary-
-  slump g1 guard, LTL through-cycle routing) and 1b-2 market anchors
-  (historical P/FCF band, Durable-only 70/30 blend, reverse DCF) live in
-  `tradingagents/research/valuation_v2.py`, off unless
-  `TRADINGAGENTS_VALUATION_V2` is set (a ticker list or `all`). Pilot: EME,
-  INTU, MTD, COKE, WSM, WMB, SPGI, FIX. Later 1b PRs (known gaps, AI
+  slump g1 guard, LTL through-cycle routing), 1b-2 market anchors
+  (historical P/FCF band, Durable-only 70/30 blend, reverse DCF) and 1b-3
+  known gaps (serial-acquirer FCFF charge, growth capex above D&A,
+  unrestricted cash) live in `tradingagents/research/valuation_v2.py`, off
+  unless `TRADINGAGENTS_VALUATION_V2` is set (a ticker list or `all`).
+  Pilot: EME, INTU, MTD, COKE, WSM, WMB, SPGI, FIX. Later 1b PRs (AI
   schema) and Phase 2 come later; don't start them without the owner.

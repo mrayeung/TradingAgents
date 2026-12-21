@@ -44,6 +44,13 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Added
 
+- **Valuation v2 Phase 1b-3 (flag off).** Serial acquirers charge the 5-year
+  average cash acquisition spend to FCFF when deal spend is recurring and
+  above 25% of cumulative FCFF. Capex above D&A is treated as growth capex
+  that fades with growth, and midstream returns to v2. The equity bridge
+  uses unrestricted cash only. `TRADINGAGENTS_VALUATION_V2` stays off by
+  default.
+
 - **Valuation v2 Phase 1b-2 (flag off).** Historical P/FCF band, Durable-only
   70/30 DCF/band blend, reverse DCF implied growth, and the reverse-DCF Avoid
   rule. `best_10y_rev_cagr` is the max of the 3y/5y/7–10y windows, not a

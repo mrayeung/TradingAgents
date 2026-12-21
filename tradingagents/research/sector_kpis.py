@@ -1903,7 +1903,7 @@ def run_group_valuation(record: dict[str, Any] | None) -> dict[str, Any]:
             if v2.get("status") == "valued":
                 lines.append(format_text(v2))
             else:
-                lines.append(f"Valuation v2 (Phase 1b-2) not applied: {v2.get('reason')}.")
+                lines.append(f"Valuation v2 (Phase 1b-3) not applied: {v2.get('reason')}.")
     warning = record.get("market_cap_warning")
     if warning:
         lines.append(str(warning))

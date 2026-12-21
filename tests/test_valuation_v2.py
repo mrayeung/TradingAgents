@@ -270,7 +270,7 @@ def test_flag_on_adds_v2_block_to_valuation_stage(monkeypatch):
     }
     out = run_group_valuation(record)
     assert out["outputs"]["valuation_v2"]["status"] == "valued"
-    assert "Valuation v2 (Phase 1b-2" in out["text"]
+    assert "Valuation v2 (Phase 1b-3" in out["text"]
     # v1 scenarios are still there alongside it.
     assert out["outputs"]["scenarios"]
 
@@ -285,8 +285,8 @@ def test_flag_on_but_ineligible_is_explained(monkeypatch):
 # ── 1a.1 fixes (pilot 2026-12-18) ────────────────────────────────────────────
 
 
-def test_midstream_stays_on_v1():
-    assert v2.eligible("WMB", "dcf_distributable", "midstream")[0] is False
+def test_midstream_returns_to_v2_after_growth_capex_split():
+    assert v2.eligible("WMB", "dcf_distributable", "midstream")[0] is True
 
 
 def test_industrials_use_standard_fade():
@@ -993,7 +993,7 @@ def test_format_text_shows_band_blend_and_reverse_dcf():
             "baseline_dcf",
         )
     )
-    assert "Phase 1b-2" in text
+    assert "Phase 1b-3" in text
     assert "Historical P/FCF band" in text
     assert "Blended fair value" in text
     assert "Reverse DCF implied g1" in text
@@ -1007,3 +1007,394 @@ def test_best_10y_rev_cagr_ignores_single_year_spikes():
     best, basis = v2.best_10y_rev_cagr(make(revenue=rev))
     assert best < 0.12  # the 3y window 2022-2025, not the 1y spike
     assert "3y/5y/long" in basis
+
+
+# ── 1b-3 known gaps ──────────────────────────────────────────────────────────
+
+
+def _years(n=6, start=2020):
+    return [str(start + i) for i in range(n)]
+
+
+def test_serial_acquirer_fires_for_recurring_rop_like_spend():
+    years = _years(6)
+    fcff = dict.fromkeys(years, 100.0)
+    acq = dict.fromkeys(years, 40.0)  # 40% of FCFF every year
+    info = v2.serial_acquirer_adjustment(fcff, acq)
+    assert info["serial_acquirer"] is True
+    assert info["acquisition_avg_5y"] == pytest.approx(40.0)
+    assert "serial_acquirer" in info["flags"]
+    base = v2.value(make(fcff=fcff, revenue=dict.fromkeys(years, 1000.0)), "baseline_dcf")
+    charged = v2.value(
+        make(fcff=fcff, revenue=dict.fromkeys(years, 1000.0), acquisitions=acq),
+        "baseline_dcf",
+    )
+    assert charged["serial_acquirer"] is True
+    assert charged["fcff0"] == pytest.approx(base["fcff0"] - 40.0)
+    assert charged["fair_value_base"] < base["fair_value_base"]
+    assert "serial_acquirer" in charged["flags"]
+
+
+def test_serial_acquirer_does_not_fire_for_occasional_or_small_deals():
+    years = _years(6)
+    fcff = dict.fromkeys(years, 100.0)
+    occasional = {years[-3]: 80.0}  # one large deal, 16% of 5y FCFF
+    small = dict.fromkeys(years, 4.0)  # recurring but only 4% of FCFF
+    burst = {years[-3]: 50.0, years[-2]: 50.0, years[-1]: 50.0}  # 3 material years
+    assert v2.serial_acquirer_adjustment(fcff, occasional)["serial_acquirer"] is False
+    assert v2.serial_acquirer_adjustment(fcff, small)["serial_acquirer"] is False
+    assert v2.serial_acquirer_adjustment(fcff, burst)["serial_acquirer"] is False
+    plain = v2.value(make(fcff=fcff, revenue=dict.fromkeys(years, 1000.0)), "baseline_dcf")
+    once = v2.value(
+        make(fcff=fcff, revenue=dict.fromkeys(years, 1000.0), acquisitions=occasional),
+        "baseline_dcf",
+    )
+    tiny = v2.value(
+        make(fcff=fcff, revenue=dict.fromkeys(years, 1000.0), acquisitions=small),
+        "baseline_dcf",
+    )
+    assert once["fcff0"] == pytest.approx(plain["fcff0"])
+    assert tiny["fcff0"] == pytest.approx(plain["fcff0"])
+    assert once["fair_value_base"] == pytest.approx(plain["fair_value_base"])
+    assert "serial_acquirer" not in once["flags"]
+    assert "serial_acquirer" not in tiny["flags"]
+
+
+def test_growth_capex_fires_when_capex_exceeds_da_and_fades():
+    years = _years(6)
+    fcff = dict.fromkeys(years, 50.0)  # after total capex
+    capex = dict.fromkeys(years, 80.0)
+    da = dict.fromkeys(years, 30.0)  # growth capex 50; maintenance FCFF 100
+    plain = v2.value(make(fcff=fcff, revenue={y: 1000.0 * 1.08 ** i for i, y in enumerate(years)}), "baseline_dcf")
+    grown = v2.value(
+        make(
+            fcff=fcff,
+            revenue={y: 1000.0 * 1.08 ** i for i, y in enumerate(years)},
+            capex=capex,
+            da=da,
+        ),
+        "baseline_dcf",
+    )
+    assert grown["growth_capex_applied"] is True
+    assert grown["growth_capex0"] == pytest.approx(50.0)
+    assert grown["fcff0"] == pytest.approx(100.0)
+    assert "growth_capex" in grown["flags"]
+    # Fade years pay less growth capex than a frozen total-capex margin, so
+    # value is above the reported-FCFF DCF and below a full add-back with no fade.
+    added_back = v2.value(
+        make(fcff=dict.fromkeys(years, 100.0), revenue={y: 1000.0 * 1.08 ** i for i, y in enumerate(years)}),
+        "baseline_dcf",
+    )
+    assert grown["fair_value_base"] > plain["fair_value_base"]
+    assert grown["fair_value_base"] < added_back["fair_value_base"]
+    # A low g1 below terminal growth must not inflate the growth-capex charge
+    # above the high-growth amount. Year-10 cash flow stays maintenance minus
+    # the unfaded growth-capex charge, grown along the path.
+    path = v2.growth_path(0.02, 3, 0.025)
+    faded = v2.dcf_value(100.0, path, 0.09, 0.025, 50.0, 0.02)
+    frozen = v2.dcf_value(50.0, path, 0.09, 0.025)
+    assert faded["ev"] == pytest.approx(frozen["ev"])
+
+
+def test_growth_capex_does_not_fire_when_capex_at_or_below_da():
+    years = _years(6)
+    fcff = dict.fromkeys(years, 80.0)
+    revenue = dict.fromkeys(years, 1000.0)
+    plain = v2.value(make(fcff=fcff, revenue=revenue), "baseline_dcf")
+    same = v2.value(
+        make(fcff=fcff, revenue=revenue, capex=dict.fromkeys(years, 20.0), da=dict.fromkeys(years, 25.0)),
+        "baseline_dcf",
+    )
+    equal = v2.value(
+        make(fcff=fcff, revenue=revenue, capex=dict.fromkeys(years, 25.0), da=dict.fromkeys(years, 25.0)),
+        "baseline_dcf",
+    )
+    assert same["growth_capex_applied"] is False
+    assert equal["growth_capex_applied"] is False
+    assert same["fcff0"] == pytest.approx(plain["fcff0"])
+    assert equal["fair_value_base"] == pytest.approx(plain["fair_value_base"])
+    assert "growth_capex" not in same["flags"]
+
+
+def test_unrestricted_cash_excludes_client_funds_from_the_bridge():
+    years = _years(6)
+    fcff = dict.fromkeys(years, 100.0)
+    revenue = dict.fromkeys(years, 1000.0)
+    corporate = v2.value(make(fcff=fcff, revenue=revenue, cash=40.0, debt=10.0), "baseline_dcf")
+    # ADP-like: record cash already unrestricted; bridge uses that cash.
+    adp = v2.value(
+        make(
+            fcff=fcff,
+            revenue=revenue,
+            cash=40.0,
+            debt=10.0,
+            cash_basis="unrestricted tag CashAndCashEquivalentsAtCarryingValue",
+            restricted_cash=60.0,
+            client_funds_cash=0.0,
+        ),
+        "baseline_dcf",
+    )
+    inflated = v2.value(make(fcff=fcff, revenue=revenue, cash=100.0, debt=10.0), "baseline_dcf")
+    assert adp["net_cash"] == pytest.approx(30.0)
+    assert adp["fair_value_base"] == pytest.approx(corporate["fair_value_base"])
+    assert inflated["fair_value_base"] > adp["fair_value_base"]
+    assert adp["restricted_cash"] == pytest.approx(60.0)
+
+
+def test_no_1b3_rule_leaves_1b2_value_unchanged():
+    years = _years(6)
+    inp = make(
+        fcff=dict.fromkeys(years, 100.0),
+        revenue={y: 1000.0 * 1.05 ** i for i, y in enumerate(years)},
+        cash=15.0,
+        debt=5.0,
+        acquisitions=dict.fromkeys(years, 2.0),
+        capex=dict.fromkeys(years, 10.0),
+        da=dict.fromkeys(years, 12.0),
+    )
+    res = v2.value(inp, "baseline_dcf")
+    bare = v2.value(
+        make(
+            fcff=dict.fromkeys(years, 100.0),
+            revenue={y: 1000.0 * 1.05 ** i for i, y in enumerate(years)},
+            cash=15.0,
+            debt=5.0,
+        ),
+        "baseline_dcf",
+    )
+    assert res["serial_acquirer"] is False
+    assert res["growth_capex_applied"] is False
+    assert res["fcff0"] == pytest.approx(bare["fcff0"])
+    assert res["fair_value_base"] == pytest.approx(bare["fair_value_base"])
+    assert res["rating"] == bare["rating"]
+
+
+def _instant_fact(vals):
+    return {
+        "units": {
+            "USD": [
+                {
+                    "end": f"{y}-12-31",
+                    "val": v,
+                    "form": "10-K",
+                    "fp": "FY",
+                    "fy": y,
+                    "filed": f"{y + 1}-02-15",
+                }
+                for y, v in vals.items()
+            ]
+        }
+    }
+
+
+def _flow_fact(vals):
+    return {
+        "units": {
+            "USD": [
+                {
+                    "start": f"{y}-01-01",
+                    "end": f"{y}-12-31",
+                    "val": v,
+                    "form": "10-K",
+                    "fp": "FY",
+                    "fy": y,
+                    "filed": f"{y + 1}-02-15",
+                }
+                for y, v in vals.items()
+            ]
+        }
+    }
+
+
+def test_resolve_unrestricted_cash_adp_like_and_normal_corporate():
+    from tradingagents.dataflows.sec_companyfacts import (
+        parse_companyfacts,
+        resolve_unrestricted_cash,
+    )
+
+    adp = {
+        "facts": {
+            "us-gaap": {
+                "CashAndCashEquivalentsAtCarryingValue": _instant_fact({2025: 4_230.0}),
+                "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents": _instant_fact(
+                    {2025: 10_625.0}
+                ),
+                "RestrictedCashAndCashEquivalents": _instant_fact({2025: 6_395.0}),
+            }
+        }
+    }
+    resolved = resolve_unrestricted_cash(adp)
+    assert resolved["cash"] == pytest.approx(4_230.0)
+    assert resolved["restricted_cash"] == pytest.approx(6_395.0)
+    assert "client_funds_excluded" in resolved["flags"]
+    # Screen cash is unchanged: unrestricted tag still wins on the same date.
+    parsed = parse_companyfacts(adp, as_of="2026-12-18")
+    assert parsed["cash"] == pytest.approx(4_230.0)
+
+    corporate = {
+        "facts": {
+            "us-gaap": {
+                "CashAndCashEquivalentsAtCarryingValue": _instant_fact({2025: 500.0}),
+                "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents": _instant_fact(
+                    {2025: 500.0}
+                ),
+            }
+        }
+    }
+    normal = resolve_unrestricted_cash(corporate)
+    assert normal["cash"] == pytest.approx(500.0)
+    assert "cash_basis_assumed" not in normal["flags"]
+    assert "client_funds_excluded" not in normal["flags"]
+
+
+def test_resolve_unrestricted_cash_falls_back_when_unrestricted_tag_is_stale():
+    from tradingagents.dataflows.sec_companyfacts import resolve_unrestricted_cash
+
+    payload = {
+        "facts": {
+            "us-gaap": {
+                "CashAndCashEquivalentsAtCarryingValue": _instant_fact({2022: 152.0}),
+                "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents": _instant_fact(
+                    {2025: 90.0}
+                ),
+                "RestrictedCashAndCashEquivalents": _instant_fact({2025: 20.0}),
+                "FundsHeldForClients": _instant_fact({2025: 10.0}),
+            }
+        }
+    }
+    resolved = resolve_unrestricted_cash(payload)
+    assert resolved["cash"] == pytest.approx(60.0)
+    assert "cash_basis_assumed" in resolved["flags"]
+    assert "client_funds_excluded" in resolved["flags"]
+
+
+def test_acquisition_synonym_fills_years_after_primary_tag_stops():
+    from tradingagents.dataflows.sec_companyfacts import acquisitions_by_year
+
+    payload = {
+        "facts": {
+            "us-gaap": {
+                "PaymentsToAcquireBusinessesNetOfCashAcquired": _flow_fact({2020: 10.0, 2021: 11.0}),
+                "PaymentsToAcquireBusinessesAndInterestInAffiliates": _flow_fact(
+                    {2021: 99.0, 2022: 12.0, 2023: 13.0}
+                ),
+            }
+        }
+    }
+    series = acquisitions_by_year(payload)
+    assert series["2021"] == pytest.approx(11.0)  # primary wins the overlap year
+    assert series["2022"] == pytest.approx(12.0)
+    assert series["2023"] == pytest.approx(13.0)
+
+
+def test_depreciation_adds_amortization_when_only_depreciation_is_tagged():
+    from tradingagents.dataflows.sec_companyfacts import depreciation_by_year
+
+    payload = {
+        "facts": {
+            "us-gaap": {
+                "Depreciation": _flow_fact({2025: 34.0}),
+                "AmortizationOfIntangibleAssets": _flow_fact({2025: 5.0}),
+            }
+        }
+    }
+    assert depreciation_by_year(payload)["2025"] == pytest.approx(39.0)
+
+
+def test_inputs_from_record_uses_unrestricted_cash_not_screen_combined_cash():
+    payload = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": _flow_fact(dict.fromkeys(range(2020, 2026), 1000.0)),
+                "NetCashProvidedByUsedInOperatingActivities": _flow_fact(
+                    dict.fromkeys(range(2020, 2026), 150.0)
+                ),
+                "PaymentsToAcquirePropertyPlantAndEquipment": _flow_fact(
+                    dict.fromkeys(range(2020, 2026), 30.0)
+                ),
+                "ShareBasedCompensation": _flow_fact(dict.fromkeys(range(2020, 2026), 10.0)),
+                "CashAndCashEquivalentsAtCarryingValue": _instant_fact({2025: 40.0}),
+                "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents": _instant_fact(
+                    {2025: 100.0}
+                ),
+                "RestrictedCashAndCashEquivalents": _instant_fact({2025: 60.0}),
+            }
+        }
+    }
+    record = {
+        "ticker": "ADP",
+        "prior_close": 50.0,
+        "shares_outstanding": 10.0,
+        "cash": 100.0,  # screen figure if a combined tag had won
+        "total_debt": 10.0,
+        "tax_rate": 0.21,
+    }
+    inp = v2.inputs_from_record(record, payload, 0.045, [])
+    assert inp is not None
+    assert inp.cash == pytest.approx(40.0)
+    assert inp.restricted_cash == pytest.approx(60.0)
+    assert "client_funds_excluded" in inp.notes
+
+
+def test_flag_off_does_not_resolve_unrestricted_cash_or_change_v1(monkeypatch):
+    monkeypatch.delenv(v2.FLAG_ENV, raising=False)
+
+    def boom(*_a, **_k):
+        raise AssertionError("flag-off path must not run 1b-3 cash or gap rules")
+
+    monkeypatch.setattr(v2, "apply_known_gaps", boom)
+    monkeypatch.setattr(v2, "serial_acquirer_adjustment", boom)
+    monkeypatch.setattr(v2, "growth_capex_adjustment", boom)
+    import tradingagents.dataflows.sec_companyfacts as sec
+
+    monkeypatch.setattr(sec, "resolve_unrestricted_cash", boom)
+    record = {"ticker": "ADP", "kpi_group": "staples", "sbc_adjusted_fcf": 100.0}
+    out = run_group_valuation(record)
+    assert "valuation_v2" not in out["outputs"]
+    assert "Valuation v2" not in out["text"]
+    assert [row["wacc"] for row in out["outputs"]["scenarios"]] == [0.07, 0.09, 0.11]
+    assert v2.run_for_record(record, "baseline_dcf", "industrials") is None
+
+
+def test_realistic_rop_msft_wmb_fixtures_from_recent_filings():
+    """Synthetic series using the FY2021–FY2025 cash-flow scale of the probe names."""
+    rop_fcff = {
+        "2021": 1_680.0,
+        "2022": 612.0,
+        "2023": 2_005.0,
+        "2024": 2_371.0,
+        "2025": 2_569.0,
+    }
+    rop_acq = {
+        "2021": 217.0,
+        "2022": 4_280.0,
+        "2023": 2_053.0,
+        "2024": 3_613.0,
+        "2025": 3_297.0,
+    }
+    rop = v2.serial_acquirer_adjustment(rop_fcff, rop_acq)
+    assert rop["serial_acquirer"] is True
+    assert rop["acquisition_sum_5y"] / rop["fcff_sum_5y"] > 0.25
+    # Latest FCFF 2,569 minus 5y average acquisitions ~2,691 is not positive.
+    charged = v2.value(
+        make(
+            fcff=rop_fcff,
+            revenue=dict.fromkeys(rop_fcff, 6000.0),
+            acquisitions=rop_acq,
+        ),
+        "baseline_dcf",
+    )
+    assert charged["status"] == "not_valued"
+    assert charged["serial_acquirer"] is True
+    assert "serial-acquirer charge exceeds FCFF0" in charged["reason"]
+
+    msft = v2.growth_capex_adjustment(
+        {"2026": 115_948.0},
+        {"2026": 39_000.0},  # depreciation 34.3 + intangible amortization 4.7
+        ["2026"],
+    )
+    assert msft["growth_capex_applied"] is True
+    wmb = v2.growth_capex_adjustment({"2025": 4_893.0}, {"2025": 2_347.0}, ["2025"])
+    assert wmb["growth_capex_applied"] is True
+    rop_capex = v2.growth_capex_adjustment({"2025": 47.0}, {"2025": 898.0}, ["2025"])
+    assert rop_capex["growth_capex_applied"] is False
