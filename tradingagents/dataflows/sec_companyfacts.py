@@ -111,6 +111,9 @@ _CASH_UNRESTRICTED = (
     "CashAndCashEquivalentsAtCarryingValue",
     "Cash",
     "CashAndCashEquivalents",
+    # CPRT stopped tagging carrying-value cash in FY2019. The fair-value
+    # disclosure is the current unrestricted cash line.
+    "CashAndCashEquivalentsFairValueDisclosure",
 )
 _CASH_RESTRICTED_INCLUSIVE = (
     "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
@@ -2333,12 +2336,18 @@ def _latest_instant_point(gaap: dict, tags: tuple[str, ...], money: str) -> tupl
 
 
 def _instant_on_period(gaap: dict, tags: tuple[str, ...], money: str, period: str | None) -> float | None:
-    """Value of the first tag that reports ``period``, else the newest instant."""
+    """Value of the first tag that reports ``period``.
+
+    A stale prior-year balance is not reused. CPRT last tagged restricted
+    cash in FY2022; subtracting that figure from FY2026 cash understated
+    the bridge.
+    """
     if period:
         for tag in tags:
             for end, value in _points_for_tag(gaap, tag, unit=money, flow=False):
                 if end == period:
                     return float(value)
+        return None
     _tag, _end, value = _latest_instant_point(gaap, tags, money)
     return value
 

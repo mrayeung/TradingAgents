@@ -1247,6 +1247,27 @@ def test_resolve_unrestricted_cash_adp_like_and_normal_corporate():
     assert "client_funds_excluded" not in normal["flags"]
 
 
+def test_stale_restricted_cash_is_not_subtracted_from_current_combined_cash():
+    from tradingagents.dataflows.sec_companyfacts import resolve_unrestricted_cash
+
+    payload = {
+        "facts": {
+            "us-gaap": {
+                "CashAndCashEquivalentsAtCarryingValue": _instant_fact({2019: 186.0}),
+                "CashAndCashEquivalentsFairValueDisclosure": _instant_fact({2026: 1018.0}),
+                "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents": _instant_fact(
+                    {2026: 1908.0}
+                ),
+                "RestrictedCashAndCashEquivalentsAtCarryingValue": _instant_fact({2022: 1384.0}),
+            }
+        }
+    }
+    resolved = resolve_unrestricted_cash(payload)
+    assert resolved["cash"] == pytest.approx(1018.0)
+    assert resolved["restricted_cash"] == pytest.approx(0.0)
+    assert "cash_basis_assumed" not in resolved["flags"]
+
+
 def test_resolve_unrestricted_cash_falls_back_when_unrestricted_tag_is_stale():
     from tradingagents.dataflows.sec_companyfacts import resolve_unrestricted_cash
 

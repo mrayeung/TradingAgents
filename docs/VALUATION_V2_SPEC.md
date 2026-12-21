@@ -162,8 +162,12 @@ freeze, then move on. Rules are general only.
   rises if g1 is below gT. Capex ≤ D&A leaves FCFF unchanged. Midstream
   is eligible for v2 again.
 - **Unrestricted cash.** The v2 bridge prefers
-  `CashAndCashEquivalentsAtCarryingValue` (or `Cash`) for the latest
-  fiscal year, even when a restricted-inclusive tag is newer. Client
+  `CashAndCashEquivalentsAtCarryingValue` (or `Cash`, or the current
+  fair-value cash disclosure when carrying-value cash is stale) for the
+  latest fiscal year, even when a restricted-inclusive tag is newer.
+  Restricted-cash tags are subtracted only when they are reported on that
+  same balance-sheet date; a stale prior-year restricted balance is not
+  reused. Client
   funds, segregated broker cash, and clearing deposits are never added.
   If only a restricted-inclusive tag is current, cash is that tag minus
   restricted cash minus client-fund cash, flagged `cash_basis_assumed`.
