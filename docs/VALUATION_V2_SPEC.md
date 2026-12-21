@@ -162,6 +162,15 @@ freeze, then move on. Rules are general only.
   `min(1, g_t / g1)`, so high-growth years still pay today's growth
   capex and fade years pay less when growth declines. Capex ≤ D&A
   leaves FCFF unchanged. Midstream stays `not_eligible` until Phase 2.
+- **General-rules follow-up (flag still off).** LNG export and energy
+  infrastructure clusters stay `not_eligible` with midstream. Memory,
+  storage, refiners, and oilfield-services clusters use the through-cycle
+  path. Deposit-taking or lending balance sheets (material customer
+  deposits or loans versus assets) stay `not_eligible` until Phase 2;
+  fee networks and software stay eligible. Cover share counts ignore
+  subsidiary `LegalEntityAxis` prints, diluted counts filed in millions
+  are scaled to the cover/price-source count, and non-USD filings are
+  converted to the USD listing or left `not_valued`.
 - **Unrestricted cash.** The v2 bridge prefers
   `CashAndCashEquivalentsAtCarryingValue` (or `Cash`, or the current
   fair-value cash disclosure when carrying-value cash is stale) for the

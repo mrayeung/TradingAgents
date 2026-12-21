@@ -9,6 +9,7 @@ from tradingagents.dataflows.share_basis import (
     class_economic_weight,
     parse_filing_cover_shares,
     resolve_current_shares,
+    scale_share_count,
 )
 
 
@@ -180,3 +181,84 @@ def test_parse_companyfacts_uses_injected_multiclass_cover_for_market_cap():
     assert record["shares_outstanding"] == pytest.approx(66_564_294)
     assert record["market_cap"] == pytest.approx(price * 66_564_294)
     assert record["market_cap_mismatch"] is False
+
+
+def _legal_entity_context(cid: str, instant: str, member: str) -> str:
+    return (
+        f'<xbrli:context id="{cid}">'
+        "<xbrli:entity><xbrli:identifier>0000000000</xbrli:identifier></xbrli:entity>"
+        f"<xbrli:period><xbrli:instant>{instant}</xbrli:instant></xbrli:period>"
+        "<xbrli:scenario>"
+        f'<xbrldi:explicitMember dimension="dei:LegalEntityAxis">{member}</xbrldi:explicitMember>'
+        "</xbrli:scenario>"
+        "</xbrli:context>"
+    )
+
+
+@pytest.mark.unit
+def test_subsidiary_cover_print_does_not_replace_parent_shares():
+    html = _cover_html(
+        [
+            (
+                '<xbrli:context id="parent">'
+                "<xbrli:entity><xbrli:identifier>0000000000</xbrli:identifier></xbrli:entity>"
+                "<xbrli:period><xbrli:instant>2026-10-16</xbrli:instant></xbrli:period>"
+                "</xbrli:context>"
+            ),
+            _legal_entity_context("sub", "2026-10-16", "aal:AmericanAirlinesIncMember"),
+        ],
+        [_fact("parent", "662,618,434"), _fact("sub", "1,000")],
+    )
+    parsed = parse_filing_cover_shares(html, ticker="AAL")
+    assert parsed["shares"] == pytest.approx(662_618_434)
+
+
+@pytest.mark.unit
+def test_diluted_shares_reported_in_millions_are_scaled():
+    assert scale_share_count(716.4, 705_784_744) == pytest.approx(716_400_000)
+    payload = {
+        "facts": {
+            "dei": {
+                "EntityCommonStockSharesOutstanding": {
+                    "units": {"shares": [{
+                        "end": "2026-09-30",
+                        "val": 705_784_744,
+                        "form": "10-Q",
+                        "filed": "2026-11-06",
+                    }]}
+                }
+            },
+            "us-gaap": {
+                "WeightedAverageNumberOfDilutedSharesOutstanding": {
+                    "units": {"shares": [{
+                        "end": "2025-12-31",
+                        "start": "2025-01-01",
+                        "val": 716.4,
+                        "form": "10-K",
+                        "filed": "2026-02-24",
+                    }]}
+                },
+                "NetIncomeLoss": {
+                    "units": {"USD": [{
+                        "end": "2025-12-31",
+                        "start": "2025-01-01",
+                        "val": 8_563_000_000,
+                        "form": "10-K",
+                        "filed": "2026-02-24",
+                    }]}
+                },
+                "EarningsPerShareDiluted": {
+                    "units": {"USD/shares": [{
+                        "end": "2025-12-31",
+                        "start": "2025-01-01",
+                        "val": 11.95,
+                        "form": "10-K",
+                        "filed": "2026-02-24",
+                    }]}
+                },
+            },
+        }
+    }
+    record = parse_companyfacts(payload, as_of="2026-12-21", prior_close=280.0)
+    assert record["diluted_shares"] == pytest.approx(716_400_000)
+    assert record["shares_outstanding"] == pytest.approx(705_784_744)

@@ -198,3 +198,7 @@ Circuit breaker on repeated failures.
   unless `TRADINGAGENTS_VALUATION_V2` is set (a ticker list or `all`).
   Pilot: EME, INTU, MTD, COKE, WSM, WMB, SPGI, FIX. Later 1b PRs (AI
   schema) and Phase 2 come later; don't start them without the owner.
+  General-rules follow-up (still flag-off): LNG/energy-infrastructure and
+  deposit/lending balance sheets stay `not_eligible`; memory, storage,
+  refiners, and oil services use through-cycle; share-count, split, and
+  non-USD listing units are checked before a per-share value is written.

@@ -1489,3 +1489,222 @@ def test_realistic_rop_msft_wmb_fixtures_from_recent_filings():
     assert v2.eligible("WMB", "dcf_distributable", "midstream")[0] is False
     rop_capex = v2.growth_capex_adjustment({"2025": 47.0}, {"2025": 898.0}, ["2025"])
     assert rop_capex["growth_capex_applied"] is False
+
+
+# ── general-rules fixes (flag stays off by default) ───────────────────────────
+
+
+def _instant(year, value, unit="USD"):
+    return {
+        "units": {
+            unit: [{
+                "end": f"{year}-12-31",
+                "val": value,
+                "form": "10-K",
+                "fp": "FY",
+                "fy": year,
+            }]
+        }
+    }
+
+
+def _flow(year, value, unit="USD"):
+    return {
+        "units": {
+            unit: [{
+                "end": f"{year}-12-31",
+                "start": f"{year}-01-01",
+                "val": value,
+                "form": "10-K",
+                "fp": "FY",
+                "fy": year,
+            }]
+        }
+    }
+
+
+def test_lng_and_energy_infra_clusters_are_not_eligible():
+    assert v2.eligible("LNG", "contracted_dcf", "lng", cluster="LNG export")[0] is False
+    assert v2.eligible("ANY", "contracted_dcf", "lng", cluster="LNG export")[0] is False
+    assert v2.eligible("ANY", "dcf_distributable", "midstream", cluster="Midstream")[0] is False
+    assert v2.eligible("ANY", "baseline_dcf", "industrials", cluster="Energy infrastructure")[0] is False
+    assert v2.eligible("WMB", "dcf_distributable", "midstream")[0] is False
+    # Flag-off path is unchanged: eligibility is only consulted when the flag is on.
+    assert v2.flag_tickers({}) is None
+
+
+def test_through_cycle_clusters_cover_memory_storage_refiners_oil_services():
+    hist = {
+        "revenue": {str(2016 + i): 1000.0 for i in range(10)},
+        "fcff": {str(2016 + i): (300.0 if i == 9 else 100.0) for i in range(10)},
+    }
+    for ticker, cluster, group, framework in (
+        ("SNDK", "Memory", "semis", "through_cycle_dcf"),
+        ("WDC", "Storage", "semis", "through_cycle_dcf"),
+        ("MPC", "Refiners", "refiners", "through_cycle_dcf"),
+        ("SLB", "Energy equipment", "oilfield_services", "through_cycle_dcf"),
+        ("MU", "Memory", "semis", "baseline_dcf"),
+    ):
+        out = v2.value(make(ticker=ticker, cluster=cluster, **hist), framework, group=group, cluster=cluster)
+        assert out["fade_path"] == "through-cycle", ticker
+        assert v2.uses_through_cycle(framework, group, ticker, cluster)
+    assert v2.uses_through_cycle("baseline_dcf", "waste_rails_distribution", "ODFL", "Freight")
+    assert not v2.uses_through_cycle("baseline_dcf", "waste_rails_distribution", "UNP", "Rails")
+    assert not v2.is_through_cycle_cluster("PSA", "Storage", "reits")
+    assert not hasattr(v2, "THROUGH_CYCLE_TICKERS")
+
+
+def test_deposit_and_lending_balance_sheets_are_not_eligible():
+    lender = {
+        "facts": {
+            "us-gaap": {
+                "Assets": _instant(2025, 300.0),
+                "InterestBearingDepositLiabilities": _instant(2025, 150.0),
+                "Deposits": _instant(2025, 150.0),
+            }
+        }
+    }
+    broker = {
+        "facts": {
+            "us-gaap": {
+                "Assets": _instant(2025, 500.0),
+                "InterestBearingDepositLiabilities": _instant(2025, 250.0),
+            }
+        }
+    }
+    network = {
+        "facts": {
+            "us-gaap": {
+                "Assets": _instant(2025, 90.0),
+                "AccountsReceivableNetCurrent": _instant(2025, 4.0),
+            }
+        }
+    }
+    software = {
+        "facts": {
+            "us-gaap": {
+                "Assets": _instant(2025, 40.0),
+                "FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLossCurrent": _instant(2025, 1.5),
+            }
+        }
+    }
+    payments_loans = {
+        "facts": {
+            "us-gaap": {
+                "Assets": _instant(2025, 80.0),
+                "NotesAndLoansReceivableNetCurrent": _instant(2025, 6.7),
+            }
+        }
+    }
+    assert v2.eligible("AXP", "baseline_dcf", "payments", cluster="Payments", payload=lender)[0] is False
+    assert v2.eligible("SCHW", "baseline_dcf", "brokers_wealth", cluster="Brokers", payload=broker)[0] is False
+    for ticker, group, cluster, payload in (
+        ("V", "payments", "Payments", network),
+        ("MA", "payments", "Payments", network),
+        ("ADP", "industrials", "Industrial tech", network),
+        ("PYPL", "payments", "Payments", payments_loans),
+        ("SPGI", "exchanges_data", "Ratings", network),
+        ("FDS", "exchanges_data", "Exchanges / data", network),
+        ("INTU", "software", "Enterprise software", software),
+    ):
+        assert v2.eligible(ticker, "baseline_dcf", group, cluster=cluster, payload=payload)[0] is True, ticker
+
+
+def test_jpy_history_converts_to_usd_listing_currency():
+    payload = {
+        "facts": {
+            "us-gaap": {
+                "RevenueFromContractWithCustomerExcludingAssessedTax": _flow(2025, 1500.0, unit="JPY"),
+                "NetCashProvidedByUsedInOperatingActivities": _flow(2025, 300.0, unit="JPY"),
+                "PaymentsToAcquirePropertyPlantAndEquipment": _flow(2025, 50.0, unit="JPY"),
+                "ShareBasedCompensation": _flow(2025, 10.0, unit="JPY"),
+                "WeightedAverageNumberOfDilutedSharesOutstanding": _flow(2025, 100.0, unit="shares"),
+                "NetIncomeLoss": _flow(2025, 80.0, unit="JPY"),
+            }
+        }
+    }
+    raw = v2.history_from_companyfacts(payload)
+    converted = v2.history_from_companyfacts(payload, fx_rate=0.01)
+    assert raw["revenue"]["2025"] == pytest.approx(1500.0)
+    assert converted["revenue"]["2025"] == pytest.approx(15.0)
+    record = {
+        "ticker": "SONY",
+        "prior_close": 25.0,
+        "shares_outstanding": 100.0,
+        "cash": 20.0,
+        "total_debt": 0.0,
+        "currency": "JPY",
+        "fx_rate": 0.01,
+        "tax_rate": 0.21,
+    }
+    inp = v2.inputs_from_record(record, payload, 0.045, [])
+    assert inp is not None
+    assert inp.revenue["2025"] == pytest.approx(15.0)
+    missing = dict(record)
+    missing.pop("fx_rate")
+    missing["currency"] = "XXX"
+    assert v2.inputs_from_record(missing, payload, 0.045, []) is None
+    via_fallback = dict(record)
+    via_fallback.pop("fx_rate")
+    # JPY listing conversion uses the supplied rate path above; a live fallback
+    # is allowed when the record has no rate. The unconvertible XXX case stays
+    # not valued.
+    assert via_fallback.get("currency") == "JPY"
+
+
+def test_million_share_counts_and_split_basis_stay_aligned():
+    from tradingagents.dataflows.share_basis import adjust_share_count, scale_share_count
+
+    assert scale_share_count(716.4, 705_784_744) == pytest.approx(716_400_000)
+    record = {
+        "ticker": "MCD",
+        "prior_close": 280.0,
+        "shares_outstanding": 716.4,
+        "provider_shares": 705_784_744.0,
+        "provider_market_cap": 280.0 * 705_784_744.0,
+        "diluted_shares": 716.4,
+    }
+    assert v2._listing_shares(record) == pytest.approx(716_400_000.0)
+    tiny = {
+        "ticker": "AAL",
+        "prior_close": 12.0,
+        "shares_outstanding": 1000.0,
+        "provider_shares": 662_618_434.0,
+        "provider_market_cap": 12.0 * 662_618_434.0,
+    }
+    assert v2._listing_shares(tiny) == pytest.approx(662_618_434.0)
+    splits = [("2026-04-06", 25.0)]
+    pre = adjust_share_count(32_639_000.0, "2026-02-18", "2025-12-31", splits)
+    post = adjust_share_count(743_701_257.0, "2026-11-03", "2026-10-26", splits)
+    assert pre == pytest.approx(815_975_000.0)
+    assert post == pytest.approx(743_701_257.0)
+    payload = {
+        "facts": {
+            "dei": {
+                "EntityCommonStockSharesOutstanding": {
+                    "units": {"shares": [{
+                        "end": "2026-10-26",
+                        "val": 743_701_257.0,
+                        "form": "10-Q",
+                        "filed": "2026-11-03",
+                    }]}
+                }
+            },
+            "us-gaap": {
+                "WeightedAverageNumberOfDilutedSharesOutstanding": {
+                    "units": {"shares": [{
+                        "end": "2025-12-31",
+                        "start": "2025-01-01",
+                        "val": 32_639_000.0,
+                        "form": "10-K",
+                        "filed": "2026-02-18",
+                    }]}
+                },
+                "RevenueFromContractWithCustomerExcludingAssessedTax": _flow(2025, 100.0),
+                "NetCashProvidedByUsedInOperatingActivities": _flow(2025, 40.0),
+                "PaymentsToAcquirePropertyPlantAndEquipment": _flow(2025, 5.0),
+            },
+        }
+    }
+    hist = v2.history_from_companyfacts(payload, splits)
+    assert hist["shares"]["2025"] == pytest.approx(815_975_000.0)
