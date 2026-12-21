@@ -17,9 +17,10 @@ a Durable-only 70/30 DCF/band blend, reverse DCF implied growth, and the
 reverse-DCF Avoid rule.
 
 Phase 1b-3 closes the three known gaps from the out-of-sample test:
-serial-acquirer acquisition spend charged to FCFF, capex above D&A treated
-as fading growth capex, and unrestricted cash only in the equity bridge.
-Midstream returns to v2 now that maintenance and growth capex are split.
+serial-acquirer acquisition spend charged to DCF FCFF0, capex above D&A
+treated as fading growth capex when g1 exceeds terminal growth, and
+unrestricted cash only in the equity bridge. Midstream stays on v1 until
+Phase 2.
 
 Deferred to later 1b PRs: the value-driver terminal value, the bounded AI
 schema, and working-capital smoothing.
@@ -58,8 +59,8 @@ V2_FRAMEWORKS = frozenset(
 )
 THROUGH_CYCLE = frozenset({"through_cycle_dcf"})
 # Groups that use a DCF framework today but stay on v1 in Phase 1.
-# Midstream returns in 1b-3: maintenance capex is D&A when capex exceeds D&A.
-EXCLUDED_GROUPS = frozenset({"pharma_large", "biotech_basket2", "managed_care"})
+# Midstream stays on v1 until Phase 2.
+EXCLUDED_GROUPS = frozenset({"pharma_large", "biotech_basket2", "managed_care", "midstream"})
 # Groups on a through-cycle framework that v2 values with the standard fade.
 # Recommended after the 2026-12-18 pilot (EME/FIX), pending owner sign-off: industrial compounders
 # have structurally higher margins; mid-cycle averaging undervalued them.
@@ -1166,9 +1167,16 @@ def serial_acquirer_adjustment(
 
 
 def growth_capex_adjustment(
-    capex: dict[str, float], da: dict[str, float], years: list[str]
+    capex: dict[str, float],
+    da: dict[str, float],
+    years: list[str],
+    g1: float | None = None,
+    gt: float | None = None,
 ) -> dict[str, Any]:
-    """Fire when latest capex exceeds D&A. Maintenance capex is then D&A."""
+    """Fire when latest capex exceeds D&A and g1 exceeds terminal growth.
+
+    If ``g1 <= gT``, total capex stays in FCFF and ``growth_capex`` is not set.
+    """
     empty = {
         "growth_capex_applied": False,
         "capex_latest": None,
@@ -1204,6 +1212,18 @@ def growth_capex_adjustment(
             ),
             "flags": [],
         }
+    if g1 is not None and gt is not None and g1 <= gt:
+        return {
+            "growth_capex_applied": False,
+            "capex_latest": capex_value,
+            "da_latest": da_value,
+            "growth_capex_latest": 0.0,
+            "growth_capex_basis": (
+                f"latest capex {capex_value:.4g} > D&A {da_value:.4g}, but "
+                f"g1 {g1:.2%} ≤ gT {gt:.2%}; total capex stays in FCFF"
+            ),
+            "flags": [],
+        }
     return {
         "growth_capex_applied": True,
         "capex_latest": capex_value,
@@ -1217,10 +1237,16 @@ def growth_capex_adjustment(
     }
 
 
-def apply_known_gaps(inp: Inputs) -> dict[str, Any]:
-    """1b-3 cash-flow adjustments. Does not mutate ``inp``."""
+def apply_known_gaps(
+    inp: Inputs, g1: float | None = None, gt: float | None = None
+) -> dict[str, Any]:
+    """1b-3 cash-flow adjustments. Does not mutate ``inp``.
+
+    The P/FCF band keeps reported equity FCF. Acquisition spend is charged
+    only to DCF FCFF0. Growth capex splits only when ``g1 > gT``.
+    """
     reported = dict(inp.fcff_reported or inp.fcff)
-    growth_info = growth_capex_adjustment(inp.capex, inp.da, sorted(reported))
+    growth_info = growth_capex_adjustment(inp.capex, inp.da, sorted(reported), g1, gt)
     growth_by_year: dict[str, float] = {}
     if growth_info["growth_capex_applied"]:
         fcff = {}
@@ -1238,17 +1264,11 @@ def apply_known_gaps(inp: Inputs) -> dict[str, Any]:
         fcff = reported
     serial = serial_acquirer_adjustment(reported, inp.acquisitions)
     charge = float(serial["acquisition_avg_5y"]) if serial["serial_acquirer"] else 0.0
-    equity_fcf = dict(inp.equity_fcf)
-    if serial["serial_acquirer"]:
-        equity_fcf = {
-            year: float(value) - abs(float(inp.acquisitions.get(year, 0.0)))
-            for year, value in equity_fcf.items()
-        }
     flags = list(growth_info.get("flags") or []) + list(serial.get("flags") or [])
     return {
         "fcff": fcff,
         "fcff_reported": reported,
-        "equity_fcf": equity_fcf,
+        "equity_fcf": dict(inp.equity_fcf),
         "growth": growth_info,
         "growth_by_year": growth_by_year,
         "serial": serial,
@@ -1542,7 +1562,10 @@ def value(
 ) -> dict[str, Any]:
     cluster = cluster or inp.cluster
     through_cycle = uses_through_cycle(framework, group, inp.ticker, cluster)
-    gaps = apply_known_gaps(inp)
+    g1_preview, _g_basis_preview = baseline_growth(inp, through_cycle, policy)
+    rates_preview = discount_rate(inp, policy)
+    gt_preview = min(policy.terminal_growth_cap, float(rates_preview["rf"]))
+    gaps = apply_known_gaps(inp, g1_preview, gt_preview)
     work = Inputs(
         ticker=inp.ticker,
         price=inp.price,

@@ -33,7 +33,7 @@ The 2026-12-18 research trial gave 0 Buy and showed quality compounders as
 | **1a** | Two-stage FCFF DCF (own growth, linear fade, Gordon TV), EV-to-equity bridge, ratings by rule, exclusions, flag + pilot hook. Market beta 1.0 for everyone; fade bucket from current ROIC. | **Built** (`tradingagents/research/valuation_v2.py`), off by default |
 | **1b-1** | Measured beta, 5-year ROIC-persistence buckets, temporary-slump g1 guard, LTL through-cycle | **Built**, off by default |
 | **1b-2** | Historical P/FCF band (10y / ≥7y), Durable-only 70/30 blend, reverse DCF, reverse-DCF Avoid | **Built**, off by default |
-| **1b-3** | Serial-acquirer FCFF charge, capex above D&A as fading growth capex, unrestricted cash only; midstream returns to v2 | **Built**, off by default |
+| **1b-3** | Serial-acquirer FCFF0 charge, growth capex when g1 > gT, unrestricted cash only; midstream stays on v1 | **Built**, off by default |
 | **1b** | Value-driver TV, bounded AI schema, working-capital smoothing, spectrum adjustments | Later (1b-4) |
 | **2** | Non-DCF engines and sub-sector splits listed below | Later |
 
@@ -44,9 +44,8 @@ The 2026-12-18 research trial gave 0 Buy and showed quality compounders as
 - Growth is measured per share (strips stock-funded deals: SPGI/IHS Markit,
   INTU/Credit Karma) over 3 and 5 years; when the windows differ by >5pp,
   the lower is used (pandemic peaks, inflation-era pricing).
-- Midstream (`dcf_distributable`) stayed on v1 until 1b-3 split maintenance
-  from growth capex (WMB came out at $7 vs $72). 1b-3 routes midstream
-  back to v2.
+- Midstream (`dcf_distributable`) stays on v1 until Phase 2 (WMB came out
+  at $7 vs $72). 1b-3 does not route midstream back to v2.
 - **Recommended, pending owner sign-off:** the `industrials` group uses the standard fade in v2,
   not through-cycle. Pilot: EME −0.4% MoS standard vs −47% through-cycle;
   FIX still Avoid either way. Covers EME, FIX, GGG, VRT, aggregates and
@@ -145,22 +144,24 @@ freeze, then move on. Rules are general only.
   above 10% of that year's FCFF in at least 4 of those 5 years. A single
   large deal (ICE / Black Knight) does not fire. When it fires, FCFF0
   minus the 5-year average acquisition spend is the DCF starting cash
-  flow, equity FCF for the P/FCF band is reduced by that year's
-  acquisitions, and the result is flagged `serial_acquirer`. If the
+  flow, and the result is flagged `serial_acquirer`. The historical
+  P/FCF band keeps reported equity FCF (`CFO − capex − SBC`) with no
+  acquisition deduction. If the
   charge exceeds FCFF0, the name is `not_valued` with that reason
   (ROP and CWST on FY2025 filings: 5-year average deal spend is larger
   than FCFF).
 - **Growth capex.** D&A prefers a combined cash-flow tag; if the filer
   only tags depreciation (MSFT), amortization of intangibles is added.
-  When latest capex > D&A, maintenance capex is D&A and the excess is
-  growth capex (`growth_capex`). FCFF0 keeps the 1a normalize rule on
+  The split fires only when latest capex > D&A **and** `g1 > gT`. Then
+  maintenance capex is D&A and the excess is growth capex
+  (`growth_capex`). If `g1 <= gT`, total capex stays in FCFF and
+  `growth_capex` is not set. FCFF0 keeps the 1a normalize rule on
   reported FCFF, then adds back the matching growth-capex amount
   (latest year, or the 3-year average when that rule used the average).
   Each forecast year deducts growth capex scaled by firm growth and by
   `min(1, g_t / g1)`, so high-growth years still pay today's growth
-  capex and fade years pay less when growth declines. The charge never
-  rises if g1 is below gT. Capex ≤ D&A leaves FCFF unchanged. Midstream
-  is eligible for v2 again.
+  capex and fade years pay less when growth declines. Capex ≤ D&A
+  leaves FCFF unchanged. Midstream stays `not_eligible` until Phase 2.
 - **Unrestricted cash.** The v2 bridge prefers
   `CashAndCashEquivalentsAtCarryingValue` (or `Cash`, or the current
   fair-value cash disclosure when carrying-value cash is stale) for the
@@ -487,8 +488,8 @@ v1.
 - **Hyperscalers** (MSFT, GOOGL, META, AMZN; not in the pilot) have the
   same trap as midstream: AI capex counted as total capex crushes FCFF0. If
   they're added later, report capex/CFO and TV % of EV next to the value.
-- **WMB:** 1b-3 treats capex above D&A as growth capex that fades with
-  growth. High-growth years still pay the matched growth-capex charge.
+- **WMB:** midstream stays on v1 until Phase 2. The 1b-3 growth-capex
+  split does not make WMB v2-eligible.
 
 ## Pilot report (one table, v1 vs v2 per ticker)
 

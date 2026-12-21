@@ -285,8 +285,8 @@ def test_flag_on_but_ineligible_is_explained(monkeypatch):
 # ── 1a.1 fixes (pilot 2026-12-18) ────────────────────────────────────────────
 
 
-def test_midstream_returns_to_v2_after_growth_capex_split():
-    assert v2.eligible("WMB", "dcf_distributable", "midstream")[0] is True
+def test_midstream_stays_on_v1():
+    assert v2.eligible("WMB", "dcf_distributable", "midstream")[0] is False
 
 
 def test_industrials_use_standard_fade():
@@ -1035,6 +1035,43 @@ def test_serial_acquirer_fires_for_recurring_rop_like_spend():
     assert "serial_acquirer" in charged["flags"]
 
 
+def test_pfcf_band_does_not_deduct_acquisitions():
+    years, equity_fcf, shares_hist, prices, _ends = _pfcf_history(10)
+    acq = dict.fromkeys(years, 40.0)
+    fcff = dict.fromkeys(years, 100.0)
+    hist = dict.fromkeys(years[-5:], 0.20)
+    plain = v2.value(
+        make(
+            fcff=fcff,
+            revenue=dict.fromkeys(years, 1000.0),
+            equity_fcf=equity_fcf,
+            shares_hist=shares_hist,
+            year_end_prices=prices,
+            roic=0.20,
+            roic_hist=hist,
+        ),
+        "baseline_dcf",
+    )
+    charged = v2.value(
+        make(
+            fcff=fcff,
+            revenue=dict.fromkeys(years, 1000.0),
+            acquisitions=acq,
+            equity_fcf=equity_fcf,
+            shares_hist=shares_hist,
+            year_end_prices=prices,
+            roic=0.20,
+            roic_hist=hist,
+        ),
+        "baseline_dcf",
+    )
+    assert charged["serial_acquirer"] is True
+    assert charged["fcff0"] == pytest.approx(plain["fcff0"] - 40.0)
+    assert charged["band_value"] == pytest.approx(plain["band_value"])
+    assert charged["current_fcf_per_share"] == pytest.approx(plain["current_fcf_per_share"])
+    assert charged["pfcf_median"] == pytest.approx(plain["pfcf_median"])
+
+
 def test_serial_acquirer_does_not_fire_for_occasional_or_small_deals():
     years = _years(6)
     fcff = dict.fromkeys(years, 100.0)
@@ -1114,6 +1151,36 @@ def test_growth_capex_does_not_fire_when_capex_at_or_below_da():
     assert same["fcff0"] == pytest.approx(plain["fcff0"])
     assert equal["fair_value_base"] == pytest.approx(plain["fair_value_base"])
     assert "growth_capex" not in same["flags"]
+
+
+def test_growth_capex_does_not_fire_when_g1_at_or_below_terminal_growth():
+    years = _years(6)
+    fcff = dict.fromkeys(years, 50.0)
+    revenue = dict.fromkeys(years, 1000.0)  # g1 = 0 ≤ gT
+    plain = v2.value(make(fcff=fcff, revenue=revenue), "baseline_dcf")
+    held = v2.value(
+        make(
+            fcff=fcff,
+            revenue=revenue,
+            capex=dict.fromkeys(years, 80.0),
+            da=dict.fromkeys(years, 30.0),
+        ),
+        "baseline_dcf",
+    )
+    assert held["g1"] <= held["terminal_growth"]
+    assert held["growth_capex_applied"] is False
+    assert held["fcff0"] == pytest.approx(plain["fcff0"])
+    assert held["fair_value_base"] == pytest.approx(plain["fair_value_base"])
+    assert "growth_capex" not in held["flags"]
+    gated = v2.growth_capex_adjustment(
+        dict.fromkeys(years, 80.0),
+        dict.fromkeys(years, 30.0),
+        years,
+        g1=0.0,
+        gt=0.025,
+    )
+    assert gated["growth_capex_applied"] is False
+    assert "growth_capex" not in gated["flags"]
 
 
 def test_unrestricted_cash_excludes_client_funds_from_the_bridge():
@@ -1415,7 +1482,10 @@ def test_realistic_rop_msft_wmb_fixtures_from_recent_filings():
         ["2026"],
     )
     assert msft["growth_capex_applied"] is True
-    wmb = v2.growth_capex_adjustment({"2025": 4_893.0}, {"2025": 2_347.0}, ["2025"])
-    assert wmb["growth_capex_applied"] is True
+    wmb = v2.growth_capex_adjustment(
+        {"2025": 4_893.0}, {"2025": 2_347.0}, ["2025"], g1=0.02, gt=0.025
+    )
+    assert wmb["growth_capex_applied"] is False
+    assert v2.eligible("WMB", "dcf_distributable", "midstream")[0] is False
     rop_capex = v2.growth_capex_adjustment({"2025": 47.0}, {"2025": 898.0}, ["2025"])
     assert rop_capex["growth_capex_applied"] is False
