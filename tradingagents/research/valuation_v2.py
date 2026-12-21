@@ -62,7 +62,9 @@ EXCLUDED_TICKERS = frozenset({"SOFI", "NU", "AFRM", "CRWV", "NBIS", "IREN"})
 # Railroads (UNP, CP) and waste stay on the standard fade. Screen outcomes
 # are unchanged: this routing is v2-only.
 LTL_THROUGH_CYCLE_CLUSTERS = frozenset({"freight"})
-LTL_THROUGH_CYCLE_TICKERS = frozenset({"ODFL"})
+# Long-run window for the slump guard: the longest available from 10 down to
+# 7 years (SEC companyfacts history is often one year short of a full 10).
+LONG_WINDOW_YEARS = (10, 9, 8, 7)
 
 BETA_BENCHMARK = "SPY"
 BETA_MIN_MONTHS = 36
@@ -183,8 +185,6 @@ def universe_cluster(ticker: str | None) -> str:
 
 def is_ltl_trucking(ticker: str | None, cluster: str | None = None) -> bool:
     """LTL freight is cyclical; railroads in the same KPI group are not."""
-    if (ticker or "").upper() in LTL_THROUGH_CYCLE_TICKERS:
-        return True
     label = (cluster or "").strip().lower()
     if not label:
         label = universe_cluster(ticker).strip().lower()
@@ -643,13 +643,13 @@ def _window_growth(inp: Inputs, years: int) -> float | None:
     per-share revenue overstates it after big buybacks (COKE's 2024
     repurchase). The lower of the two removes both.
     """
-    if years >= 10 and not _has_span(inp.revenue, years):
+    if years >= 7 and not _has_span(inp.revenue, years):
         return None
     total = _cagr(inp.revenue, years)
     per_share = None
     if inp.shares_hist:
         share_series = _per_share(inp.revenue, inp.shares_hist)
-        if years >= 10 and not _has_span(share_series, years):
+        if years >= 7 and not _has_span(share_series, years):
             per_share = None
         else:
             per_share = _cagr(share_series, years)
@@ -670,11 +670,19 @@ def baseline_growth(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[f
     """
     g3 = _window_growth(inp, 3)
     g5 = _window_growth(inp, 5)
-    g10 = _window_growth(inp, 10)
+    g10, long_years = None, None
+    for span in LONG_WINDOW_YEARS:
+        g10 = _window_growth(inp, span)
+        if g10 is not None:
+            long_years = span
+            break
     slump = g3 is not None and g3 < 0 and g5 is not None and g5 > 0 and g10 is not None and g10 > 0
     vals = [v for v in (g3, g5) if v is not None]
     if slump:
-        g, how = g10, "temporary-slump guard: 3y negative, 5y and 10y positive; using 10y CAGR"
+        g, how = g10, (
+            f"temporary-slump guard: 3y negative, 5y and {long_years}y positive; "
+            f"using {long_years}y CAGR"
+        )
     elif not vals:
         g, how = 0.0, "no usable history"
     elif len(vals) == 2 and abs(g3 - g5) > 0.05:
@@ -684,10 +692,10 @@ def baseline_growth(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[f
     cap = policy.g1_cap_cycle if through_cycle else policy.g1_cap
     g3s = "n/a" if g3 is None else f"{g3:.2%}"
     g5s = "n/a" if g5 is None else f"{g5:.2%}"
-    g10s = "n/a" if g10 is None else f"{g10:.2%}"
+    g10s = "n/a" if g10 is None else f"{g10:.2%} ({long_years}y)"
     return (
         _clamp(g, 0.0, cap),
-        f"min(revenue, revenue/share) CAGR 3y {g3s}, 5y {g5s}, 10y {g10s}; {how}",
+        f"min(revenue, revenue/share) CAGR 3y {g3s}, 5y {g5s}, long {g10s}; {how}",
     )
 
 

@@ -557,7 +557,7 @@ def test_temporary_slump_guard_uses_ten_year_cagr():
     assert g3 < 0 < g5 and g10 > 0
     g, basis = v2.baseline_growth(inp, through_cycle=False, policy=v2.Policy())
     assert g == pytest.approx(min(g10, 0.20))
-    assert "temporary-slump guard" in basis and "10y" in basis
+    assert "temporary-slump guard" in basis and "10y CAGR" in basis
 
 
 def test_temporary_slump_guard_does_not_fire_when_five_year_also_negative():
@@ -568,14 +568,14 @@ def test_temporary_slump_guard_does_not_fire_when_five_year_also_negative():
     assert "temporary-slump guard" not in basis
 
 
-def test_temporary_slump_guard_does_not_fire_without_ten_year_history():
+def test_temporary_slump_guard_does_not_fire_with_under_seven_years():
     rev = {"2020": 100.0, "2021": 110.0, "2022": 120.0, "2023": 115.0, "2024": 108.0, "2025": 100.0}
     inp = make(revenue=rev, fcff=dict.fromkeys(rev, 10.0))
     g3 = v2._window_growth(inp, 3)
     assert g3 < 0
     _g, basis = v2.baseline_growth(inp, False, v2.Policy())
     assert "temporary-slump guard" not in basis
-    assert "10y n/a" in basis
+    assert "long n/a" in basis
 
 
 def test_temporary_slump_guard_does_not_fire_when_three_year_is_positive():
@@ -629,3 +629,20 @@ def test_format_text_shows_wacc_beta():
     text = v2.format_text(v2.value(make(beta=0.85, beta_raw=0.78, beta_basis="measured"), "baseline_dcf"))
     assert "WACC" in text and "β 0.85" in text and "raw 0.78" in text
 
+
+
+def test_temporary_slump_guard_uses_longest_available_window():
+    # Only 9 fiscal years of history (8 intervals): falls back to the 8y CAGR.
+    rev = {str(2017 + i): 100.0 * 1.08**i for i in range(5)}  # 2017-2021
+    rev.update({"2022": 150.0, "2023": 140.0, "2024": 132.0, "2025": 128.0})
+    inp = make(revenue=rev, fcff={y: v * 0.1 for y, v in rev.items()})
+    assert v2._window_growth(inp, 10) is None and v2._window_growth(inp, 9) is None
+    g8 = v2._window_growth(inp, 8)
+    g, basis = v2.baseline_growth(inp, through_cycle=False, policy=v2.Policy())
+    assert g == pytest.approx(g8) and "using 8y CAGR" in basis
+
+
+def test_ltl_routing_is_by_cluster_not_ticker():
+    assert not hasattr(v2, "LTL_THROUGH_CYCLE_TICKERS")
+    assert v2.is_ltl_trucking("ANY", "Freight")
+    assert not v2.is_ltl_trucking("ANY", "Rails")
