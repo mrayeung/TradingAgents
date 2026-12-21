@@ -5,6 +5,7 @@ import pytest
 from tests.test_research_terminal import _cfg, _healthy_facts, _xbrl_series
 from tradingagents.dataflows.sec_companyfacts import parse_companyfacts
 from tradingagents.research.numeric_screen import (
+    ROYALTY_MIN_ROIC,
     ScreenRow,
     run_numeric_screen,
     screen_eligible_for_data_gap_gate,
@@ -173,14 +174,14 @@ def test_capex_uses_a_later_real_estate_tag_after_ppe_stops():
 
 
 @pytest.mark.unit
-def test_royalty_gate_skips_roic_and_conversion_and_caps_leverage():
+def test_royalty_gate_applies_roic_floor_skips_conversion_and_caps_leverage():
     def royalty(**extra):
         base = {
             "royalty": True,
             "revenue": 100.0,
             "sbc_adjusted_fcf": 50.0,
             "fcf_conversion": 0.20,
-            "roic": 0.04,
+            "roic": 0.08,
             "net_debt_to_ebitda": 1.5,
             "ebitda": 40.0,
             "total_debt": 80.0,
@@ -193,15 +194,46 @@ def test_royalty_gate_skips_roic_and_conversion_and_caps_leverage():
                 "revenue": "2025-12-31",
                 "ebitda": "2025-12-31",
                 "net_debt_to_ebitda": "2025-12-31",
+                "roic": "2025-12-31",
             },
             "annual_form": "10-K",
         }
         base.update(extra)
         return base
 
+    assert pytest.approx(0.06) == ROYALTY_MIN_ROIC
+
     passing = run_numeric_screen(["RGLD"], lambda ticker: royalty(), config=_cfg(), as_of="2026-12-18")
     assert passing.passed[0].outcome == "pass"
-    assert passing.passed[0].roic == pytest.approx(0.04)
+    assert passing.passed[0].roic == pytest.approx(0.08)
+
+    at_floor = run_numeric_screen(
+        ["TPL"],
+        lambda ticker: royalty(roic=0.06),
+        config=_cfg(),
+        as_of="2026-12-18",
+    )
+    assert at_floor.passed[0].outcome == "pass"
+    assert at_floor.passed[0].roic == pytest.approx(0.06)
+
+    thin_roic = run_numeric_screen(
+        ["RGLD"],
+        lambda ticker: royalty(roic=0.059),
+        config=_cfg(),
+        as_of="2026-12-18",
+    )
+    assert thin_roic.all_rows()[0].outcome == "fail"
+    assert any(reason.startswith("roic ") for reason in thin_roic.all_rows()[0].reasons)
+    assert any("0.0600" in reason for reason in thin_roic.all_rows()[0].reasons)
+
+    missing_roic = run_numeric_screen(
+        ["TPL"],
+        lambda ticker: royalty(roic=None),
+        config=_cfg(),
+        as_of="2026-12-18",
+    )
+    assert missing_roic.all_rows()[0].outcome == "data_gap"
+    assert "missing roic" in missing_roic.all_rows()[0].reasons
 
     thin = run_numeric_screen(
         ["TPL"],
@@ -235,16 +267,17 @@ def test_royalty_gate_skips_roic_and_conversion_and_caps_leverage():
     assert row.extra["capex"] == pytest.approx(0.0)
     assert row.extra["sbc_adjusted_fcf"] == pytest.approx(90.0)
     assert "missing sbc_adjusted_fcf" not in row.reasons
+    assert row.roic is not None and row.roic >= ROYALTY_MIN_ROIC
     assert not any(reason.startswith("roic ") for reason in row.reasons)
     assert not any("fcf_conversion" in reason for reason in row.reasons)
 
 
 @pytest.mark.unit
-def test_royalty_fcf_margin_is_three_year_sum_including_acquisition_capex():
+def test_royalty_fcf_margin_is_three_year_sum_excluding_acquisition_capex():
     """Sum of royalty FCF over sum of revenue for the last three aligned years.
 
-    2022 is outside the window. Ordinary capex stays PP&E only, so a
-    non-royalty conversion does not pick up mineral or royalty purchases.
+    2022 is outside the window. Ordinary capex stays PP&E only, so mineral
+    and royalty purchases are recorded and then excluded from the FCF ratio.
     """
     facts = _healthy_facts(
         NetCashProvidedByUsedInOperatingActivities=_xbrl_series(
@@ -264,7 +297,7 @@ def test_royalty_fcf_margin_is_three_year_sum_including_acquisition_capex():
         RevenueFromContractWithCustomerExcludingAssessedTax=_xbrl_series(
             [(2022, 500.0), (2023, 600.0), (2024, 700.0), (2025, 800.0)]
         ),
-        OperatingIncomeLoss=_xbrl_series([(2025, 8.0)]),
+        OperatingIncomeLoss=_xbrl_series([(2025, 80.0)]),
         LongTermDebtNoncurrent=_xbrl_series([(2025, 20.0)], instant=True),
         InterestExpense=_xbrl_series([(2025, 1.0)]),
     )
@@ -273,21 +306,29 @@ def test_royalty_fcf_margin_is_three_year_sum_including_acquisition_capex():
     # FCF 188+287+386 = 861, net income 80+90+100 = 270.
     assert parsed["capex"] == pytest.approx(10.0)
     assert parsed["fcf_conversion"] == pytest.approx(861.0 / 270.0)
-    # Royalty window is 2023-2025. Capex 35, 40, 57. FCF 163, 257, 339.
+    # Royalty window is 2023-2025. Capex is PP&E only: 10, 10, 10.
+    # Acquisitions 25, 30, 47 stay on the schedule and do not reduce FCF.
     assert parsed["royalty_fcf_margin_years"] == 3
     assert [row["year"] for row in parsed["royalty_capex_schedule"]] == ["2023", "2024", "2025"]
-    assert [row["capex"] for row in parsed["royalty_capex_schedule"]] == pytest.approx([35.0, 40.0, 57.0])
-    assert parsed["royalty_capex_3y_avg"] == pytest.approx((35.0 + 40.0 + 57.0) / 3.0)
-    assert parsed["royalty_fcf_sum_3y"] == pytest.approx(163.0 + 257.0 + 339.0)
+    assert [row["standard_capex"] for row in parsed["royalty_capex_schedule"]] == pytest.approx(
+        [10.0, 10.0, 10.0]
+    )
+    assert [row["added_acquisition_capex"] for row in parsed["royalty_capex_schedule"]] == pytest.approx(
+        [25.0, 30.0, 47.0]
+    )
+    assert [row["capex"] for row in parsed["royalty_capex_schedule"]] == pytest.approx([10.0, 10.0, 10.0])
+    assert parsed["royalty_capex_3y_avg"] == pytest.approx(10.0)
+    assert parsed["royalty_fcf_sum_3y"] == pytest.approx(188.0 + 287.0 + 386.0)
     assert parsed["royalty_revenue_sum_3y"] == pytest.approx(600.0 + 700.0 + 800.0)
-    assert parsed["royalty_fcf_margin_3y"] == pytest.approx((163.0 + 257.0 + 339.0) / 2100.0)
+    assert parsed["royalty_fcf_margin_3y"] == pytest.approx((188.0 + 287.0 + 386.0) / 2100.0)
     assert parsed["period_ends"]["royalty_fcf_margin_3y"] == "2025-12-31"
+    assert parsed["roic"] is not None and parsed["roic"] >= ROYALTY_MIN_ROIC
 
     royalty = run_numeric_screen(["RGLD"], lambda ticker: parsed, config=_cfg(), as_of="2026-12-18")
     row = royalty.all_rows()[0]
-    assert row.outcome == "fail"
+    assert row.outcome == "pass"
     assert row.extra["sbc_adjusted_fcf_margin"] == pytest.approx(parsed["royalty_fcf_margin_3y"])
-    assert any("0.4000" in reason for reason in row.reasons)
+    assert not any("0.4000" in reason for reason in row.reasons)
     assert not any(reason.startswith("roic ") for reason in row.reasons)
     assert not any("fcf_conversion" in reason for reason in row.reasons)
 
@@ -315,24 +356,34 @@ def test_royalty_real_estate_successor_is_not_double_counted():
             [(2023, 100.0), (2024, 100.0), (2025, 100.0)]
         ),
         NetIncomeLoss=_xbrl_series([(2023, 50.0), (2024, 50.0), (2025, 50.0)]),
+        OperatingIncomeLoss=_xbrl_series([(2025, 80.0)]),
+        LongTermDebtNoncurrent=_xbrl_series([(2025, 20.0)], instant=True),
+        InterestExpense=_xbrl_series([(2025, 1.0)]),
     )
     parsed = parse_companyfacts(facts, as_of="2026-12-18")
     assert parsed["capex"] == pytest.approx(36.0)
-    # 2025 total is real estate already in standard capex, plus royalty interests: 42, not 78.
+    # 2025 ordinary capex is successor real estate. Royalty interests are
+    # recorded and excluded, so capex stays 36 rather than 42.
     latest = parsed["royalty_capex_schedule"][-1]
     assert latest["year"] == "2025"
     assert latest["standard_capex"] == pytest.approx(36.0)
     assert latest["added_acquisition_capex"] == pytest.approx(6.0)
-    assert latest["capex"] == pytest.approx(42.0)
+    assert latest["capex"] == pytest.approx(36.0)
     assert latest["lines"]["PaymentsToAcquireRealEstate"] == pytest.approx(36.0)
     assert latest["lines"]["PaymentsToAcquireRoyaltyInterestsInMiningProperties"] == pytest.approx(6.0)
-    # 2023 adds intangible assets on top of real estate and royalty interests.
+    # 2023 ordinary capex is successor real estate. Royalty interests and
+    # intangibles are excluded from the capex total.
     first = parsed["royalty_capex_schedule"][0]
-    assert first["capex"] == pytest.approx(20.0 + 4.0 + 1.0)
+    assert first["standard_capex"] == pytest.approx(20.0)
+    assert first["added_acquisition_capex"] == pytest.approx(5.0)
+    assert first["capex"] == pytest.approx(20.0)
     fcf_sum = sum(item["sbc_adjusted_fcf"] for item in parsed["royalty_capex_schedule"])
     assert parsed["royalty_fcf_margin_3y"] == pytest.approx(fcf_sum / 300.0)
     screened = run_numeric_screen(["TPL"], lambda ticker: parsed, config=_cfg(), as_of="2026-12-18")
-    assert screened.all_rows()[0].extra["sbc_adjusted_fcf_margin"] == pytest.approx(fcf_sum / 300.0)
+    row = screened.all_rows()[0]
+    assert row.extra["sbc_adjusted_fcf_margin"] == pytest.approx(fcf_sum / 300.0)
+    assert row.roic is not None and row.roic >= ROYALTY_MIN_ROIC
+    assert not any(reason.startswith("roic ") for reason in row.reasons)
 
 
 @pytest.mark.unit

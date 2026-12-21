@@ -11,11 +11,14 @@ from tradingagents.research.numeric_screen import ScreenRow
 from tradingagents.research.schedules import is_due, schedule_definitions
 from tradingagents.research.tiers import (
     TIER1_RED_FLAGS,
+    dividend_cut_excused_by_spinoff,
     family_percentile,
     flash_model_name,
+    normalize_tier1_triage,
     rank_passes_by_tab,
     run_tiered_research,
     select_tier2,
+    tier1_triage_prompt,
     tier2_top_n,
 )
 
@@ -304,4 +307,185 @@ def test_tier1_keeps_non_red_flag_concerns_and_legacy_watch_memos():
     aaa = next(item for item in result["tier1"]["memos"] if item["ticker"] == "AAA")
     assert aaa["decision"] == "keep"
     assert aaa["red_flag_type"] is None
+
+
+def _tier1_row(ticker, extra=None):
+    return ScreenRow(
+        ticker=ticker,
+        passed=True,
+        reasons=[],
+        revisit_date=None,
+        fcf_yield=0.08,
+        roic=0.2,
+        net_debt_to_ebitda=0.4,
+        catalyst=False,
+        basket="1",
+        sector="industrial",
+        extra=extra or {},
+        outcome="pass",
+    )
+
+
+@pytest.mark.unit
+def test_tier1_prompt_states_the_spinoff_dividend_cut_exception():
+    prompt = tier1_triage_prompt(_tier1_row("HON"), as_of="2026-12-18")
+    assert "dividend_cut" in prompt
+    assert "6 months" in prompt
+    assert "Item 2.01" in prompt
+    assert "spin-off" in prompt
+    assert "Honeywell" in prompt
+    assert "2026-06-29" in prompt
+
+
+@pytest.mark.unit
+def test_tier1_dividend_cut_without_spinoff_8k_is_dropped(tmp_path):
+    def provider(ticker):
+        return _good()
+
+    def flash(row):
+        if row.ticker == "AAA":
+            return {
+                "decision": "drop",
+                "red_flag_type": "dividend_cut",
+                "reason": "dividend cut on 2026-08-15",
+                "dividend_cut_date": "2026-08-15",
+            }
+        return {"decision": "keep", "reason": "steady", "red_flag_type": None}
+
+    result = run_tiered_research(
+        ["AAA", "BBB"],
+        provider,
+        config=DEFAULT_CONFIG,
+        as_of="2026-12-18",
+        flash_fn=flash,
+        artifact_dir=tmp_path,
+        top_n=3,
+        sectors={"AAA": "industrial", "BBB": "industrial"},
+    )
+    assert result["tier1"]["drops"] == [
+        {
+            "ticker": "AAA",
+            "red_flag_type": "dividend_cut",
+            "reason": "dividend cut on 2026-08-15",
+        }
+    ]
+    assert result["tier1"]["kept"] == ["BBB"]
+    memo = next(item for item in result["tier1"]["memos"] if item["ticker"] == "AAA")
+    assert memo["decision"] == "drop"
+    assert memo["red_flag_type"] == "dividend_cut"
+
+
+@pytest.mark.unit
+def test_tier1_dividend_cut_within_six_months_of_spinoff_8k_is_kept():
+    payload = {
+        "decision": "drop",
+        "red_flag_type": "dividend_cut",
+        "reason": "Honeywell reset the dividend in August 2026",
+        "dividend_cut_date": "2026-08-15",
+        "filings": [
+            {
+                "form": "8-K",
+                "date": "2026-06-29",
+                "items": ["2.01"],
+                "description": "Completion of spin-off / separation",
+            }
+        ],
+    }
+    assert dividend_cut_excused_by_spinoff(payload, as_of="2026-12-18") is True
+    memo = normalize_tier1_triage(payload, as_of="2026-12-18")
+    assert memo["decision"] == "keep"
+    assert memo["red_flag_type"] is None
+    assert memo["dividend_cut_spinoff_exception"] is True
+
+    def provider(ticker):
+        metrics = _good()
+        if ticker == "HON":
+            metrics = {
+                **metrics,
+                "filings": payload["filings"],
+                "dividend_cut_date": "2026-08-15",
+            }
+        return metrics
+
+    def flash(row):
+        if row.ticker == "HON":
+            return {
+                "decision": "drop",
+                "red_flag_type": "dividend_cut",
+                "reason": "dividend reset after separation",
+                "dividend_cut_date": "2026-08-15",
+            }
+        return {"decision": "keep", "reason": "steady", "red_flag_type": None}
+
+    result = run_tiered_research(
+        ["HON", "BBB"],
+        provider,
+        config=DEFAULT_CONFIG,
+        as_of="2026-12-18",
+        flash_fn=flash,
+        top_n=3,
+        sectors={"HON": "industrial", "BBB": "industrial"},
+    )
+    assert result["tier1"]["drops"] == []
+    assert set(result["tier1"]["kept"]) == {"HON", "BBB"}
+    hon = next(item for item in result["tier1"]["memos"] if item["ticker"] == "HON")
+    assert hon["decision"] == "keep"
+    assert hon["red_flag_type"] is None
+    assert hon["dividend_cut_spinoff_exception"] is True
+
+
+@pytest.mark.unit
+def test_tier1_dividend_cut_more_than_six_months_after_spinoff_8k_is_dropped():
+    payload = {
+        "decision": "drop",
+        "red_flag_type": "dividend_cut",
+        "reason": "dividend cut on 2026-08-15",
+        "dividend_cut_date": "2026-08-15",
+        "filings": [
+            {
+                "form": "8-K",
+                "date": "2026-01-10",
+                "items": ["2.01"],
+                "description": "Completion of disposal of assets",
+            }
+        ],
+    }
+    assert dividend_cut_excused_by_spinoff(payload, as_of="2026-12-18") is False
+    memo = normalize_tier1_triage(payload, as_of="2026-12-18")
+    assert memo["decision"] == "drop"
+    assert memo["red_flag_type"] == "dividend_cut"
+
+    def provider(ticker):
+        metrics = _good()
+        if ticker == "AAA":
+            metrics = {
+                **metrics,
+                "filings": payload["filings"],
+                "dividend_cut_date": "2026-08-15",
+            }
+        return metrics
+
+    def flash(row):
+        if row.ticker == "AAA":
+            return {
+                "decision": "drop",
+                "red_flag_type": "dividend_cut",
+                "reason": "dividend cut on 2026-08-15",
+                "dividend_cut_date": "2026-08-15",
+            }
+        return {"decision": "keep", "reason": "steady", "red_flag_type": None}
+
+    result = run_tiered_research(
+        ["AAA", "BBB"],
+        provider,
+        config=DEFAULT_CONFIG,
+        as_of="2026-12-18",
+        flash_fn=flash,
+        top_n=3,
+        sectors={"AAA": "industrial", "BBB": "industrial"},
+    )
+    assert result["tier1"]["drop_count"] == 1
+    assert result["tier1"]["drops"][0]["ticker"] == "AAA"
+    assert result["tier1"]["drops"][0]["red_flag_type"] == "dividend_cut"
+    assert result["tier1"]["kept"] == ["BBB"]
 

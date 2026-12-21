@@ -25,6 +25,7 @@ def get_macro_indicators(
     Returns the series title, units, frequency, the latest value, the change
     over the window, and a recent observation table. Uses the configured
     macro_data vendor.
+    Call each distinct indicator at most once per name.
 
     Args:
         indicator (str): Friendly alias or raw FRED series ID

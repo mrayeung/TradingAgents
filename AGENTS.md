@@ -131,10 +131,11 @@ Circuit breaker on repeated failures.
   income ≤0, fall back to SBC-adjusted FCF margin ≥10%.
 - **Stale sector KPIs** are informational only. They must never turn a pass
   into a data_gap.
-- **Royalty clusters** (text contains "royalt"): capex is PP&E plus
-  acquisitions of royalty, stream, mineral, real-estate, and intangible
-  interests. The gate is the 3-year sum of that SBC-adjusted FCF over the
-  sum of revenue, minimum 40%. ND/EBITDA ≤ 2.0x. No ROIC gate and no
+- **Royalty clusters** (text contains "royalt"): capex is ordinary PP&E
+  (or successor real estate). Acquisitions of royalty, stream, mineral,
+  real-estate, and intangible interests are excluded from capex and from
+  the FCF ratio. The gate is the 3-year sum of that SBC-adjusted FCF over
+  the sum of revenue, minimum 40%. ROIC ≥ 6%. ND/EBITDA ≤ 2.0x. No
   FCF-conversion penalty.
 
 ## Universe conventions

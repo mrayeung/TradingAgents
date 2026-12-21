@@ -23,3 +23,20 @@ def test_news_prompt_matches_get_news_signature():
     src = inspect.getsource(na)
     assert "get_news(ticker, start_date, end_date)" in src
     assert "get_news(query" not in src
+
+
+@pytest.mark.unit
+def test_news_prompt_plans_batched_searches_under_eight_calls():
+    from tradingagents.runtime.guardrails import NEWS_MAX_TOOL_CALLS, NEWS_TARGET_TOOL_CALLS
+
+    src = inspect.getsource(na)
+    assert NEWS_TARGET_TOOL_CALLS == 8
+    assert NEWS_MAX_TOOL_CALLS == 15
+    assert "NEWS_TARGET_TOOL_CALLS" in src
+    assert "NEWS_MAX_TOOL_CALLS" in src
+    assert "batch them" in src
+    assert "full past-week" in src
+    assert "safety net" in src
+    assert "deduplicated" in src
+    assert "max_calls=NEWS_MAX_TOOL_CALLS" in src
+    assert "dedupe_news_queries=True" in src

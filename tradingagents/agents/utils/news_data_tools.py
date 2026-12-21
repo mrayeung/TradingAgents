@@ -16,6 +16,8 @@ def get_news(
     """
     Retrieve news data for a given ticker symbol.
     Uses the configured news_data vendor.
+    Prefer one call covering the full analysis window rather than repeated
+    narrow date ranges.
     Args:
         ticker (str): Ticker symbol
         start_date (str): Start date in yyyy-mm-dd format
@@ -40,6 +42,8 @@ def get_global_news(
     Uses the configured news_data vendor. Defaults for look_back_days and
     limit come from DEFAULT_CONFIG (global_news_lookback_days,
     global_news_article_limit); pass explicit values to override.
+    Prefer one call for the analysis window rather than repeated narrow
+    look-backs.
 
     Args:
         curr_date (str): Current date in yyyy-mm-dd format

@@ -10,6 +10,23 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Changed
 
+- **News Analyst search batching.** The News Analyst plans one past-week
+  company-news call, one global-news call, and only the macro or
+  prediction-market calls the thesis needs, targeting at most 8 tool
+  calls per name. The hard cap stays 15 and identical queries stay
+  deduplicated.
+
+- **Tier 1 dividend-cut spin-off exception.** A dividend reduction within
+  6 months of a spin-off, separation, or completed-disposal 8-K (Item
+  2.01, or spin-off / separation text) is kept, not dropped as
+  `dividend_cut`. The rule is in the Tier 1 prompt and in a deterministic
+  post-check when structured 8-K dates are in the evidence packet.
+
+- **Royalty capex and ROIC.** Royalty-cluster capex is ordinary PP&E
+  (or successor real estate). Acquisition outflows are excluded from the
+  3-year FCF margin. Royalty names also face ROIC ≥ 6%. ND/EBITDA stays
+  capped at 2.0x, with no FCF-conversion penalty.
+
 - **Research and desk clocks.** Full Tier 0 → 1 → 2 research runs weekly
   on Sunday 18:00 PT. Tier 0 is a daily no-LLM code screen. Mid-week
   Tier 2 runs only for a new 10-K/10-Q, a ≥10% weekly price drop, or a
@@ -20,11 +37,7 @@ Breaking changes within the 0.x line are called out explicitly.
 
 ### Fixed
 
-- **Royalty capex and PCAR captive debt.** Royalty and streaming clusters
-  add mineral-rights, royalty-interest, real-estate, and intangible
-  acquisitions to PP&E. The royalty gate is the three-year sum of that
-  SBC-adjusted FCF over the sum of revenue, minimum 40%, with ND/EBITDA
-  still capped at 2.0x. `captive_finance_tickers` no longer turn an
+- **PCAR captive debt.** `captive_finance_tickers` no longer turn an
   unseparated captive book (`debt_tag_partial`) into a data gap. `PCAR`
   is screened on the tagged debt stock, as `CAT` is.
 
