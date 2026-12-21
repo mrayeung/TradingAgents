@@ -863,63 +863,32 @@ def historical_pfcf_band(
 
 
 def best_10y_rev_cagr(inp: Inputs) -> tuple[float | None, str]:
-    """Best revenue CAGR in the company's own last 10 years of history.
+    """Best trailing revenue CAGR over the 3y, 5y and long window.
 
-    Definition (general, never ticker-specific):
-
-    Take the last 11 fiscal-year revenue observations (10 years of history),
-    or all available years if fewer. For every pair of those years whose
-    fiscal span is 1 to 10 years, compute the revenue CAGR. When split-adjusted
-    share history exists for both ends, the window CAGR is
-    ``min(total revenue CAGR, revenue-per-share CAGR)`` — the same 1a.3 rule
-    used for g1. Otherwise the window uses reported firm revenue CAGR.
-    ``best_10y_rev_cagr`` is the maximum of those window CAGRs.
+    Definition (general, never ticker-specific): the maximum of the 3-year,
+    5-year and long-run CAGR, each ending at the latest fiscal year. The long
+    window is 10 years, or the longest available from 9 down to 7. Each window
+    uses ``min(total revenue CAGR, revenue-per-share CAGR)`` — the same 1a.3
+    rule as g1. Single-year and other short bursts are excluded on purpose:
+    one boom year would make the reverse-DCF Avoid test too loose.
     """
-    keys = sorted(inp.revenue)
-    if len(keys) < 2:
-        return None, "no usable revenue history"
-    window = keys[-11:] if len(keys) > 11 else keys
-    best: float | None = None
-    best_span = None
-    best_ends = ""
-    used_per_share = False
-    for i, start in enumerate(window):
-        for end in window[i + 1 :]:
-            try:
-                span = int(end) - int(start)
-            except ValueError:
-                continue
-            if span < 1 or span > 10:
-                continue
-            first, last = inp.revenue[start], inp.revenue[end]
-            if first <= 0 or last <= 0:
-                continue
-            total = (last / first) ** (1 / span) - 1
-            per_share = None
-            s0, s1 = inp.shares_hist.get(start), inp.shares_hist.get(end)
-            if s0 and s1 and s0 > 0 and s1 > 0:
-                ps0, ps1 = first / s0, last / s1
-                if ps0 > 0 and ps1 > 0:
-                    per_share = (ps1 / ps0) ** (1 / span) - 1
-            if per_share is None:
-                cagr = total
-            else:
-                cagr = min(total, per_share)
-                used_per_share = True
-            if best is None or cagr > best:
-                best = cagr
-                best_span = span
-                best_ends = f"{start}–{end}"
-    if best is None:
-        return None, "no positive-revenue window in the last 10 years"
+    candidates: list[tuple[int, float]] = []
+    for span in (3, 5):
+        g = _window_growth(inp, span)
+        if g is not None:
+            candidates.append((span, g))
+    for span in LONG_WINDOW_YEARS:
+        g = _window_growth(inp, span)
+        if g is not None:
+            candidates.append((span, g))
+            break
+    if not candidates:
+        return None, "no usable 3y/5y/long revenue window"
+    best_span, best = max(candidates, key=lambda c: c[1])
+    windows = ", ".join(f"{s}y {g:.2%}" for s, g in candidates)
     basis = (
-        f"max min(total, revenue/share) CAGR over 1–10y windows in the last "
-        f"10y of history; best {best_span}y {best_ends}"
-        if used_per_share
-        else (
-            f"max firm revenue CAGR over 1–10y windows in the last 10y of "
-            f"history; best {best_span}y {best_ends}"
-        )
+        f"max of min(total, revenue/share) CAGR over 3y/5y/long windows "
+        f"({windows}); best {best_span}y"
     )
     return best, basis
 

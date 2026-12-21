@@ -978,3 +978,12 @@ def test_format_text_shows_band_blend_and_reverse_dcf():
     assert "Blended fair value" in text
     assert "Reverse DCF implied g1" in text
     assert "Rating (by rule)" in text
+
+
+def test_best_10y_rev_cagr_ignores_single_year_spikes():
+    # Flat revenue with one +40% year three years back: a 1y window would say 40%.
+    rev = {str(2015 + i): 100.0 for i in range(8)}
+    rev.update({"2023": 140.0, "2024": 140.0, "2025": 140.0})
+    best, basis = v2.best_10y_rev_cagr(make(revenue=rev))
+    assert best < 0.12  # the 3y window 2022-2025, not the 1y spike
+    assert "3y/5y/long" in basis

@@ -121,8 +121,8 @@ freeze, then move on. Rules are general only.
    - Reverse DCF solves implied base `g1` over `[-10%, +60%]`.
    - Reverse-DCF Avoid: base MoS < −20%, **or** (base MoS < 0 **and**
      implied g1 > `best_10y_rev_cagr + 5pp`). `best_10y_rev_cagr` is the
-     maximum `min(total, per-share)` revenue CAGR over every 1–10 year
-     window in the last 10 years of the company's own history.
+     maximum `min(total, per-share)` revenue CAGR over the trailing 3y, 5y
+     and long (10y, or longest ≥7y) windows. Single-year windows are excluded.
 3. **1b-3 Known gaps:**
    - Serial acquirers: charge the 5-year average acquisition spend to
      FCFF (ROP, CWST, ACN).
@@ -332,11 +332,12 @@ bucket, WACC and gT fixed. Search by bisection over `[-10%, +60%]`. Report
 the implied `g1`. Out-of-range prices record the bound and a flag; the
 solver never returns NaN.
 
-`best_10y_rev_cagr` is the maximum revenue CAGR across the company's own
-history: every contiguous window of 1–10 fiscal years whose observations
-sit in the last 10 years of revenue. Each window uses
-`min(total revenue CAGR, revenue-per-share CAGR)` when split-adjusted
-shares exist at both ends, otherwise the firm revenue CAGR.
+`best_10y_rev_cagr` is the maximum of three trailing revenue CAGRs, each
+ending at the latest fiscal year: 3y, 5y and long (10y, or the longest
+available from 9 down to 7). Each window uses
+`min(total revenue CAGR, revenue-per-share CAGR)` (the 1a.3 rule). Short
+bursts and single boom years are excluded, so the Avoid test is not loosened
+by one exceptional year.
 
 ### Historical multiple band
 
