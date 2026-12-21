@@ -31,7 +31,9 @@ The 2026-12-18 research trial gave 0 Buy and showed quality compounders as
 | Phase | Scope | Status |
 |---|---|---|
 | **1a** | Two-stage FCFF DCF (own growth, linear fade, Gordon TV), EV-to-equity bridge, ratings by rule, exclusions, flag + pilot hook. Market beta 1.0 for everyone; fade bucket from current ROIC. | **Built** (`tradingagents/research/valuation_v2.py`), off by default |
-| **1b** | Measured beta, 5-year ROIC-persistence buckets, value-driver TV, reverse DCF, historical P/FCF band and blend, bounded AI schema, working-capital smoothing, serial-acquirer and spectrum adjustments, unrestricted-cash tags | Later |
+| **1b-1** | Measured beta, 5-year ROIC-persistence buckets, temporary-slump g1 guard, LTL through-cycle | **Built**, off by default |
+| **1b-2** | Historical P/FCF band (10y / ≥7y), Durable-only 70/30 blend, reverse DCF, reverse-DCF Avoid | **Built**, off by default |
+| **1b** | Value-driver TV, bounded AI schema, working-capital smoothing, serial-acquirer and spectrum adjustments, unrestricted-cash tags | Later (1b-3, 1b-4) |
 | **2** | Non-DCF engines and sub-sector splits listed below | Later |
 
 ### Phase 1a.1 fixes (after the 2026-12-18 pilot)
@@ -109,9 +111,18 @@ freeze, then move on. Rules are general only.
      5- and 10-year CAGRs are positive, use the 10-year CAGR.
    - Route LTL trucking (ODFL) to the through-cycle path.
 2. **1b-2 Market anchors:**
-   - The historical P/FCF band (5–10 years), blended 70/30 with the DCF.
-   - Reverse DCF (implied g1 and its percentile against the company's own
-     history), and the reverse-DCF Avoid rule.
+   - The historical P/FCF band over 10 years, or the longest available
+     history of at least 7 valid years. `band_value = median P/FCF ×
+     current equity FCF per share`. Fewer than 7 valid years → DCF-only
+     (`pfcf_band_insufficient_history`).
+   - Blend is **Durable-only**: `0.70 × DCF + 0.30 × band_value` on bear,
+     base and bull, holding `band_value` constant. Medium and Short stay
+     100% DCF (`dcf_weight = 1.0`).
+   - Reverse DCF solves implied base `g1` over `[-10%, +60%]`.
+   - Reverse-DCF Avoid: base MoS < −20%, **or** (base MoS < 0 **and**
+     implied g1 > `best_10y_rev_cagr + 5pp`). `best_10y_rev_cagr` is the
+     maximum `min(total, per-share)` revenue CAGR over the trailing 3y, 5y
+     and long (10y, or longest ≥7y) windows. Single-year windows are excluded.
 3. **1b-3 Known gaps:**
    - Serial acquirers: charge the 5-year average acquisition spend to
      FCFF (ROP, CWST, ACN).
@@ -317,23 +328,40 @@ runs with the flag on for the pilot tickers only. Disable, don't delete, v1.
 ### Reverse DCF
 
 Solve for the `g1` that makes the base value equal the price, holding the
-bucket, WACC and gT fixed. Report the implied `g1` and where it sits against
-the company's own 10-year history of revenue/FCF growth (percentile).
+bucket, WACC and gT fixed. Search by bisection over `[-10%, +60%]`. Report
+the implied `g1`. Out-of-range prices record the bound and a flag; the
+solver never returns NaN.
+
+`best_10y_rev_cagr` is the maximum of three trailing revenue CAGRs, each
+ending at the latest fiscal year: 3y, 5y and long (10y, or the longest
+available from 9 down to 7). Each window uses
+`min(total revenue CAGR, revenue-per-share CAGR)` (the 1a.3 rule). Short
+bursts and single boom years are excluded, so the Avoid test is not loosened
+by one exceptional year.
 
 ### Historical multiple band
 
 - P/FCF = year-end price ÷ fiscal-year FCF per share (split-adjusted) for
-  the last 5–10 years. FCF here is equity FCF (CFO − capex − SBC), the same
+  the last 10 years, or the longest available history of at least 7 valid
+  years. FCF here is equity FCF (CFO − capex − SBC), the same
   SBC-adjusted basis as the DCF. Skip years where FCF per share is ≤ 0 or
   below 1% of price, so they don't distort the median and percentiles.
-- Report the median, 10th and 90th percentiles, and today's percentile.
-- `fv_multiple = median multiple × current FCF/share`.
+- Report `pfcf_years_used`, the median, 10th and 90th percentiles, today's
+  multiple and percentile.
+- `band_value` (`fv_multiple`) = median multiple × current FCF/share.
+- If fewer than 7 valid years remain after skipping, set `band_value` to
+  None and flag `pfcf_band_insufficient_history` (DCF-only).
 
 ### Blend
 
-- `fair_value_base = w × DCF_base + (1 − w) × fv_multiple`.
-- `w` defaults to 0.70; the AI may choose 0.50–0.80.
-- Bear and bull blend the same way, using their DCF scenario values.
+- **Durable only**, and only when `band_value` is available and > 0:
+  `fair_value_base = 0.70 × DCF_base + 0.30 × band_value`.
+- Bear and bull blend the same way, holding `band_value` constant.
+- **Medium and Short stay 100% DCF** (`dcf_weight = 1.0`).
+- MoS and the rating use the blended fair value for Durable names and the
+  DCF fair value otherwise. The payload keeps both the raw DCF
+  bear/base/bull and the blended bear/base/bull.
+- Phase 1b-4 may later let the AI choose a DCF weight in 0.50–0.80.
 
 ### Ratings (code, not the AI)
 
@@ -344,7 +372,7 @@ Thresholds sit in config so the owner can change them.
 | Buy | base MoS ≥ 20% **and** bear ≥ price **and** no red flag |
 | Accumulate | base MoS ≥ 10% |
 | Hold | base MoS between −10% and 10% |
-| Avoid | base MoS < −20% **or** (base MoS < 0 **and** reverse-DCF implied g1 above the 90th percentile of own history) |
+| Avoid | base MoS < −20% **or** (base MoS < 0 **and** reverse-DCF implied g1 > `best_10y_rev_cagr + 5pp`) |
 | Trim | otherwise (−20% to −10%) |
 
 MoS = (fair_value_base − price) / fair_value_base.

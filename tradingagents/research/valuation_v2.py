@@ -1,4 +1,4 @@
-"""Valuation v2, Phase 1b-1 calibration (behind a flag; see docs/VALUATION_V2_SPEC.md).
+"""Valuation v2, Phase 1b-2 market anchors (behind a flag; see docs/VALUATION_V2_SPEC.md).
 
 Phase 1a is the smallest change that fixes v1's main error (every DCF name
 valued as ``FCF0 / (WACC - 3%)``):
@@ -12,9 +12,13 @@ Phase 1b-1 adds the calibration rules from the 2026-12-20 out-of-sample
 plan: measured beta, 5-year ROIC-persistence buckets, the temporary-slump
 growth guard, and LTL trucking on the through-cycle path.
 
-Deferred to later 1b PRs: the value-driver terminal value, reverse DCF,
-the historical P/FCF band, the bounded AI schema, working-capital
-smoothing, serial-acquirer adjustments, and unrestricted-cash tags.
+Phase 1b-2 adds market anchors: each name's own historical P/FCF band,
+a Durable-only 70/30 DCF/band blend, reverse DCF implied growth, and the
+reverse-DCF Avoid rule.
+
+Deferred to later 1b PRs: the value-driver terminal value, the bounded AI
+schema, working-capital smoothing, serial-acquirer adjustments, capex
+above D&A as growth capex, and unrestricted-cash tags.
 
 Off by default. ``TRADINGAGENTS_VALUATION_V2`` turns it on: ``all`` for every
 eligible name, or a comma-separated ticker list for the pilot. When the
@@ -74,6 +78,16 @@ BETA_CAP = 1.50
 ROIC_DURABLE = 0.15
 ROIC_PERSISTENCE_YEARS = 5
 ROIC_MEDIUM_YEARS = 4
+
+# Historical P/FCF band: 10 fiscal years, or the longest available ≥ 7.
+PFCF_TARGET_YEARS = 10
+PFCF_MIN_YEARS = 7
+PFCF_MIN_FCF_YIELD = 0.01  # skip years with FCF/share < 1% of year-end price
+PFCF_PRICE_LOOKBACK_YEARS = 12  # calendar years of daily closes so 10 FYEs fit
+DCF_BLEND_WEIGHT = 0.70  # Durable only; Medium/Short stay 100% DCF
+REVERSE_DCF_G_LOW = -0.10
+REVERSE_DCF_G_HIGH = 0.60
+REVERSE_DCF_AVOID_GAP = 0.05  # implied g1 > best 10y revenue CAGR + 5pp
 
 
 @dataclass(frozen=True)
@@ -223,6 +237,9 @@ class Inputs:
     beta_basis: str = ""
     roic_hist: dict[str, float] = field(default_factory=dict)
     cluster: str = ""
+    equity_fcf: dict[str, float] = field(default_factory=dict)  # CFO − capex − SBC
+    period_ends: dict[str, str] = field(default_factory=dict)  # fiscal year → YYYY-MM-DD
+    year_end_prices: dict[str, float] = field(default_factory=dict)  # split-adjusted FYE close
 
 
 def _year_map(points: list[tuple[str, float]]) -> dict[str, float]:
@@ -268,6 +285,32 @@ def fcff_by_year(history: dict[str, dict[str, float]], tax_rate: float) -> dict[
         interest = abs(history.get("interest", {}).get(year, 0.0))
         out[year] = ocf + interest * (1 - tax_rate) - abs(capex) - sbc
     return out
+
+
+def equity_fcf_by_year(history: dict[str, dict[str, float]]) -> dict[str, float]:
+    """Equity FCF = CFO − capex − SBC, the same SBC-adjusted basis as the DCF."""
+    out: dict[str, float] = {}
+    for year, ocf in history.get("ocf", {}).items():
+        capex = history.get("capex", {}).get(year)
+        if capex is None:
+            continue
+        sbc = abs(history.get("sbc", {}).get(year, 0.0))
+        out[year] = float(ocf) - abs(float(capex)) - sbc
+    return out
+
+
+def period_ends_from_companyfacts(payload: dict) -> dict[str, str]:
+    """Fiscal year-end date (YYYY-MM-DD) keyed by the same year label as history."""
+    from tradingagents.dataflows import sec_companyfacts as sec
+
+    gaap = sec._gaap(payload)
+    if not gaap:
+        return {}
+    money = sec._money_unit(gaap)
+    points = sec._merged_annual_points(gaap, sec._OCF, unit=money, flow=True)
+    if not points:
+        points = sec._merged_annual_points(gaap, sec._REVENUE, unit=money, flow=True)
+    return {end[:4]: str(end)[:10] for end, _value in points}
 
 
 def _flow_years(gaap: dict, tags: tuple[str, ...], money: str) -> dict[str, float]:
@@ -604,6 +647,401 @@ def resolve_beta(
         return fallback
 
 
+# ── market anchors (Phase 1b-2) ──────────────────────────────────────────────
+
+
+def _finite(value: Any) -> bool:
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def _quantile(sorted_vals: list[float], q: float) -> float | None:
+    """Linear-interpolated quantile. ``q`` is in [0, 1]."""
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = q * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return float(sorted_vals[lo])
+    weight = pos - lo
+    return float(sorted_vals[lo]) * (1.0 - weight) + float(sorted_vals[hi]) * weight
+
+
+def year_end_close(closes: list[tuple[str, float]], fiscal_year_end: str) -> float | None:
+    """Last split-adjusted close on or before the fiscal year-end date."""
+    target = str(fiscal_year_end or "")[:10]
+    if not target:
+        return None
+    chosen: float | None = None
+    chosen_day = ""
+    for day, close in closes:
+        stamp = str(day)[:10]
+        if not stamp or stamp > target:
+            continue
+        if not _finite(close) or float(close) <= 0:
+            continue
+        if stamp >= chosen_day:
+            chosen_day = stamp
+            chosen = float(close)
+    return chosen
+
+
+def year_end_prices_from_closes(
+    closes: list[tuple[str, float]],
+    period_ends: dict[str, str],
+    years: list[str] | None = None,
+) -> dict[str, float]:
+    """Map fiscal year → year-end close. Missing period ends fall back to Dec 31."""
+    labels = years if years is not None else sorted(period_ends)
+    out: dict[str, float] = {}
+    for year in labels:
+        fye = period_ends.get(year) or f"{year}-12-31"
+        price = year_end_close(closes, fye)
+        if price is not None:
+            out[year] = price
+    return out
+
+
+def _daily_closes_long(ticker: str) -> list[tuple[str, float]]:
+    """Daily split-adjusted closes covering 10+ fiscal year-ends.
+
+    Uses the OHLCV cache with a 12-year window and ``auto_adjust=False`` so
+    closes are split-adjusted and not dividend-adjusted. Offline or missing
+    history returns an empty list; the band then falls back to DCF-only.
+    """
+    from tradingagents.dataflows.stockstats_utils import load_ohlcv
+
+    frame = load_ohlcv(
+        ticker,
+        date.today().isoformat(),
+        years=PFCF_PRICE_LOOKBACK_YEARS,
+        auto_adjust=False,
+    )
+    rows: list[tuple[str, float]] = []
+    if frame is None or getattr(frame, "empty", True):
+        return rows
+    for _, row in frame.iterrows():
+        day = str(row.get("Date") or "")[:10]
+        close = row.get("Close")
+        try:
+            value = float(close)
+        except (TypeError, ValueError):
+            continue
+        if day and value > 0:
+            rows.append((day, value))
+    return rows
+
+
+def resolve_year_end_prices(
+    ticker: str,
+    period_ends: dict[str, str],
+    years: list[str],
+    closes: list[tuple[str, float]] | None = None,
+) -> dict[str, float]:
+    """Year-end prices from supplied closes or the 12-year OHLCV cache."""
+    try:
+        series = closes if closes is not None else _daily_closes_long(ticker)
+        if not series:
+            return {}
+        return year_end_prices_from_closes(series, period_ends, years)
+    except Exception:
+        return {}
+
+
+def fcf_per_share_by_year(
+    equity_fcf: dict[str, float],
+    shares_hist: dict[str, float],
+    fallback_shares: float | None = None,
+) -> dict[str, float]:
+    """Equity FCF per split-adjusted share. Years without a share count are dropped."""
+    out: dict[str, float] = {}
+    for year, fcf in equity_fcf.items():
+        shares = shares_hist.get(year)
+        if shares is None or shares <= 0:
+            shares = fallback_shares
+        if shares is None or shares <= 0 or not _finite(fcf):
+            continue
+        out[year] = float(fcf) / float(shares)
+    return out
+
+
+def historical_pfcf_band(
+    equity_fcf: dict[str, float],
+    shares_hist: dict[str, float],
+    year_end_prices: dict[str, float],
+    current_price: float,
+    fallback_shares: float | None = None,
+) -> dict[str, Any]:
+    """Own-history P/FCF band over the last 10 fiscal years (minimum 7 valid).
+
+    ``P/FCF = fiscal year-end price ÷ fiscal-year equity FCF per share``.
+    Years with FCF/share ≤ 0 or below 1% of the year-end price are skipped.
+    Fewer than 7 valid years → ``band_value`` is None (DCF-only).
+    """
+    empty = {
+        "pfcf_years_used": 0,
+        "pfcf_median": None,
+        "pfcf_p10": None,
+        "pfcf_p90": None,
+        "pfcf_current": None,
+        "pfcf_current_percentile": None,
+        "band_value": None,
+        "fv_multiple": None,
+        "current_fcf_per_share": None,
+        "pfcf_multiples": {},
+        "pfcf_basis": "insufficient history",
+        "flags": ["pfcf_band_insufficient_history"],
+    }
+    fcf_ps = fcf_per_share_by_year(equity_fcf, shares_hist, fallback_shares)
+    years = sorted(set(fcf_ps) & set(year_end_prices))
+    window = years[-PFCF_TARGET_YEARS:]
+    multiples: dict[str, float] = {}
+    for year in window:
+        price = year_end_prices.get(year)
+        per_share = fcf_ps.get(year)
+        if price is None or per_share is None or price <= 0:
+            continue
+        if per_share <= 0 or per_share < PFCF_MIN_FCF_YIELD * price:
+            continue
+        multiples[year] = price / per_share
+    values = [multiples[y] for y in sorted(multiples)]
+    latest_year = sorted(fcf_ps)[-1] if fcf_ps else None
+    current_fcf_ps = fcf_ps.get(latest_year) if latest_year else None
+    pfcf_current = None
+    if (
+        current_fcf_ps is not None
+        and current_fcf_ps > 0
+        and current_price
+        and current_price > 0
+    ):
+        pfcf_current = current_price / current_fcf_ps
+    if len(values) < PFCF_MIN_YEARS:
+        empty["pfcf_years_used"] = len(values)
+        empty["pfcf_multiples"] = multiples
+        empty["current_fcf_per_share"] = current_fcf_ps
+        empty["pfcf_current"] = pfcf_current
+        empty["pfcf_basis"] = (
+            f"{len(values)} valid P/FCF years in the last {len(window)} "
+            f"(need {PFCF_MIN_YEARS})"
+        )
+        return empty
+    ordered = sorted(values)
+    median = statistics.median(ordered)
+    p10 = _quantile(ordered, 0.10)
+    p90 = _quantile(ordered, 0.90)
+    percentile = None
+    if pfcf_current is not None:
+        percentile = 100.0 * sum(1 for m in values if m <= pfcf_current) / len(values)
+    band_value = None
+    flags: list[str] = []
+    if current_fcf_ps is not None and current_fcf_ps > 0 and median is not None and median > 0:
+        band_value = median * current_fcf_ps
+    else:
+        flags.append("pfcf_current_fcf_nonpositive")
+    return {
+        "pfcf_years_used": len(values),
+        "pfcf_median": median,
+        "pfcf_p10": p10,
+        "pfcf_p90": p90,
+        "pfcf_current": pfcf_current,
+        "pfcf_current_percentile": percentile,
+        "band_value": band_value,
+        "fv_multiple": band_value,
+        "current_fcf_per_share": current_fcf_ps,
+        "pfcf_multiples": multiples,
+        "pfcf_basis": (
+            f"median of {len(values)} own-history P/FCF years "
+            f"(window {window[0]}–{window[-1]})"
+        ),
+        "flags": flags,
+    }
+
+
+def best_10y_rev_cagr(inp: Inputs) -> tuple[float | None, str]:
+    """Best trailing revenue CAGR over the 3y, 5y and long window.
+
+    Definition (general, never ticker-specific): the maximum of the 3-year,
+    5-year and long-run CAGR, each ending at the latest fiscal year. The long
+    window is 10 years, or the longest available from 9 down to 7. Each window
+    uses ``min(total revenue CAGR, revenue-per-share CAGR)`` — the same 1a.3
+    rule as g1. Single-year and other short bursts are excluded on purpose:
+    one boom year would make the reverse-DCF Avoid test too loose.
+    """
+    candidates: list[tuple[int, float]] = []
+    for span in (3, 5):
+        g = _window_growth(inp, span)
+        if g is not None:
+            candidates.append((span, g))
+    for span in LONG_WINDOW_YEARS:
+        g = _window_growth(inp, span)
+        if g is not None:
+            candidates.append((span, g))
+            break
+    if not candidates:
+        return None, "no usable 3y/5y/long revenue window"
+    best_span, best = max(candidates, key=lambda c: c[1])
+    windows = ", ".join(f"{s}y {g:.2%}" for s, g in candidates)
+    basis = (
+        f"max of min(total, revenue/share) CAGR over 3y/5y/long windows "
+        f"({windows}); best {best_span}y"
+    )
+    return best, basis
+
+
+def dcf_equity_per_share(
+    fcff0: float,
+    g1: float,
+    bucket: str,
+    wacc: float,
+    gt: float,
+    cash: float,
+    debt: float,
+    shares: float,
+) -> float | None:
+    """Base-path DCF equity value per share at a chosen g1. None if not finite."""
+    if shares <= 0 or wacc <= gt:
+        return None
+    try:
+        res = dcf_value(fcff0, growth_path(g1, BUCKETS[bucket], gt), wacc, gt)
+        equity = res["ev"] + cash - debt
+        per_share = equity / shares
+    except (ValueError, ZeroDivisionError, OverflowError):
+        return None
+    if not _finite(per_share):
+        return None
+    return float(per_share)
+
+
+def solve_implied_g1(
+    fcff0: float,
+    price: float,
+    bucket: str,
+    wacc: float,
+    gt: float,
+    cash: float,
+    debt: float,
+    shares: float,
+    g_low: float = REVERSE_DCF_G_LOW,
+    g_high: float = REVERSE_DCF_G_HIGH,
+) -> dict[str, Any]:
+    """Solve for the base-case g1 that equates DCF value to today's price.
+
+    Holds the fade bucket, WACC and gT fixed. Bisection over ``[g_low, g_high]``.
+    Out-of-range and infeasible cases return a bound or None — never NaN.
+    """
+    result: dict[str, Any] = {
+        "implied_growth": None,
+        "implied_g1": None,
+        "reverse_dcf_basis": "",
+        "flags": [],
+    }
+    if price is None or price <= 0 or fcff0 is None or fcff0 <= 0 or shares <= 0:
+        result["reverse_dcf_basis"] = "price, FCFF0 or shares missing"
+        result["flags"] = ["reverse_dcf_infeasible"]
+        return result
+    v_low = dcf_equity_per_share(fcff0, g_low, bucket, wacc, gt, cash, debt, shares)
+    v_high = dcf_equity_per_share(fcff0, g_high, bucket, wacc, gt, cash, debt, shares)
+    if v_low is None or v_high is None:
+        result["reverse_dcf_basis"] = "DCF value not finite at the search bounds"
+        result["flags"] = ["reverse_dcf_infeasible"]
+        return result
+    if v_low > price:
+        result.update(
+            {
+                "implied_growth": g_low,
+                "implied_g1": g_low,
+                "reverse_dcf_basis": (
+                    f"price {price:.4g} is below DCF value at g1 {g_low:.0%}; "
+                    "implied growth is at or below the search floor"
+                ),
+                "flags": ["reverse_dcf_below_range"],
+            }
+        )
+        return result
+    if v_high < price:
+        result.update(
+            {
+                "implied_growth": g_high,
+                "implied_g1": g_high,
+                "reverse_dcf_basis": (
+                    f"price {price:.4g} is above DCF value at g1 {g_high:.0%}; "
+                    "implied growth is at or above the search cap"
+                ),
+                "flags": ["reverse_dcf_above_range"],
+            }
+        )
+        return result
+    lo, hi = g_low, g_high
+    mid = 0.5 * (lo + hi)
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        value_mid = dcf_equity_per_share(fcff0, mid, bucket, wacc, gt, cash, debt, shares)
+        if value_mid is None:
+            result["reverse_dcf_basis"] = "DCF value not finite during bisection"
+            result["flags"] = ["reverse_dcf_infeasible"]
+            return result
+        if value_mid < price:
+            lo = mid
+        else:
+            hi = mid
+        if abs(hi - lo) < 1e-10:
+            break
+    implied = 0.5 * (lo + hi)
+    if not _finite(implied):
+        result["reverse_dcf_basis"] = "solver produced a non-finite growth rate"
+        result["flags"] = ["reverse_dcf_infeasible"]
+        return result
+    result.update(
+        {
+            "implied_growth": implied,
+            "implied_g1": implied,
+            "reverse_dcf_basis": (
+                f"bisection on base DCF over [{g_low:.0%}, {g_high:.0%}], "
+                f"bucket {bucket}, WACC {wacc:.2%}, gT {gt:.2%}"
+            ),
+            "flags": [],
+        }
+    )
+    return result
+
+
+def blend_fair_values(
+    bucket: str,
+    dcf_bear: float,
+    dcf_base: float,
+    dcf_bull: float,
+    band_value: float | None,
+) -> dict[str, Any]:
+    """Durable names blend 70% DCF / 30% band. Medium and Short stay DCF-only."""
+    use_band = (
+        bucket == "Durable"
+        and band_value is not None
+        and _finite(band_value)
+        and float(band_value) > 0
+    )
+    weight = DCF_BLEND_WEIGHT if use_band else 1.0
+    band = float(band_value) if use_band else None
+
+    def _mix(dcf: float) -> float:
+        if not use_band:
+            return dcf
+        return weight * dcf + (1.0 - weight) * float(band)
+
+    return {
+        "dcf_weight": weight,
+        "band_value": band if use_band else band_value,
+        "blended_bear": _mix(dcf_bear),
+        "blended_base": _mix(dcf_base),
+        "blended_bull": _mix(dcf_bull),
+        "blend_applied": use_band,
+    }
+
+
 # ── engine ───────────────────────────────────────────────────────────────────
 
 
@@ -811,15 +1249,30 @@ def dcf_value(fcff0: float, path: list[float], wacc: float, gt: float) -> dict[s
     return {"ev": ev, "pv_explicit": pv, "pv_terminal": pv_tv, "tv_share": pv_tv / ev if ev else math.nan}
 
 
-def rate(mos: float, bear_value: float, price: float, policy: Policy) -> str:
+def rate(
+    mos: float,
+    bear_value: float,
+    price: float,
+    policy: Policy,
+    implied_g1: float | None = None,
+    best_cagr: float | None = None,
+) -> str:
     if mos >= policy.buy_mos and bear_value >= price:
         return "Buy"
     if mos >= policy.accumulate_mos:
         return "Accumulate"
+    reverse_avoid = (
+        mos < 0
+        and implied_g1 is not None
+        and best_cagr is not None
+        and _finite(implied_g1)
+        and _finite(best_cagr)
+        and implied_g1 > best_cagr + REVERSE_DCF_AVOID_GAP
+    )
+    if mos < policy.avoid_mos or reverse_avoid:
+        return "Avoid"
     if mos >= policy.hold_floor:
         return "Hold"
-    if mos < policy.avoid_mos:
-        return "Avoid"
     return "Trim"
 
 
@@ -868,11 +1321,51 @@ def value(
             "equity": equity,
             "per_share": equity / inp.shares,
         }
-    base = scenarios["base"]["per_share"]
-    mos = (base - inp.price) / base if base > 0 else -math.inf
+    dcf_bear = scenarios["bear"]["per_share"]
+    dcf_base = scenarios["base"]["per_share"]
+    dcf_bull = scenarios["bull"]["per_share"]
+    band = historical_pfcf_band(
+        inp.equity_fcf,
+        inp.shares_hist,
+        inp.year_end_prices,
+        inp.price,
+        fallback_shares=inp.shares,
+    )
+    blend = blend_fair_values(
+        bucket, dcf_bear, dcf_base, dcf_bull, band.get("band_value")
+    )
+    reverse = solve_implied_g1(
+        fcff0, inp.price, bucket, wacc, gt, inp.cash, inp.debt, inp.shares
+    )
+    best_cagr, best_cagr_basis = best_10y_rev_cagr(inp)
+    fair_bear = float(blend["blended_bear"])
+    fair_base = float(blend["blended_base"])
+    fair_bull = float(blend["blended_bull"])
+    mos = (fair_base - inp.price) / fair_base if fair_base > 0 else -math.inf
+    implied = reverse.get("implied_g1")
     flags = []
     if scenarios["base"]["tv_share"] > 0.80:
         flags.append("tv_share_above_80pct")
+    flags.extend(band.get("flags") or [])
+    flags.extend(reverse.get("flags") or [])
+    reverse_avoid = (
+        mos < 0
+        and implied is not None
+        and best_cagr is not None
+        and _finite(implied)
+        and _finite(best_cagr)
+        and float(implied) > float(best_cagr) + REVERSE_DCF_AVOID_GAP
+    )
+    if reverse_avoid:
+        flags.append("reverse_dcf_avoid")
+    rating = rate(
+        mos,
+        fair_bear,
+        inp.price,
+        policy,
+        implied_g1=implied if _finite(implied) else None,
+        best_cagr=best_cagr,
+    )
     out.update(
         {
             "status": "valued",
@@ -889,9 +1382,35 @@ def value(
             "beta_basis": rates["beta_basis"],
             "net_cash": inp.cash - inp.debt,
             "scenarios": scenarios,
-            "fair_value_base": base,
+            "dcf_bear": dcf_bear,
+            "dcf_base": dcf_base,
+            "dcf_bull": dcf_bull,
+            "pfcf_years_used": band["pfcf_years_used"],
+            "pfcf_median": band["pfcf_median"],
+            "pfcf_p10": band["pfcf_p10"],
+            "pfcf_p90": band["pfcf_p90"],
+            "pfcf_current": band["pfcf_current"],
+            "pfcf_current_percentile": band["pfcf_current_percentile"],
+            "pfcf_basis": band["pfcf_basis"],
+            "current_fcf_per_share": band["current_fcf_per_share"],
+            "band_value": blend["band_value"] if blend["blend_applied"] else band.get("band_value"),
+            "fv_multiple": band.get("fv_multiple"),
+            "dcf_weight": blend["dcf_weight"],
+            "blend_applied": blend["blend_applied"],
+            "blended_bear": fair_bear,
+            "blended_base": fair_base,
+            "blended_bull": fair_bull,
+            "fair_value_bear": fair_bear,
+            "fair_value_base": fair_base,
+            "fair_value_bull": fair_bull,
+            "implied_growth": implied,
+            "implied_g1": implied,
+            "reverse_dcf_basis": reverse.get("reverse_dcf_basis"),
+            "best_10y_rev_cagr": best_cagr,
+            "best_10y_rev_cagr_basis": best_cagr_basis,
+            "reverse_dcf_avoid": reverse_avoid,
             "margin_of_safety": mos,
-            "rating": rate(mos, scenarios["bear"]["per_share"], inp.price, policy),
+            "rating": rating,
             "flags": flags + list(inp.notes),
         }
     )
@@ -900,25 +1419,67 @@ def value(
 
 def format_text(result: dict[str, Any]) -> str:
     if result.get("status") != "valued":
-        return f"Valuation v2 (Phase 1b-1): not valued — {result.get('reason')}."
+        return f"Valuation v2 (Phase 1b-2): not valued — {result.get('reason')}."
     s = result["scenarios"]
     r = result["rates"]
     beta = r.get("beta")
     beta_s = "n/a" if beta is None else f"{float(beta):.2f}"
     raw = r.get("beta_raw")
     raw_s = "" if raw is None else f", raw {float(raw):.2f}"
+    dcf_bear = result.get("dcf_bear", s["bear"]["per_share"])
+    dcf_base = result.get("dcf_base", s["base"]["per_share"])
+    dcf_bull = result.get("dcf_bull", s["bull"]["per_share"])
     lines = [
-        "Valuation v2 (Phase 1b-1, code-computed; use these numbers verbatim, do not set your own fair value or rating):",
+        "Valuation v2 (Phase 1b-2, code-computed; use these numbers verbatim, do not set your own fair value or rating):",
         f"- FCFF0 {result['fcff0']:.4g} ({result['fcff0_basis']}); g1 {result['g1']:.2%} ({result['g1_basis']}); "
         f"fade bucket {result['bucket']} ({result.get('bucket_basis', '')}; {result['fade_path']} path); "
         f"terminal growth {result['terminal_growth']:.2%}.",
         f"- WACC {float(r['wacc']):.2%} (β {beta_s}{raw_s}; rf {float(r['rf']):.2%}, "
         f"cost of equity {float(r['coe']):.2%}, debt weight {float(r['weight_debt']):.0%}); "
         f"net cash {result['net_cash']:.4g}.",
-        f"- Fair value per share: bear {s['bear']['per_share']:.2f} / base {s['base']['per_share']:.2f} / "
-        f"bull {s['bull']['per_share']:.2f}; price {result['price']:.2f}; margin of safety {result['margin_of_safety']:.1%}.",
-        f"- Terminal value share of EV (base) {s['base']['tv_share']:.0%}. Rating (by rule): {result['rating']}.",
+        f"- DCF fair value per share: bear {float(dcf_bear):.2f} / base {float(dcf_base):.2f} / "
+        f"bull {float(dcf_bull):.2f}.",
     ]
+    band = result.get("band_value")
+    years_used = result.get("pfcf_years_used") or 0
+    if band is not None and _finite(band):
+        median = result.get("pfcf_median")
+        p10 = result.get("pfcf_p10")
+        p90 = result.get("pfcf_p90")
+        current = result.get("pfcf_current")
+        pct = result.get("pfcf_current_percentile")
+        median_s = "n/a" if median is None else f"{float(median):.1f}x"
+        p10_s = "n/a" if p10 is None else f"{float(p10):.1f}x"
+        p90_s = "n/a" if p90 is None else f"{float(p90):.1f}x"
+        current_s = "n/a" if current is None else f"{float(current):.1f}x"
+        pct_s = "n/a" if pct is None else f"{float(pct):.0f}th"
+        lines.append(
+            f"- Historical P/FCF band ({years_used}y): median {median_s}, "
+            f"p10 {p10_s}, p90 {p90_s}; current {current_s} ({pct_s} percentile); "
+            f"band value {float(band):.2f}."
+        )
+    else:
+        lines.append(
+            f"- Historical P/FCF band: unavailable ({result.get('pfcf_basis') or 'insufficient history'})."
+        )
+    weight = result.get("dcf_weight", 1.0)
+    lines.append(
+        f"- Blended fair value per share (DCF weight {float(weight):.0%}): "
+        f"bear {float(result.get('fair_value_bear', dcf_bear)):.2f} / "
+        f"base {float(result['fair_value_base']):.2f} / "
+        f"bull {float(result.get('fair_value_bull', dcf_bull)):.2f}; "
+        f"price {result['price']:.2f}; margin of safety {result['margin_of_safety']:.1%}."
+    )
+    implied = result.get("implied_growth")
+    best = result.get("best_10y_rev_cagr")
+    implied_s = "n/a" if implied is None or not _finite(implied) else f"{float(implied):.2%}"
+    best_s = "n/a" if best is None or not _finite(best) else f"{float(best):.2%}"
+    lines.append(
+        f"- Reverse DCF implied g1 {implied_s}; best 10y revenue CAGR {best_s}."
+    )
+    lines.append(
+        f"- Terminal value share of EV (base) {s['base']['tv_share']:.0%}. Rating (by rule): {result['rating']}."
+    )
     if result.get("flags"):
         lines.append(f"- Flags: {', '.join(result['flags'])}.")
     return "\n".join(lines)
@@ -969,6 +1530,8 @@ def inputs_from_record(
         notes=notes,
         roic_hist=roic_by_year(payload),
         cluster=cluster,
+        equity_fcf=equity_fcf_by_year(hist),
+        period_ends=period_ends_from_companyfacts(payload),
     )
 
 
@@ -998,6 +1561,10 @@ def run_for_record(record: dict[str, Any], framework: str, group: str) -> dict[s
         inp.beta = float(measured["beta"])
         inp.beta_raw = measured.get("beta_raw")
         inp.beta_basis = str(measured.get("beta_basis") or "")
+        years = sorted(set(inp.equity_fcf) | set(inp.period_ends) | set(inp.revenue))
+        inp.year_end_prices = resolve_year_end_prices(
+            str(ticker), inp.period_ends, years
+        )
         cluster = str(record.get("cluster") or inp.cluster or "")
         return value(inp, framework, group=group, cluster=cluster)
     except Exception as exc:  # never break v1 over the pilot

@@ -257,6 +257,7 @@ def test_flag_on_adds_v2_block_to_valuation_stage(monkeypatch):
             "beta_basis": "fallback 1.0: missing 5y monthly history vs SPY",
         },
     )
+    monkeypatch.setattr(v2, "resolve_year_end_prices", lambda *a, **k: {})
     record = {
         "ticker": "TEST",
         "kpi_group": "staples",
@@ -269,7 +270,7 @@ def test_flag_on_adds_v2_block_to_valuation_stage(monkeypatch):
     }
     out = run_group_valuation(record)
     assert out["outputs"]["valuation_v2"]["status"] == "valued"
-    assert "Valuation v2 (Phase 1b-1" in out["text"]
+    assert "Valuation v2 (Phase 1b-2" in out["text"]
     # v1 scenarios are still there alongside it.
     assert out["outputs"]["scenarios"]
 
@@ -646,3 +647,363 @@ def test_ltl_routing_is_by_cluster_not_ticker():
     assert not hasattr(v2, "LTL_THROUGH_CYCLE_TICKERS")
     assert v2.is_ltl_trucking("ANY", "Freight")
     assert not v2.is_ltl_trucking("ANY", "Rails")
+
+
+# ── 1b-2 market anchors ──────────────────────────────────────────────────────
+
+
+def _pfcf_history(n_years=10, start=2016, fcf_ps=5.0, shares=100.0, multiple=20.0):
+    years = [str(start + i) for i in range(n_years)]
+    equity_fcf = dict.fromkeys(years, fcf_ps * shares)
+    shares_hist = dict.fromkeys(years, shares)
+    prices = dict.fromkeys(years, multiple * fcf_ps)
+    ends = {y: f"{y}-12-31" for y in years}
+    return years, equity_fcf, shares_hist, prices, ends
+
+
+def test_pfcf_band_ten_year_median_and_percentiles():
+    _years, equity_fcf, shares_hist, prices, _ends = _pfcf_history(10, multiple=20.0)
+    # Spread the multiples so p10/p90 are distinct: 10x .. 28x step 2.
+    for i, year in enumerate(sorted(prices)):
+        prices[year] = (10.0 + 2.0 * i) * 5.0
+    band = v2.historical_pfcf_band(equity_fcf, shares_hist, prices, current_price=100.0)
+    assert band["pfcf_years_used"] == 10
+    assert band["pfcf_median"] == pytest.approx(19.0)
+    assert band["pfcf_p10"] == pytest.approx(11.8)
+    assert band["pfcf_p90"] == pytest.approx(26.2)
+    assert band["current_fcf_per_share"] == pytest.approx(5.0)
+    assert band["pfcf_current"] == pytest.approx(20.0)
+    assert band["band_value"] == pytest.approx(19.0 * 5.0)
+    assert band["fv_multiple"] == band["band_value"]
+    assert "pfcf_band_insufficient_history" not in band["flags"]
+
+
+def test_pfcf_band_seven_to_nine_year_fallback():
+    for n in (7, 8, 9):
+        _years, equity_fcf, shares_hist, prices, _ends = _pfcf_history(n, start=2026 - n)
+        band = v2.historical_pfcf_band(equity_fcf, shares_hist, prices, current_price=100.0)
+        assert band["pfcf_years_used"] == n
+        assert band["band_value"] == pytest.approx(20.0 * 5.0)
+        assert band["pfcf_median"] == pytest.approx(20.0)
+
+
+def test_pfcf_band_skips_nonpositive_and_sub_one_percent_fcf():
+    years, equity_fcf, shares_hist, prices, _ends = _pfcf_history(10)
+    equity_fcf[years[0]] = -10.0  # FCF/share ≤ 0
+    equity_fcf[years[1]] = 0.0
+    # 0.4% of year-end price: below the 1% skip rule (price is 100, 1% is 1.0).
+    equity_fcf[years[2]] = 0.4 * shares_hist[years[2]]
+    prices[years[2]] = 100.0
+    band = v2.historical_pfcf_band(equity_fcf, shares_hist, prices, current_price=100.0)
+    assert years[0] not in band["pfcf_multiples"]
+    assert years[1] not in band["pfcf_multiples"]
+    assert years[2] not in band["pfcf_multiples"]
+    assert band["pfcf_years_used"] == 7
+    assert band["band_value"] is not None
+
+
+def test_pfcf_band_fewer_than_seven_valid_years_is_dcf_only():
+    years, equity_fcf, shares_hist, prices, _ends = _pfcf_history(10)
+    for year in years[:4]:
+        equity_fcf[year] = -1.0
+    band = v2.historical_pfcf_band(equity_fcf, shares_hist, prices, current_price=100.0)
+    assert band["pfcf_years_used"] == 6
+    assert band["band_value"] is None
+    assert "pfcf_band_insufficient_history" in band["flags"]
+    hist = {str(2021 + i): 0.20 for i in range(5)}
+    res = v2.value(
+        make(
+            roic=0.20,
+            roic_hist=hist,
+            equity_fcf=equity_fcf,
+            shares_hist=shares_hist,
+            year_end_prices=prices,
+        ),
+        "baseline_dcf",
+    )
+    assert res["bucket"] == "Durable"
+    assert res["blend_applied"] is False
+    assert res["dcf_weight"] == 1.0
+    assert res["fair_value_base"] == pytest.approx(res["dcf_base"])
+    assert "pfcf_band_insufficient_history" in res["flags"]
+
+
+def test_pfcf_uses_split_adjusted_fcf_per_share():
+    # 2-for-1 split: pre-split filed shares were 50, split-adjusted history is 100.
+    years = [str(2016 + i) for i in range(10)]
+    equity_fcf = dict.fromkeys(years, 200.0)
+    adjusted = dict.fromkeys(years, 100.0)
+    unadjusted = {y: (50.0 if int(y) < 2021 else 100.0) for y in years}
+    prices = dict.fromkeys(years, 40.0)
+    good = v2.historical_pfcf_band(equity_fcf, adjusted, prices, current_price=40.0)
+    bad = v2.historical_pfcf_band(equity_fcf, unadjusted, prices, current_price=40.0)
+    assert good["current_fcf_per_share"] == pytest.approx(2.0)
+    assert good["pfcf_median"] == pytest.approx(20.0)
+    assert good["band_value"] == pytest.approx(40.0)
+    # Unadjusted counts inflate pre-split FCF/share and pull the median down.
+    assert bad["pfcf_median"] < good["pfcf_median"]
+
+
+def test_year_end_close_uses_last_session_on_or_before_fye():
+    closes = [("2024-12-30", 10.0), ("2024-12-31", 11.0), ("2025-01-02", 12.0)]
+    assert v2.year_end_close(closes, "2024-12-31") == 11.0
+    weekend = [("2023-12-28", 9.0), ("2023-12-29", 9.5)]
+    assert v2.year_end_close(weekend, "2023-12-31") == 9.5
+
+
+def test_durable_blend_seventy_thirty_holds_band_constant():
+    _years, equity_fcf, shares_hist, prices, _ends = _pfcf_history(10)
+    hist = {str(2021 + i): 0.20 for i in range(5)}
+    inp = make(
+        roic=0.20,
+        roic_hist=hist,
+        equity_fcf=equity_fcf,
+        shares_hist=shares_hist,
+        year_end_prices=prices,
+        price=100.0,
+    )
+    res = v2.value(inp, "baseline_dcf")
+    assert res["bucket"] == "Durable"
+    assert res["blend_applied"] is True
+    assert res["dcf_weight"] == pytest.approx(0.70)
+    band = res["band_value"]
+    assert band == pytest.approx(100.0)  # 20x * $5 FCF/share
+    assert res["fair_value_base"] == pytest.approx(0.70 * res["dcf_base"] + 0.30 * band)
+    assert res["fair_value_bear"] == pytest.approx(0.70 * res["dcf_bear"] + 0.30 * band)
+    assert res["fair_value_bull"] == pytest.approx(0.70 * res["dcf_bull"] + 0.30 * band)
+    assert res["blended_base"] == res["fair_value_base"]
+    mos = (res["fair_value_base"] - 100.0) / res["fair_value_base"]
+    assert res["margin_of_safety"] == pytest.approx(mos)
+
+
+def test_medium_and_short_stay_dcf_only_even_with_band():
+    _years, equity_fcf, shares_hist, prices, _ends = _pfcf_history(10)
+    medium = v2.value(
+        make(
+            roic=0.12,
+            roic_hist={str(2021 + i): 0.12 for i in range(5)},
+            equity_fcf=equity_fcf,
+            shares_hist=shares_hist,
+            year_end_prices=prices,
+        ),
+        "baseline_dcf",
+    )
+    short = v2.value(
+        make(
+            roic=0.04,
+            roic_hist={str(2021 + i): 0.04 for i in range(5)},
+            equity_fcf=equity_fcf,
+            shares_hist=shares_hist,
+            year_end_prices=prices,
+        ),
+        "baseline_dcf",
+    )
+    assert medium["bucket"] == "Medium" and short["bucket"] == "Short"
+    for res in (medium, short):
+        assert res["blend_applied"] is False
+        assert res["dcf_weight"] == 1.0
+        assert res["band_value"] == pytest.approx(100.0)
+        assert res["fair_value_base"] == pytest.approx(res["dcf_base"])
+        assert res["fair_value_bear"] == pytest.approx(res["dcf_bear"])
+        assert res["fair_value_bull"] == pytest.approx(res["dcf_bull"])
+
+
+def test_reverse_dcf_recovers_price_and_known_growth():
+    inp = make()
+    base = v2.value(inp, "baseline_dcf")
+    price = base["dcf_base"]
+    solved = v2.solve_implied_g1(
+        base["fcff0"],
+        price,
+        base["bucket"],
+        float(base["rates"]["wacc"]),
+        base["terminal_growth"],
+        inp.cash,
+        inp.debt,
+        inp.shares,
+    )
+    implied = solved["implied_g1"]
+    assert implied == pytest.approx(base["g1"], abs=1e-4)
+    recovered = v2.dcf_equity_per_share(
+        base["fcff0"],
+        implied,
+        base["bucket"],
+        float(base["rates"]["wacc"]),
+        base["terminal_growth"],
+        inp.cash,
+        inp.debt,
+        inp.shares,
+    )
+    assert recovered == pytest.approx(price, rel=1e-4)
+    assert not math.isnan(implied)
+
+
+def test_reverse_dcf_boundary_handling_never_nan():
+    inp = make()
+    base = v2.value(inp, "baseline_dcf")
+    kwargs = {
+        "fcff0": base["fcff0"],
+        "bucket": base["bucket"],
+        "wacc": float(base["rates"]["wacc"]),
+        "gt": base["terminal_growth"],
+        "cash": inp.cash,
+        "debt": inp.debt,
+        "shares": inp.shares,
+    }
+    cheap = v2.solve_implied_g1(price=0.01, **kwargs)
+    rich = v2.solve_implied_g1(price=1e9, **kwargs)
+    bad = v2.solve_implied_g1(price=-5.0, **kwargs)
+    assert cheap["implied_g1"] == pytest.approx(v2.REVERSE_DCF_G_LOW)
+    assert "reverse_dcf_below_range" in cheap["flags"]
+    assert rich["implied_g1"] == pytest.approx(v2.REVERSE_DCF_G_HIGH)
+    assert "reverse_dcf_above_range" in rich["flags"]
+    assert bad["implied_g1"] is None
+    assert "reverse_dcf_infeasible" in bad["flags"]
+    for solved in (cheap, rich, bad):
+        g = solved["implied_g1"]
+        assert g is None or math.isfinite(g)
+
+
+def test_best_10y_rev_cagr_takes_max_window_min_total_per_share():
+    # A 3-year burst of 20% inside otherwise 5% growth: best window is that 3y CAGR.
+    rev = {str(2015 + i): 100.0 * 1.05**i for i in range(8)}
+    rev.update({"2023": rev["2022"] * 1.20, "2024": rev["2022"] * 1.20**2, "2025": rev["2022"] * 1.20**3})
+    shares = dict.fromkeys(rev, 100.0)
+    inp = make(revenue=rev, shares_hist=shares)
+    best, basis = v2.best_10y_rev_cagr(inp)
+    assert best == pytest.approx(0.20, abs=1e-9)
+    assert best == pytest.approx(v2._window_growth(inp, 3))
+    assert "min(total, revenue/share)" in basis and "best 3y" in basis
+    # Buybacks inflate per-share growth; the min() rule keeps the firm CAGR.
+    shrinking = {str(2015 + i): 100.0 * 0.90**i for i in range(11)}
+    best_ps, _ = v2.best_10y_rev_cagr(make(revenue=rev, shares_hist=shrinking))
+    assert best_ps == pytest.approx(best)
+
+
+def test_best_10y_rev_cagr_ignores_one_year_spike():
+    # Steady 5% growth with a one-year 85% jump that then reverts (COKE-style).
+    rev = {str(2015 + i): 100.0 * 1.05**i for i in range(11)}
+    rev["2017"] = rev["2016"] * 1.85
+    inp = make(revenue=rev, shares_hist=dict.fromkeys(rev, 100.0))
+    one_year = rev["2017"] / rev["2016"] - 1.0
+    assert one_year == pytest.approx(0.85)
+    g3 = v2._window_growth(inp, 3)
+    g5 = v2._window_growth(inp, 5)
+    g10 = v2._window_growth(inp, 10)
+    expected = max(g3, g5, g10)
+    best, basis = v2.best_10y_rev_cagr(inp)
+    assert best == pytest.approx(expected)
+    assert best < 0.10
+    assert best != pytest.approx(one_year)
+    assert "best 3y" in basis or "best 5y" in basis or "best 10y" in basis
+
+
+def test_reverse_dcf_avoid_rule_fires_only_when_mos_negative_and_growth_rich():
+    p = v2.Policy()
+    # MoS < 0 and implied g1 more than 5pp above best historical CAGR → Avoid.
+    assert v2.rate(-0.05, 80.0, 100.0, p, implied_g1=0.18, best_cagr=0.10) == "Avoid"
+    # Same rich implied growth does not Avoid when MoS is non-negative.
+    assert v2.rate(0.00, 80.0, 100.0, p, implied_g1=0.18, best_cagr=0.10) == "Hold"
+    assert v2.rate(0.05, 80.0, 100.0, p, implied_g1=0.25, best_cagr=0.10) == "Hold"
+    # MoS < 0 but implied growth within 5pp of history → Hold/Trim, not Avoid.
+    assert v2.rate(-0.05, 80.0, 100.0, p, implied_g1=0.14, best_cagr=0.10) == "Hold"
+    assert v2.rate(-0.15, 80.0, 100.0, p, implied_g1=0.12, best_cagr=0.10) == "Trim"
+    # Classic MoS Avoid still fires without reverse-DCF inputs.
+    assert v2.rate(-0.30, 50.0, 100.0, p) == "Avoid"
+
+
+def test_value_sets_reverse_dcf_avoid_flag_when_rule_fires():
+    # Declining revenue: best CAGR is about −5%, so implied g1 above ~0 fires
+    # the reverse-DCF Avoid even when MoS is only mildly negative (not < −20%).
+    rev = {str(2015 + i): 1500.0 * 0.95**i for i in range(11)}
+    fcff = dict.fromkeys(rev, 100.0)
+    short_hist = {str(2021 + i): 0.04 for i in range(5)}
+    base = v2.value(
+        make(revenue=rev, fcff=fcff, price=50.0, roic=0.04, roic_hist=short_hist),
+        "baseline_dcf",
+    )
+    priced = make(
+        revenue=rev,
+        fcff=fcff,
+        price=base["dcf_base"] * 1.03,
+        roic=0.04,
+        roic_hist=short_hist,
+    )
+    res = v2.value(priced, "baseline_dcf")
+    assert -0.20 < res["margin_of_safety"] < 0
+    assert res["best_10y_rev_cagr"] == pytest.approx(-0.05, abs=1e-6)
+    assert res["implied_growth"] > res["best_10y_rev_cagr"] + 0.05
+    assert res["reverse_dcf_avoid"] is True
+    assert res["rating"] == "Avoid"
+    assert "reverse_dcf_avoid" in res["flags"]
+
+    # Mild overvaluation of a 2% grower: MoS < 0 but implied g1 stays within
+    # best CAGR + 5pp, so the reverse rule does not fire.
+    grow = {str(2015 + i): 1000.0 * 1.02**i for i in range(11)}
+    grow_fcff = {y: v * 0.1 for y, v in grow.items()}
+    grow_base = v2.value(make(revenue=grow, fcff=grow_fcff, price=100.0), "baseline_dcf")
+    modest = v2.value(
+        make(revenue=grow, fcff=grow_fcff, price=grow_base["dcf_base"] * 1.08),
+        "baseline_dcf",
+    )
+    assert modest["margin_of_safety"] < 0
+    assert modest["implied_growth"] <= modest["best_10y_rev_cagr"] + 0.05
+    assert modest["reverse_dcf_avoid"] is False
+    assert modest["rating"] != "Avoid"
+
+    cheap = v2.value(
+        make(revenue=grow, fcff=grow_fcff, price=grow_base["dcf_base"] * 0.5),
+        "baseline_dcf",
+    )
+    assert cheap["margin_of_safety"] >= 0
+    assert cheap["reverse_dcf_avoid"] is False
+    assert "reverse_dcf_avoid" not in cheap["flags"]
+
+
+def test_flag_off_does_not_load_ten_year_prices_or_change_v1(monkeypatch):
+    monkeypatch.delenv(v2.FLAG_ENV, raising=False)
+
+    def boom(*_a, **_k):
+        raise AssertionError("flag-off path must not load 10y prices or run v2 anchors")
+
+    monkeypatch.setattr(v2, "resolve_year_end_prices", boom)
+    monkeypatch.setattr(v2, "_daily_closes_long", boom)
+    monkeypatch.setattr(v2, "historical_pfcf_band", boom)
+    monkeypatch.setattr(v2, "solve_implied_g1", boom)
+    record = {"ticker": "EME", "kpi_group": "staples", "sbc_adjusted_fcf": 100.0}
+    out = run_group_valuation(record)
+    assert "valuation_v2" not in out["outputs"]
+    assert "Valuation v2" not in out["text"]
+    assert [row["wacc"] for row in out["outputs"]["scenarios"]] == [0.07, 0.09, 0.11]
+    assert v2.run_for_record(record, "baseline_dcf", "industrials") is None
+
+
+def test_format_text_shows_band_blend_and_reverse_dcf():
+    _years, equity_fcf, shares_hist, prices, _ends = _pfcf_history(10)
+    hist = {str(2021 + i): 0.20 for i in range(5)}
+    text = v2.format_text(
+        v2.value(
+            make(
+                roic=0.20,
+                roic_hist=hist,
+                equity_fcf=equity_fcf,
+                shares_hist=shares_hist,
+                year_end_prices=prices,
+            ),
+            "baseline_dcf",
+        )
+    )
+    assert "Phase 1b-2" in text
+    assert "Historical P/FCF band" in text
+    assert "Blended fair value" in text
+    assert "Reverse DCF implied g1" in text
+    assert "Rating (by rule)" in text
+
+
+def test_best_10y_rev_cagr_ignores_single_year_spikes():
+    # Flat revenue with one +40% year three years back: a 1y window would say 40%.
+    rev = {str(2015 + i): 100.0 for i in range(8)}
+    rev.update({"2023": 140.0, "2024": 140.0, "2025": 140.0})
+    best, basis = v2.best_10y_rev_cagr(make(revenue=rev))
+    assert best < 0.12  # the 3y window 2022-2025, not the 1y spike
+    assert "3y/5y/long" in basis
