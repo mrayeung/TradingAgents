@@ -120,6 +120,13 @@ def test_baseline_growth_uses_history_and_caps():
     assert g == 0.10
 
 
+_QUARTER_ENDS = (
+    "2023-03-31", "2023-06-30", "2023-09-30", "2023-12-31",
+    "2024-03-31", "2024-06-30", "2024-09-30", "2024-12-31",
+)
+_QUARTER_VALUES = (10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0)
+
+
 def _steady_then(latest_ratio: float) -> dict[str, float]:
     """Five years at 15%, then one year at ``latest_ratio`` of the prior year."""
     rev = {str(2016 + i): 100.0 * 1.15**i for i in range(6)}  # 2016-2021
@@ -127,48 +134,147 @@ def _steady_then(latest_ratio: float) -> dict[str, float]:
     return rev
 
 
-def test_g1_deceleration_cap_when_latest_year_is_well_below_average():
-    rev = _steady_then(1.02)  # latest YoY = 2%
-    inp = make(revenue=rev, fcff={y: v * 0.1 for y, v in rev.items()})
+def _ttm_quarters(last_over_prior: float, prior_sum: float = 400.0) -> dict[str, float]:
+    """Eight equal quarters whose last-4 / prior-4 growth is ``last_over_prior``."""
+    prior_q = prior_sum / 4.0
+    last_q = prior_q * (1.0 + last_over_prior)
+    values = [prior_q] * 4 + [last_q] * 4
+    return dict(zip(_QUARTER_ENDS, values, strict=True))
+
+
+def _ytd_facts(values: tuple[float, ...]) -> list[dict]:
+    """Cumulative YTD 10-Qs plus a 10-K. Q4 is FY minus the nine-month total."""
+    assert len(values) == 8
+    facts = []
+    for year, offset in ((2023, 0), (2024, 4)):
+        ends = (
+            (f"{year}-03-31", 90, "10-Q", "Q1"),
+            (f"{year}-06-30", 181, "10-Q", "Q2"),
+            (f"{year}-09-30", 273, "10-Q", "Q3"),
+            (f"{year}-12-31", 365, "10-K", "FY"),
+        )
+        running = 0.0
+        for index, (end, _days, form, fp) in enumerate(ends):
+            running += values[offset + index]
+            facts.append({
+                "start": f"{year}-01-01",
+                "end": end,
+                "val": running,
+                "form": form,
+                "fp": fp,
+                "fy": year,
+                "filed": f"{year + 1}-02-15",
+            })
+    return facts
+
+
+def _discrete_facts(values: tuple[float, ...]) -> list[dict]:
+    """One reported quarter per end, including a discrete Q4 on the 10-K."""
+    spans = (
+        ("2023-01-01", "2023-03-31", "10-Q"),
+        ("2023-04-01", "2023-06-30", "10-Q"),
+        ("2023-07-01", "2023-09-30", "10-Q"),
+        ("2023-10-01", "2023-12-31", "10-K"),
+        ("2024-01-01", "2024-03-31", "10-Q"),
+        ("2024-04-01", "2024-06-30", "10-Q"),
+        ("2024-07-01", "2024-09-30", "10-Q"),
+        ("2024-10-01", "2024-12-31", "10-K"),
+    )
+    return [
+        {"start": start, "end": end, "val": value, "form": form, "filed": "2025-02-15"}
+        for (start, end, form), value in zip(spans, values, strict=True)
+    ]
+
+
+def test_ttm_revenue_growth_from_discrete_and_ytd_quarters():
+    from tradingagents.dataflows.sec_companyfacts import discrete_quarterly_flows
+
+    expected = 62.0 / 46.0 - 1.0  # last 4 (14+15+16+17) / prior 4 (10+11+12+13)
+    discrete = discrete_quarterly_flows(_discrete_facts(_QUARTER_VALUES))
+    ytd = discrete_quarterly_flows(_ytd_facts(_QUARTER_VALUES))
+    assert [value for _end, value, _filed in discrete] == list(_QUARTER_VALUES)
+    # YTD facts have no separate Q2/Q3/Q4 durations: Q2 = 6M − Q1, Q3 = 9M − 6M, Q4 = FY − 9M.
+    assert [value for _end, value, _filed in ytd] == list(_QUARTER_VALUES)
+    # A reported quarter on the same end wins over the YTD increment.
+    mixed = _ytd_facts(_QUARTER_VALUES)
+    mixed.append({
+        "start": "2024-04-01", "end": "2024-06-30", "val": 15.0,
+        "form": "10-Q", "fp": "Q2", "fy": 2024, "filed": "2024-08-01",
+    })
+    mixed_quarters = discrete_quarterly_flows(mixed)
+    assert [value for _end, value, _filed in mixed_quarters] == list(_QUARTER_VALUES)
+    growth, how = v2.ttm_revenue_growth([(end, value) for end, value, _filed in ytd])
+    assert growth == pytest.approx(expected)
+    assert "TTM revenue" in how
+    # An older amendment must not replace the later filing.
+    amended = _discrete_facts(_QUARTER_VALUES)
+    amended.append({
+        "start": "2024-10-01", "end": "2024-12-31", "val": 1.0,
+        "form": "10-K", "filed": "2024-02-01",
+    })
+    kept = discrete_quarterly_flows(amended)
+    assert kept[-1][1] == 17.0
+
+
+def test_g1_deceleration_cap_uses_a_3pp_ttm_gap():
+    # Steady 10% annual history, so raw g1 is 10% and the annual YoY is not
+    # itself a deceleration. The cap looks at TTM instead.
+    raw, raw_basis = v2.baseline_growth(make(), False, v2.Policy())
+    assert raw == pytest.approx(0.10, abs=1e-9)
+    assert v2.G1_DECELERATION_FLAG not in raw_basis
+    near = make(quarterly_revenue=_ttm_quarters(0.10 - 0.025))
+    g_near, basis_near = v2.baseline_growth(near, False, v2.Policy())
+    assert g_near == pytest.approx(0.10, abs=1e-9)
+    assert v2.G1_DECELERATION_FLAG not in basis_near
+    far_growth = 0.10 - 0.035
+    far = make(quarterly_revenue=_ttm_quarters(far_growth))
+    g_far, basis_far = v2.baseline_growth(far, False, v2.Policy())
+    assert g_far == pytest.approx(max(0.0, far_growth + v2.G1_DECELERATION_CAP), abs=1e-9)
+    assert v2.G1_DECELERATION_FLAG in basis_far
+    assert "TTM" in basis_far
+    valued = v2.value(far, "baseline_dcf")
+    assert v2.G1_DECELERATION_FLAG in valued["flags"]
+    assert valued["g1"] == pytest.approx(g_far)
+
+
+def test_g1_deceleration_falls_back_to_annual_yoy_without_eight_quarters():
+    rev = _steady_then(1.02)  # latest annual YoY = 2%, well below the 3–5y average
+    short = dict(zip(_QUARTER_ENDS[:4], (10.0, 11.0, 12.0, 13.0), strict=True))
+    inp = make(revenue=rev, fcff={y: v * 0.1 for y, v in rev.items()}, quarterly_revenue=short)
     latest = v2._latest_revenue_growth(inp)
     assert latest == pytest.approx(0.02, abs=1e-9)
     g, basis = v2.baseline_growth(inp, False, v2.Policy())
+    assert "annual YoY" in basis
+    assert "TTM revenue last 4" not in basis
     assert g == pytest.approx(max(0.0, latest + v2.G1_DECELERATION_CAP), abs=1e-9)
     assert v2.G1_DECELERATION_FLAG in basis
-    valued = v2.value(inp, "baseline_dcf")
-    assert v2.G1_DECELERATION_FLAG in valued["flags"]
-    assert valued["g1"] == pytest.approx(g)
 
 
-def test_g1_not_capped_when_growth_is_steady_or_accelerating():
-    steady, steady_basis = v2.baseline_growth(make(), False, v2.Policy())
-    assert steady == pytest.approx(0.10, abs=1e-9)
-    assert v2.G1_DECELERATION_FLAG not in steady_basis
-    # Flat, then a late boom: latest year is above the 3–5y figure.
-    rev = {"2020": 100.0, "2021": 100.0, "2022": 100.0, "2023": 100.0, "2024": 130.0, "2025": 170.0}
-    inp = make(revenue=rev)
-    g, basis = v2.baseline_growth(inp, False, v2.Policy())
-    assert v2.G1_DECELERATION_FLAG not in basis
-    assert v2._latest_revenue_growth(inp) > g
+def test_g1_deceleration_cap_floors_negative_ttm_growth():
+    deep = make(quarterly_revenue=_ttm_quarters(-0.10))
+    g, basis = v2.baseline_growth(deep, False, v2.Policy())
+    assert g == 0.0
+    assert g == pytest.approx(max(0.0, -0.10 + v2.G1_DECELERATION_CAP))
+    assert v2.G1_DECELERATION_FLAG in basis
+    mild_growth = -0.01
+    mild = make(quarterly_revenue=_ttm_quarters(mild_growth))
+    mild_g, mild_basis = v2.baseline_growth(mild, False, v2.Policy())
+    assert mild_g == pytest.approx(max(0.0, mild_growth + 0.03), abs=1e-9)
+    assert v2.G1_DECELERATION_FLAG in mild_basis
 
 
-def test_g1_deceleration_cap_floors_negative_latest_growth_at_zero():
-    rev = _steady_then(0.90)  # latest YoY = -10%
-    inp = make(revenue=rev, fcff={y: v * 0.1 for y, v in rev.items()})
-    latest = v2._latest_revenue_growth(inp)
-    assert latest == pytest.approx(-0.10, abs=1e-9)
+def test_ttm_per_share_uses_the_lower_of_total_and_per_share():
+    # Flat quarterly revenue, so total TTM growth is 0. Share count doubles
+    # in the last four quarters, so per-share TTM is -50% and that is the
+    # growth the cap sees.
+    shares = dict(zip(_QUARTER_ENDS, [10.0] * 4 + [20.0] * 4, strict=True))
+    inp = make(quarterly_revenue=_ttm_quarters(0.0), quarterly_shares=shares)
+    recent, how = v2._deceleration_growth(inp)
+    assert recent == pytest.approx(-0.50)
+    assert "revenue/share" in how
     g, basis = v2.baseline_growth(inp, False, v2.Policy())
     assert g == 0.0
-    assert g == pytest.approx(max(0.0, latest + v2.G1_DECELERATION_CAP))
     assert v2.G1_DECELERATION_FLAG in basis
-    # A small negative latest year floors at latest + 3pp when that is positive.
-    mild = _steady_then(0.99)  # latest YoY = -1% → cap 2%
-    mild_inp = make(revenue=mild, fcff={y: v * 0.1 for y, v in mild.items()})
-    mild_latest = v2._latest_revenue_growth(mild_inp)
-    mild_g, mild_basis = v2.baseline_growth(mild_inp, False, v2.Policy())
-    assert mild_latest == pytest.approx(-0.01, abs=1e-9)
-    assert mild_g == pytest.approx(0.02, abs=1e-9)
-    assert v2.G1_DECELERATION_FLAG in mild_basis
 
 
 def test_growth_now_credited_vs_v1_gordon():

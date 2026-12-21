@@ -21,6 +21,7 @@ from tradingagents.dataflows.sec_edgar import SECEdgarUnavailableError, _get, _r
 NO_FUNDAMENTALS_REASON = "no fundamentals source"
 
 _ANNUAL_FORMS = {"10-K", "10-K/A", "20-F", "20-F/A", "40-F", "40-F/A"}
+_QUARTER_FORMS = {"10-Q", "10-Q/A", "10-K", "10-K/A"}
 
 _OCF = (
     "NetCashProvidedByUsedInOperatingActivities",
@@ -479,6 +480,100 @@ def _days(item: dict) -> int | None:
         return (date.fromisoformat(str(end)[:10]) - date.fromisoformat(str(start)[:10])).days
     except ValueError:
         return None
+
+
+def _span_bucket(days: int) -> str | None:
+    """Map a flow duration to a quarter, half-year YTD, nine-month YTD, or year."""
+    if 60 <= days <= 120:
+        return "q"
+    if 150 <= days <= 210:
+        return "h"
+    if 240 <= days <= 300:
+        return "9m"
+    if 300 <= days <= 380:
+        return "fy"
+    return None
+
+
+def discrete_quarterly_flows(rows: list[dict]) -> list[tuple[str, float, str]]:
+    """Discrete fiscal quarters from 10-Q and 10-K duration facts.
+
+    Each row is ``(period_end, amount, filed)``. A one-quarter duration is
+    used as reported. Cumulative YTD facts that share a start date become
+    the quarter increment: six months minus Q1, nine months minus six
+    months, and Q4 = full year minus nine months. The latest ``filed`` date
+    wins when the same end and span are repeated. The result is the trailing
+    run of consecutive quarter-ends (about 70–110 days apart), so a missing
+    quarter does not get filled with a non-adjacent period.
+    """
+    chosen: dict[tuple[str, str], tuple[str, float, str]] = {}
+    for item in rows or []:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("form") or "") not in _QUARTER_FORMS:
+            continue
+        start = str(item.get("start") or "")[:10]
+        end = str(item.get("end") or "")[:10]
+        if not start or not end or item.get("val") is None:
+            continue
+        span = _days(item)
+        if span is None:
+            continue
+        bucket = _span_bucket(span)
+        if bucket is None:
+            continue
+        try:
+            value = float(item["val"])
+        except (TypeError, ValueError):
+            continue
+        filed = str(item.get("filed") or "")[:10]
+        key = (end, bucket)
+        previous = chosen.get(key)
+        if previous is None or filed >= previous[0]:
+            chosen[key] = (filed, value, start)
+
+    direct: dict[str, tuple[float, str]] = {}
+    by_start: dict[str, list[tuple[str, float, str, str]]] = {}
+    for (end, bucket), (filed, value, start) in chosen.items():
+        by_start.setdefault(start, []).append((end, value, bucket, filed))
+        if bucket == "q":
+            direct[end] = (value, filed)
+
+    derived: dict[str, tuple[float, str]] = {}
+    for chain in by_start.values():
+        chain.sort(key=lambda row: row[0])
+        prev_end: str | None = None
+        prev_val = 0.0
+        for end, value, bucket, filed in chain:
+            if prev_end is None:
+                if bucket == "q":
+                    derived[end] = (value, filed)
+            else:
+                try:
+                    gap = (date.fromisoformat(end) - date.fromisoformat(prev_end)).days
+                except ValueError:
+                    gap = None
+                if gap is not None and 60 <= gap <= 120:
+                    derived[end] = (value - prev_val, filed)
+            prev_end = end
+            prev_val = value
+
+    quarters = dict(derived)
+    quarters.update(direct)
+    ordered = sorted((end, value, filed) for end, (value, filed) in quarters.items())
+    if not ordered:
+        return []
+    trailing = [ordered[-1]]
+    for item in reversed(ordered[:-1]):
+        try:
+            gap = (date.fromisoformat(trailing[0][0]) - date.fromisoformat(item[0])).days
+        except ValueError:
+            break
+        if 70 <= gap <= 110:
+            trailing.insert(0, item)
+        else:
+            break
+    return trailing
 
 
 def _annual_flows(rows: list[dict]) -> list[dict]:

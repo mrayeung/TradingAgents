@@ -207,8 +207,10 @@ Circuit breaker on repeated failures.
   usable history is under 7 years, and the SEC loader merges a predecessor
   CIK when the ticker map points at a sparse successor.
   General rules now in the engine, still flag-off in the repo: g1 is capped
-  at latest YoY + 3pp when that YoY is at least 5pp under the 3–5y figure
-  (`g1_deceleration_capped`; the temporary-slump guard is not overridden);
+  at TTM revenue growth + 3pp when that TTM growth (last 4 quarters over the
+  prior 4, or latest annual YoY if 8 clean quarters are missing) is at least
+  3pp under the 3–5y figure (`g1_deceleration_capped`; the temporary-slump
+  guard is not overridden);
   fed funds is the FRED target range (`DFEDTARL`/`DFEDTARU`) plus `EFFR`
   (fallback `DFF`), and a live cache refreshes after an FOMC statement;
   the Research Manager prompt includes the v2 rating and verified facts

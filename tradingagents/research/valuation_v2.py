@@ -126,9 +126,9 @@ DCF_BLEND_WEIGHT = 0.70  # Durable only; Medium/Short stay 100% DCF
 REVERSE_DCF_G_LOW = -0.10
 REVERSE_DCF_G_HIGH = 0.60
 REVERSE_DCF_AVOID_GAP = 0.05  # implied g1 > best 10y revenue CAGR + 5pp
-# Latest-year revenue growth at least this far under the 3–5y g1 is "well below".
-G1_DECELERATION_GAP = 0.05
-# Cap g1 at latest YoY + 3pp. The existing 0 floor still applies.
+# TTM revenue growth at least this far under the 3–5y g1 triggers the cap.
+G1_DECELERATION_GAP = 0.03
+# Cap g1 at TTM growth + 3pp. The existing 0 floor still applies.
 G1_DECELERATION_CAP = 0.03
 G1_DECELERATION_FLAG = "g1_deceleration_capped"
 # Tier 2 Holds qualify when MoS is within this many points of Accumulate.
@@ -386,6 +386,10 @@ class Inputs:
     fcff_reported: dict[str, float] = field(default_factory=dict)
     growth_capex0: float = 0.0
     growth_capex_applied: bool = False
+    # Discrete quarter-end -> revenue, and the matching diluted share count
+    # when companyfacts has one. Used only for the g1 deceleration cap.
+    quarterly_revenue: dict[str, float] = field(default_factory=dict)
+    quarterly_shares: dict[str, float] = field(default_factory=dict)
 
 
 def _year_map(points: list[tuple[str, float]]) -> dict[str, float]:
@@ -424,10 +428,29 @@ def history_from_companyfacts(
     for end, value in share_points:
         adjusted = adjust_share_count(float(value), filed.get(end), end, splits or [])
         series["shares"][end[:4]] = scale_share_count(adjusted, reference) or adjusted
+    series["quarterly_revenue"] = {}
+    best_quarter_end = ""
+    for tag in sec._REVENUE:
+        quarters = sec.discrete_quarterly_flows(sec._series(gaap, tag, money))
+        if quarters and quarters[-1][0] > best_quarter_end:
+            best_quarter_end = quarters[-1][0]
+            series["quarterly_revenue"] = {end: value for end, value, _filed in quarters}
+    series["quarterly_shares"] = {}
+    best_share_end = ""
+    for tag in sec._DILUTED_SHARES:
+        quarters = sec.discrete_quarterly_flows(sec._series(gaap, tag, "shares"))
+        if not quarters or quarters[-1][0] <= best_share_end:
+            continue
+        best_share_end = quarters[-1][0]
+        scaled: dict[str, float] = {}
+        for end, value, filed_on in quarters:
+            adjusted = adjust_share_count(float(value), filed_on, end, splits or [])
+            scaled[end] = scale_share_count(adjusted, reference) or adjusted or float(value)
+        series["quarterly_shares"] = scaled
     if not series["interest"]:
         series["interest"] = _year_map(sec._merged_annual_points(gaap, sec._INTEREST_EXPENSE, unit=money, flow=True))
     if money != "USD" and fx_rate not in (None, 0):
-        for key in ("revenue", "ocf", "capex", "sbc", "interest", "da", "acquisitions"):
+        for key in ("revenue", "ocf", "capex", "sbc", "interest", "da", "acquisitions", "quarterly_revenue"):
             series[key] = {year: float(value) * float(fx_rate) for year, value in series[key].items()}
     return series
 
@@ -1479,8 +1502,86 @@ def _window_growth(inp: Inputs, years: int) -> float | None:
 
 
 def _latest_revenue_growth(inp: Inputs) -> float | None:
-    """Most recent annual YoY, on the same total-vs-per-share rule as g1."""
+    """Most recent annual YoY, on the same total-vs-per-share rule as g1.
+
+    Used for the deceleration cap only when eight clean quarters are missing.
+    """
     return _window_growth(inp, 1)
+
+
+def ttm_revenue_growth(
+    quarters: list[tuple[str, float]],
+    shares: dict[str, float] | None = None,
+) -> tuple[float | None, str]:
+    """Trailing-twelve-month revenue growth: last 4 quarters / prior 4 − 1.
+
+    With quarterly diluted share counts on the same eight ends, growth is the
+    lower of total TTM revenue and TTM revenue per share. Per share uses the
+    average of the four quarterly diluted counts in each window (each count
+    is that quarter's weighted average, on the same split-adjusted basis as
+    annual ``shares_hist``). Without those counts, only total TTM revenue is
+    used.
+    """
+    if len(quarters) < 8:
+        return None, ""
+    window = list(quarters[-8:])
+    prior = window[:4]
+    last = window[4:]
+    prior_rev = sum(value for _end, value in prior)
+    last_rev = sum(value for _end, value in last)
+    if prior_rev <= 0:
+        return None, ""
+    total = last_rev / prior_rev - 1.0
+    per_share = None
+    share_map = shares or {}
+
+    def _share(end: str) -> float | None:
+        value = share_map.get(end)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            return None
+        return float(value)
+
+    if all(_share(end) is not None for end, _value in window):
+        def per_window(chunk: list[tuple[str, float]]) -> float:
+            revenue = sum(value for _end, value in chunk)
+            average = statistics.fmean(_share(end) or 0.0 for end, _value in chunk)
+            return revenue / average
+
+        prior_ps = per_window(prior)
+        last_ps = per_window(last)
+        if prior_ps > 0:
+            per_share = last_ps / prior_ps - 1.0
+    if per_share is not None:
+        return min(total, per_share), (
+            "TTM min(revenue, revenue/share) last 4 quarters vs prior 4; "
+            "per share is revenue over the average quarterly diluted count"
+        )
+    return total, "TTM revenue last 4 quarters vs prior 4"
+
+
+def _deceleration_growth(inp: Inputs) -> tuple[float | None, str]:
+    """TTM revenue growth, or latest annual YoY when eight quarters are missing."""
+    ordered = sorted((str(end), float(value)) for end, value in (inp.quarterly_revenue or {}).items())
+    if ordered:
+        # Stored quarters are already discrete. Keep only the trailing run of
+        # consecutive ends so a missing quarter is not summed into the TTM.
+        trailing = [ordered[-1]]
+        for end, value in reversed(ordered[:-1]):
+            try:
+                gap = (date.fromisoformat(trailing[0][0]) - date.fromisoformat(end)).days
+            except ValueError:
+                break
+            if 70 <= gap <= 110:
+                trailing.insert(0, (end, value))
+            else:
+                break
+        growth, how = ttm_revenue_growth(trailing, inp.quarterly_shares)
+        if growth is not None:
+            return growth, how
+    annual = _latest_revenue_growth(inp)
+    if annual is None:
+        return None, ""
+    return annual, "latest annual YoY (fewer than 8 clean quarters)"
 
 
 def baseline_growth(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[float, str]:
@@ -1494,9 +1595,11 @@ def baseline_growth(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[f
     5-year and 10-year CAGRs are positive, the 10-year CAGR is used instead
     so a temporary slump does not lock g1 at zero.
 
-    When that 3–5y figure is at least 5pp above the latest annual YoY, g1 is
-    capped at ``max(0, latest + 3pp)`` and the basis records
-    ``g1_deceleration_capped``. The slump guard is left alone: it already
+    When trailing-twelve-month revenue growth (last four quarters over the
+    prior four) is at least 3pp below that 3–5y figure, g1 is capped at
+    ``max(0, TTM + 3pp)`` and the basis records ``g1_deceleration_capped``.
+    Fewer than eight clean quarters falls back to the latest annual YoY,
+    with the same 3pp rule. The slump guard is left alone: it already
     exists so one soft patch does not zero a long positive record.
     """
     g3 = _window_growth(inp, 3)
@@ -1522,18 +1625,18 @@ def baseline_growth(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[f
         g, how = statistics.fmean(vals), "average of 3y/5y"
     cap = policy.g1_cap_cycle if through_cycle else policy.g1_cap
     if not slump:
-        latest = _latest_revenue_growth(inp)
-        if latest is not None and g - latest >= G1_DECELERATION_GAP:
-            capped = max(0.0, latest + G1_DECELERATION_CAP)
-            # Only the deceleration cap is worth a flag. A result the
-            # ordinary 0–20% (or cycle) clamp would have produced anyway
-            # is not a deceleration event.
-            if capped < g and capped < cap:
+        recent, recent_how = _deceleration_growth(inp)
+        if recent is not None and recent <= g - G1_DECELERATION_GAP:
+            capped = max(0.0, recent + G1_DECELERATION_CAP)
+            # A result the ordinary 0–20% (or cycle) clamp would have produced
+            # anyway is not a deceleration event. A gap of exactly 3pp caps
+            # at the uncapped g1 and still records the flag.
+            if capped <= g and capped < cap:
                 g = capped
                 how = (
-                    f"{how}; {G1_DECELERATION_FLAG}: latest YoY {latest:.2%} "
+                    f"{how}; {G1_DECELERATION_FLAG}: {recent_how} {recent:.2%} "
                     f"is at least {G1_DECELERATION_GAP:.0%} below the 3–5y figure; "
-                    f"cap at max(0, latest+{G1_DECELERATION_CAP:.0%})"
+                    f"cap at max(0, recent+{G1_DECELERATION_CAP:.0%})"
                 )
     g3s = "n/a" if g3 is None else f"{g3:.2%}"
     g5s = "n/a" if g5 is None else f"{g5:.2%}"
@@ -1785,6 +1888,8 @@ def value(
         capex=inp.capex,
         da=inp.da,
         fcff_reported=gaps["fcff_reported"],
+        quarterly_revenue=dict(inp.quarterly_revenue),
+        quarterly_shares=dict(inp.quarterly_shares),
     )
     reported_inp = Inputs(
         ticker=inp.ticker,
@@ -2271,6 +2376,8 @@ def inputs_from_record(
         capex=hist.get("capex", {}),
         da=hist.get("da", {}),
         fcff_reported=fcff,
+        quarterly_revenue=hist.get("quarterly_revenue", {}),
+        quarterly_shares=hist.get("quarterly_shares", {}),
     )
 
 
