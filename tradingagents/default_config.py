@@ -587,12 +587,13 @@ DEFAULT_CONFIG = _apply_env_overrides({
             "cadence": "weekly",
             "use_llm": True,
             "timezone": "America/Los_Angeles",
-            "weekday": 6,
-            "times": ["18:00"],
-            "cron": "0 18 * * 0",
+            "weekday": 0,
+            "times": ["03:00"],
+            "cron": "0 3 * * 1",
             "concurrency": 8,
             "description": (
-                "Sunday 18:00 America/Los_Angeles. Tier 0 code screen, "
+                "Monday 03:00 America/Los_Angeles, on Friday's closes and before "
+                "the Monday 05:30 desk run. Tier 0 code screen, "
                 "Tier 1 Flash triage, Tier 2 promotion."
             ),
             "steps": [

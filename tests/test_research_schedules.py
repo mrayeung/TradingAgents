@@ -67,15 +67,15 @@ def test_old_nightly_and_twice_daily_schedules_are_present_and_disabled():
 
 
 @pytest.mark.unit
-def test_weekly_sunday_research_daily_tier0_and_monday_desk_schedules():
+def test_weekly_monday_research_daily_tier0_and_monday_desk_schedules():
     rows = _rows()
     weekly = rows["research_weekly"]
     assert weekly["enabled"] is True
     assert weekly["cadence"] == "weekly"
     assert weekly["timezone"] == "America/Los_Angeles"
-    assert weekly["cron"] == "0 18 * * 0"
-    assert weekly["times"] == ["18:00"]
-    assert weekly["weekday"] == 6
+    assert weekly["cron"] == "0 3 * * 1"
+    assert weekly["times"] == ["03:00"]
+    assert weekly["weekday"] == 0
     assert weekly["steps"] == ["tier0_code_screen", "tier1_flash_triage", "tier2_promote"]
 
     tier0 = rows["daily_tier0_code_screen"]
@@ -104,13 +104,15 @@ def test_weekly_sunday_research_daily_tier0_and_monday_desk_schedules():
     assert on_demand["requires_trading_desk"] is True
 
     sunday = datetime(2026, 12, 20, 18, 0, tzinfo=PT)
-    sunday_off = datetime(2026, 12, 20, 18, 1, tzinfo=PT)
+    monday_research = datetime(2026, 12, 21, 3, 0, tzinfo=PT)
+    monday_off = datetime(2026, 12, 21, 3, 1, tzinfo=PT)
     monday_desk = datetime(2026, 12, 21, 5, 30, tzinfo=PT)
     wednesday = datetime(2026, 12, 23, 18, 0, tzinfo=PT)
-    assert is_due("research_weekly", sunday, _cfg()) is True
-    assert is_due("research_weekly", sunday_off, _cfg()) is False
-    assert is_due("research_weekly", date(2026, 12, 20), _cfg()) is True
-    assert is_due("research_weekly", date(2026, 12, 21), _cfg()) is False
+    assert is_due("research_weekly", monday_research, _cfg()) is True
+    assert is_due("research_weekly", monday_off, _cfg()) is False
+    assert is_due("research_weekly", sunday, _cfg()) is False
+    assert is_due("research_weekly", date(2026, 12, 21), _cfg()) is True
+    assert is_due("research_weekly", date(2026, 12, 20), _cfg()) is False
     assert is_due("daily_tier0_code_screen", date(2026, 12, 16), _cfg()) is True
     assert is_due("midweek_tier2_triggers", wednesday, _cfg()) is True
     assert is_due("midweek_tier2_triggers", sunday, _cfg()) is False
@@ -122,7 +124,7 @@ def test_weekly_sunday_research_daily_tier0_and_monday_desk_schedules():
     tuesday = datetime(2026, 12, 22, 5, 30, tzinfo=PT)
     assert is_due("trading_desk_weekly", tuesday, desk_cfg) is False
     assert is_due("trading_desk_on_demand", monday_desk, desk_cfg) is False
-    due = due_schedules(sunday, _cfg())
+    due = due_schedules(monday_research, _cfg())
     assert "research_weekly" in due
     assert "research_nightly" not in due
 
