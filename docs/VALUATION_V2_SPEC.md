@@ -69,7 +69,18 @@ The 2026-12-18 research trial gave 0 Buy and showed quality compounders as
   persistence (7 of 8 pilot names had been Durable). The bull case can
   still step up to Durable.
 
-**Freeze plan:** after 1a.3, at most one or two more iterations, then freeze
+**Frozen 2026-12-20 at 1a.3** (pilot rerun on `8b6dade9`): every pilot
+result is explainable from its inputs. EME Hold (+8.7%), INTU Buy (+48%),
+MTD Avoid, COKE Avoid, WSM Avoid (0% growth after the post-pandemic
+decline), SPGI Trim, FIX Avoid, WMB not eligible. No rule changes in
+response to these 8 names from here on.
+
+**Out-of-sample test** (names never in the pilot): V, COST, ADP, CPRT, ODFL,
+MSFT, ZTS, CTAS, ROP, FDS. Three probe known 1b gaps and are expected to
+look off: MSFT (AI capex in FCFF), ROP (serial acquirer), ADP (client
+funds in cash). Record those as 1b evidence; don't patch them in 1a.
+
+**Freeze plan (as written before the freeze):** after 1a.3, at most one or two more iterations, then freeze
 the rules and test them on 10 names that were never in the pilot. Fixes
 after the freeze must be general rules, never ticker-specific.
 
