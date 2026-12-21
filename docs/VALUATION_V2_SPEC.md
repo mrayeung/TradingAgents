@@ -84,6 +84,50 @@ funds in cash). Record those as 1b evidence; don't patch them in 1a.
 the rules and test them on 10 names that were never in the pilot. Fixes
 after the freeze must be general rules, never ticker-specific.
 
+### Out-of-sample result (2026-12-20) and the Phase 1b build plan
+
+The 10-name test (V, COST, ADP, CPRT, ODFL, MSFT, ZTS, CTAS, ROP, FDS)
+**passed on mechanics** (10/10 first try, no NaN, splits and leases right)
+and **failed on calibration**: 7 of 10 came out Avoid, including V, COST,
+CTAS and MSFT, the most durable compounders in the market. Three
+conservative settings stack: WACC ~10% for every name (β 1.0), a 5-year
+high-growth cap (no Durable), and "take the lower window" locking in
+temporary slumps (ODFL, WSM). Known gaps behaved as predicted: ROP's
+acquisition spend is not charged to FCFF, MSFT's AI capex is treated as
+maintenance, and ADP's client funds sit in cash. **v2 stays off.**
+
+Build 1b as four PRs, in this order. Each one: build with the flag off,
+rerun all 18 test names (the 8 pilot names plus the 10 out-of-sample),
+freeze, then move on. Rules are general only.
+
+1. **1b-1 Calibration** (largest effect):
+   - Measured beta: 5 years of monthly returns vs SPY, Blume-adjusted,
+     clamped 0.70–1.50.
+   - ROIC-persistence buckets: Durable if ROIC ≥ 15% in each of the last
+     5 years; Medium if ROIC > WACC in at least 4 of 5; otherwise Short.
+   - Temporary-slump guard: if the 3-year CAGR is negative while the
+     5- and 10-year CAGRs are positive, use the 10-year CAGR.
+   - Route LTL trucking (ODFL) to the through-cycle path.
+2. **1b-2 Market anchors:**
+   - The historical P/FCF band (5–10 years), blended 70/30 with the DCF.
+   - Reverse DCF (implied g1 and its percentile against the company's own
+     history), and the reverse-DCF Avoid rule.
+3. **1b-3 Known gaps:**
+   - Serial acquirers: charge the 5-year average acquisition spend to
+     FCFF (ROP, CWST, ACN).
+   - Capex above D&A is growth capex: brings MSFT, the hyperscalers and
+     midstream (WMB) back in.
+   - Unrestricted cash only: client funds, clearing deposits, settlement
+     and broker cash out (ADP, CME, ICE, PYPL, HOOD).
+4. **1b-4 AI integration:** the bounded JSON schema (bucket ±1, Δg ±2pp,
+   DCF weight 0.50–0.80, each with a citation). The Research Manager
+   reports the code rating and can disagree only in writing.
+
+**Go/no-go after 1b:** if all 18 names are explainable, turn v2 on for every
+DCF-framework name in the weekly run. (Phase 2 is still the non-DCF engines:
+banks, insurers, REITs, utilities and the sub-sector splits. It is not
+"turn v2 on".)
+
 ### Phase 1a: how to run the pilot
 
 Set `TRADINGAGENTS_VALUATION_V2=EME,INTU,MTD,COKE,WSM,WMB,SPGI,FIX` (or
