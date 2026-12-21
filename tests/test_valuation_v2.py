@@ -108,14 +108,67 @@ def test_dcf_matches_hand_calculation():
 
 
 def test_baseline_growth_uses_history_and_caps():
-    g, _ = v2.baseline_growth(make(), through_cycle=False, policy=v2.Policy())
+    g, basis = v2.baseline_growth(make(), through_cycle=False, policy=v2.Policy())
     assert g == pytest.approx(0.10, abs=1e-9)
+    assert v2.G1_DECELERATION_FLAG not in basis
     fast = make(revenue={str(2020 + i): 100.0 * 1.5**i for i in range(6)},
                 fcff={str(2020 + i): 10.0 * 1.5**i for i in range(6)})
-    g, _ = v2.baseline_growth(fast, through_cycle=False, policy=v2.Policy())
+    g, basis = v2.baseline_growth(fast, through_cycle=False, policy=v2.Policy())
     assert g == 0.20
+    assert v2.G1_DECELERATION_FLAG not in basis
     g, _ = v2.baseline_growth(fast, through_cycle=True, policy=v2.Policy())
     assert g == 0.10
+
+
+def _steady_then(latest_ratio: float) -> dict[str, float]:
+    """Five years at 15%, then one year at ``latest_ratio`` of the prior year."""
+    rev = {str(2016 + i): 100.0 * 1.15**i for i in range(6)}  # 2016-2021
+    rev["2022"] = rev["2021"] * latest_ratio
+    return rev
+
+
+def test_g1_deceleration_cap_when_latest_year_is_well_below_average():
+    rev = _steady_then(1.02)  # latest YoY = 2%
+    inp = make(revenue=rev, fcff={y: v * 0.1 for y, v in rev.items()})
+    latest = v2._latest_revenue_growth(inp)
+    assert latest == pytest.approx(0.02, abs=1e-9)
+    g, basis = v2.baseline_growth(inp, False, v2.Policy())
+    assert g == pytest.approx(max(0.0, latest + v2.G1_DECELERATION_CAP), abs=1e-9)
+    assert v2.G1_DECELERATION_FLAG in basis
+    valued = v2.value(inp, "baseline_dcf")
+    assert v2.G1_DECELERATION_FLAG in valued["flags"]
+    assert valued["g1"] == pytest.approx(g)
+
+
+def test_g1_not_capped_when_growth_is_steady_or_accelerating():
+    steady, steady_basis = v2.baseline_growth(make(), False, v2.Policy())
+    assert steady == pytest.approx(0.10, abs=1e-9)
+    assert v2.G1_DECELERATION_FLAG not in steady_basis
+    # Flat, then a late boom: latest year is above the 3–5y figure.
+    rev = {"2020": 100.0, "2021": 100.0, "2022": 100.0, "2023": 100.0, "2024": 130.0, "2025": 170.0}
+    inp = make(revenue=rev)
+    g, basis = v2.baseline_growth(inp, False, v2.Policy())
+    assert v2.G1_DECELERATION_FLAG not in basis
+    assert v2._latest_revenue_growth(inp) > g
+
+
+def test_g1_deceleration_cap_floors_negative_latest_growth_at_zero():
+    rev = _steady_then(0.90)  # latest YoY = -10%
+    inp = make(revenue=rev, fcff={y: v * 0.1 for y, v in rev.items()})
+    latest = v2._latest_revenue_growth(inp)
+    assert latest == pytest.approx(-0.10, abs=1e-9)
+    g, basis = v2.baseline_growth(inp, False, v2.Policy())
+    assert g == 0.0
+    assert g == pytest.approx(max(0.0, latest + v2.G1_DECELERATION_CAP))
+    assert v2.G1_DECELERATION_FLAG in basis
+    # A small negative latest year floors at latest + 3pp when that is positive.
+    mild = _steady_then(0.99)  # latest YoY = -1% → cap 2%
+    mild_inp = make(revenue=mild, fcff={y: v * 0.1 for y, v in mild.items()})
+    mild_latest = v2._latest_revenue_growth(mild_inp)
+    mild_g, mild_basis = v2.baseline_growth(mild_inp, False, v2.Policy())
+    assert mild_latest == pytest.approx(-0.01, abs=1e-9)
+    assert mild_g == pytest.approx(0.02, abs=1e-9)
+    assert v2.G1_DECELERATION_FLAG in mild_basis
 
 
 def test_growth_now_credited_vs_v1_gordon():
@@ -302,12 +355,17 @@ def test_industrials_use_standard_fade():
 
 def test_per_share_growth_strips_stock_funded_deal():
     # Revenue doubles in 2023 from an all-stock deal that also doubles shares.
+    # Later years grow about 5%, so the deceleration cap binds on total
+    # revenue. Per-share growth never includes the deal.
     rev = {"2020": 100.0, "2021": 105.0, "2022": 110.0, "2023": 230.0, "2024": 242.0, "2025": 254.0}
     shares = {"2020": 10.0, "2021": 10.0, "2022": 10.0, "2023": 20.0, "2024": 20.0, "2025": 20.0}
     fcff = {y: v * 0.2 for y, v in rev.items()}
-    g_raw, _ = v2.baseline_growth(make(revenue=rev, fcff=fcff), False, v2.Policy())
-    g_ps, _ = v2.baseline_growth(make(revenue=rev, fcff=fcff, shares_hist=shares), False, v2.Policy())
-    assert g_raw > 0.15 and g_ps < 0.06
+    g_raw, basis_raw = v2.baseline_growth(make(revenue=rev, fcff=fcff), False, v2.Policy())
+    g_ps, basis_ps = v2.baseline_growth(make(revenue=rev, fcff=fcff, shares_hist=shares), False, v2.Policy())
+    assert g_raw > g_ps
+    assert g_ps < 0.06
+    assert v2.G1_DECELERATION_FLAG in basis_raw
+    assert v2.G1_DECELERATION_FLAG not in basis_ps
 
 
 def test_divergent_windows_take_the_lower():

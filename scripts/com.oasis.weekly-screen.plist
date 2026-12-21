@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.oasis.weekly-screen</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>-lc</string>
+    <string>exec "$HOME/TradingAgents/scripts/run_weekly_screen.sh"</string>
+  </array>
+  <!-- Monday 03:00 local time. The Mac mini should be on Pacific time. -->
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Weekday</key>
+    <integer>1</integer>
+    <key>Hour</key>
+    <integer>3</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/tmp/com.oasis.weekly-screen.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/com.oasis.weekly-screen.err.log</string>
+</dict>
+</plist>

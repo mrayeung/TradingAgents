@@ -54,7 +54,11 @@ class FredResolutionTests(unittest.TestCase):
         self.assertEqual(fred._resolve_series_id("unemployment"), "UNRATE")
 
     def test_alias_is_case_and_separator_insensitive(self):
-        self.assertEqual(fred._resolve_series_id("Fed Funds Rate"), "FEDFUNDS")
+        self.assertEqual(fred._resolve_series_id("Fed Funds Rate"), fred.FED_FUNDS_REPORT_ID)
+        self.assertNotIn("FEDFUNDS", fred.configured_series_ids())
+        self.assertIn("DFEDTARU", fred.configured_series_ids())
+        self.assertIn("DFEDTARL", fred.configured_series_ids())
+        self.assertIn("EFFR", fred.configured_series_ids())
         self.assertEqual(fred._resolve_series_id("10y-treasury"), "DGS10")
 
     def test_unknown_alias_is_treated_as_raw_series_id(self):
@@ -260,6 +264,114 @@ class FredRoutingTests(unittest.TestCase):
         ):
             out = interface.route_to_vendor("get_macro_indicators", "cpi", "2026-06-01", 365)
         self.assertIn("DATA_UNAVAILABLE", out)
+
+
+@pytest.mark.unit
+class FedFundsRefreshTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        config_module._config = copy.deepcopy(default_config.DEFAULT_CONFIG)
+        set_config({"data_cache_dir": self._tmp.name})
+        fred.reset_fred_cache()
+
+    def tearDown(self):
+        fred.reset_fred_cache()
+        config_module._config = copy.deepcopy(default_config.DEFAULT_CONFIG)
+        self._tmp.cleanup()
+
+    def test_parse_skips_missing_and_keeps_percent_units(self):
+        self.assertIsNone(fred.parse_fred_number("."))
+        self.assertIsNone(fred.parse_fred_number(""))
+        self.assertEqual(fred.parse_fred_number("4.25"), 4.25)
+        observations = [
+            {"date": "2026-12-09", "value": "3.75"},
+            {"date": "2026-12-10", "value": "4.00"},
+            {"date": "2026-12-11", "value": "."},
+        ]
+        self.assertEqual(fred.latest_numeric_observation(observations, "2026-12-11"), ("2026-12-10", 4.0))
+
+    def test_report_uses_target_range_not_a_stale_monthly_average(self):
+        text = fred.format_fed_funds_report(
+            lower=("2026-12-10", 4.0),
+            upper=("2026-12-10", 4.25),
+            effective=("2026-12-10", 4.10),
+            effective_series="EFFR",
+            curr_date="2026-12-10",
+        )
+        self.assertIn("4.00–4.25%", text)
+        self.assertIn("EFFR", text)
+        self.assertIn("4.10%", text)
+        self.assertNotIn("3.88", text)
+        self.assertIn("Monthly FEDFUNDS is not used", text)
+
+    def test_fomc_statement_invalidates_a_live_cache_only(self):
+        from datetime import timedelta
+
+        statement = fred.fomc_statement_at("2026-12-10")
+        before = statement - timedelta(hours=2)
+        after = statement + timedelta(hours=1)
+        self.assertTrue(
+            fred.fed_funds_cache_is_stale(before, after, as_of="2026-12-10", today="2026-12-10")
+        )
+        # A backtest as-of before the meeting keeps the vintage.
+        self.assertFalse(
+            fred.fed_funds_cache_is_stale(before, after, as_of="2026-12-09", today="2026-12-10")
+        )
+        # Written at the statement, still inside the short TTL: not stale.
+        self.assertFalse(
+            fred.fed_funds_cache_is_stale(
+                after, after + timedelta(hours=1), as_of="2026-12-10", today="2026-12-10"
+            )
+        )
+        # No meeting, but the short TTL has elapsed.
+        later = statement + timedelta(days=1, hours=8)
+        self.assertTrue(
+            fred.fed_funds_cache_is_stale(
+                later - timedelta(hours=7), later, as_of="2026-12-11", today="2026-12-11"
+            )
+        )
+        self.assertTrue(
+            fred.fed_funds_cache_is_stale(None, after, as_of="2026-12-10", today="2026-12-10")
+        )
+
+    def test_live_read_refetches_fed_funds_after_the_statement(self):
+        from datetime import timedelta
+
+        statement = fred.fomc_statement_at("2026-12-10")
+        clock = {"now": statement - timedelta(hours=2)}
+        calls = []
+
+        def _capture(path, params):
+            calls.append((path, params.get("series_id")))
+            series_id = params.get("series_id")
+            if path == "series":
+                return _META
+            if series_id == "DFEDTARL":
+                return {"observations": [{"date": "2026-12-10", "value": "4.00"}]}
+            if series_id == "DFEDTARU":
+                return {"observations": [{"date": "2026-12-10", "value": "4.25"}]}
+            if series_id == "EFFR":
+                return {"observations": [{"date": "2026-12-10", "value": "4.10"}]}
+            if series_id == "DFF":
+                return {"observations": [{"date": "2026-12-10", "value": "4.11"}]}
+            return _OBS
+
+        with mock.patch.object(fred, "_fred_today", return_value="2026-12-10"), \
+                mock.patch.object(fred, "_now", side_effect=lambda: clock["now"]), \
+                mock.patch.object(fred, "_request", side_effect=_capture):
+            first = fred.get_macro_data("fed_funds", "2026-12-10", 30)
+            upper_after_first = sum(1 for path, sid in calls if sid == "DFEDTARU")
+            fred.get_macro_data("fed_funds", "2026-12-10", 30)
+            upper_after_second = sum(1 for path, sid in calls if sid == "DFEDTARU")
+            clock["now"] = statement + timedelta(hours=1)
+            second = fred.get_macro_data("fed_funds", "2026-12-10", 30)
+            upper_after_third = sum(1 for path, sid in calls if sid == "DFEDTARU")
+
+        self.assertIn("4.00–4.25%", first)
+        self.assertIn("4.00–4.25%", second)
+        self.assertEqual(upper_after_second, upper_after_first)
+        self.assertGreater(upper_after_third, upper_after_second)
+        self.assertNotIn("3.88", second)
 
 
 if __name__ == "__main__":

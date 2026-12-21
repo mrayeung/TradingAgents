@@ -13,6 +13,7 @@ from tradingagents.agents.utils.structured import (
     invoke_structured_or_freetext,
 )
 from tradingagents.dataflows.config import get_config
+from tradingagents.research.manager_context import format_research_manager_v2_block
 from tradingagents.research.memo import research_memo_addon
 
 
@@ -25,6 +26,7 @@ def create_research_manager(llm):
 
         investment_debate_state = state["investment_debate_state"]
         memo_addon = research_memo_addon(state, get_config())
+        v2_block = format_research_manager_v2_block(state)
         valuation_report = state.get("valuation_report", "")
         fundamentals_report = state.get("fundamentals_report", "")
         news_report = state.get("news_report", "")
@@ -54,6 +56,7 @@ Latest world affairs news: {news_report}
 **Debate History:**
 {history}
 
+{v2_block}
 {memo_addon}
 {NO_EXTERNAL_TOOLS}""" + get_language_instruction()
 

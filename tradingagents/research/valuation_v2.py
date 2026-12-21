@@ -126,6 +126,14 @@ DCF_BLEND_WEIGHT = 0.70  # Durable only; Medium/Short stay 100% DCF
 REVERSE_DCF_G_LOW = -0.10
 REVERSE_DCF_G_HIGH = 0.60
 REVERSE_DCF_AVOID_GAP = 0.05  # implied g1 > best 10y revenue CAGR + 5pp
+# Latest-year revenue growth at least this far under the 3–5y g1 is "well below".
+G1_DECELERATION_GAP = 0.05
+# Cap g1 at latest YoY + 3pp. The existing 0 floor still applies.
+G1_DECELERATION_CAP = 0.03
+G1_DECELERATION_FLAG = "g1_deceleration_capped"
+# Tier 2 Holds qualify when MoS is within this many points of Accumulate.
+# The Accumulate threshold itself comes from Policy.accumulate_mos.
+TIER2_NEAR_ACCUMULATE_GAP = 0.05
 
 # Serial acquirer: 5-year cash acquisitions above 25% of cumulative FCFF,
 # and material spend (above 10% of that year's FCFF) in at least 3 of 5 years.
@@ -1470,6 +1478,11 @@ def _window_growth(inp: Inputs, years: int) -> float | None:
     return min(vals) if vals else None
 
 
+def _latest_revenue_growth(inp: Inputs) -> float | None:
+    """Most recent annual YoY, on the same total-vs-per-share rule as g1."""
+    return _window_growth(inp, 1)
+
+
 def baseline_growth(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[float, str]:
     """Revenue growth over 3 and 5 years, with a temporary-slump guard.
 
@@ -1480,6 +1493,11 @@ def baseline_growth(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[f
     than 5pp, the lower is used. If the 3-year CAGR is negative while the
     5-year and 10-year CAGRs are positive, the 10-year CAGR is used instead
     so a temporary slump does not lock g1 at zero.
+
+    When that 3–5y figure is at least 5pp above the latest annual YoY, g1 is
+    capped at ``max(0, latest + 3pp)`` and the basis records
+    ``g1_deceleration_capped``. The slump guard is left alone: it already
+    exists so one soft patch does not zero a long positive record.
     """
     g3 = _window_growth(inp, 3)
     g5 = _window_growth(inp, 5)
@@ -1503,6 +1521,20 @@ def baseline_growth(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[f
     else:
         g, how = statistics.fmean(vals), "average of 3y/5y"
     cap = policy.g1_cap_cycle if through_cycle else policy.g1_cap
+    if not slump:
+        latest = _latest_revenue_growth(inp)
+        if latest is not None and g - latest >= G1_DECELERATION_GAP:
+            capped = max(0.0, latest + G1_DECELERATION_CAP)
+            # Only the deceleration cap is worth a flag. A result the
+            # ordinary 0–20% (or cycle) clamp would have produced anyway
+            # is not a deceleration event.
+            if capped < g and capped < cap:
+                g = capped
+                how = (
+                    f"{how}; {G1_DECELERATION_FLAG}: latest YoY {latest:.2%} "
+                    f"is at least {G1_DECELERATION_GAP:.0%} below the 3–5y figure; "
+                    f"cap at max(0, latest+{G1_DECELERATION_CAP:.0%})"
+                )
     g3s = "n/a" if g3 is None else f"{g3:.2%}"
     g5s = "n/a" if g5 is None else f"{g5:.2%}"
     g10s = "n/a" if g10 is None else f"{g10:.2%} ({long_years}y)"
@@ -1510,6 +1542,37 @@ def baseline_growth(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[f
         _clamp(g, 0.0, cap),
         f"min(revenue, revenue/share) CAGR 3y {g3s}, 5y {g5s}, long {g10s}; {how}",
     )
+
+
+def tier2_hold_floor(policy: Policy | None = None) -> float:
+    """Lowest Hold margin of safety that still promotes to Tier 2.
+
+    Accumulate starts at ``policy.accumulate_mos``. Holds within 5pp of that
+    line qualify; the 5pp gap is the rule, the Accumulate line is not copied
+    as a literal.
+    """
+    chosen = policy or DEFAULT_POLICY
+    return float(chosen.accumulate_mos) - TIER2_NEAR_ACCUMULATE_GAP
+
+
+def tier2_v2_qualifies(result: dict | None, policy: Policy | None = None) -> bool:
+    """True for a valued v2 Buy, Accumulate, or near-Accumulate Hold.
+
+    Trim, Avoid, ``not_valued``, and anything without a DCF rating do not
+    qualify. Non-DCF names are a separate lane; this predicate does not
+    accept them.
+    """
+    if not isinstance(result, dict) or result.get("status") != "valued":
+        return False
+    rating = str(result.get("rating") or "")
+    if rating in {"Buy", "Accumulate"}:
+        return True
+    if rating != "Hold":
+        return False
+    mos = result.get("margin_of_safety")
+    if isinstance(mos, bool) or not isinstance(mos, (int, float)):
+        return False
+    return float(mos) >= tier2_hold_floor(policy)
 
 
 def starting_fcff(inp: Inputs, through_cycle: bool, policy: Policy) -> tuple[float | None, str]:
@@ -1863,6 +1926,8 @@ def value(
     )
     if reverse_avoid:
         flags.append("reverse_dcf_avoid")
+    if G1_DECELERATION_FLAG in str(g_basis):
+        flags.append(G1_DECELERATION_FLAG)
     rating = rate(
         mos,
         fair_bear,
