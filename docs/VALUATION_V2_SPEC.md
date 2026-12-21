@@ -60,6 +60,19 @@ The 2026-12-18 research trial gave 0 Buy and showed quality compounders as
   Unadjusted counts broke per-share growth around WSM's 2-for-1 (2024) and
   COKE's 10-for-1 (2025).
 
+### Phase 1a.3 fixes (after the 2026-12-19 09:47 rerun)
+
+- g1 = the **lower of total and per-share revenue growth** (per window).
+  FCFF is a whole-firm cash flow; per-share growth counted COKE's 2024
+  buyback as growth, while total growth counts stock-funded deals.
+- The default bucket is capped at **Medium** until 1b measures ROIC
+  persistence (7 of 8 pilot names had been Durable). The bull case can
+  still step up to Durable.
+
+**Freeze plan:** after 1a.3, at most one or two more iterations, then freeze
+the rules and test them on 10 names that were never in the pilot. Fixes
+after the freeze must be general rules, never ticker-specific.
+
 ### Phase 1a: how to run the pilot
 
 Set `TRADINGAGENTS_VALUATION_V2=EME,INTU,MTD,COKE,WSM,WMB,SPGI,FIX` (or
