@@ -68,6 +68,14 @@ The 2026-12-18 research trial gave 0 Buy and showed quality compounders as
 - g1 = the **lower of total and per-share revenue growth** (per window).
   FCFF is a whole-firm cash flow; per-share growth counted COKE's 2024
   buyback as growth, while total growth counts stock-funded deals.
+- When TTM revenue growth (sum of the last 4 fiscal quarters / sum of the
+  prior 4 − 1, from 10-Q/10-K companyfacts, with YTD amounts turned into
+  quarters and Q4 = FY − 9M) is at least 3pp below that 3–5y figure, g1 is
+  capped at `max(0, TTM + 3pp)` and flagged `g1_deceleration_capped`.
+  Per share uses the average quarterly diluted count on those same ends
+  and the lower of total and per-share wins, matching g1. Fewer than 8
+  clean quarters falls back to the latest annual YoY with the same 3pp
+  rule. The temporary-slump guard is not overridden.
 - The default bucket is capped at **Medium** until 1b measures ROIC
   persistence (7 of 8 pilot names had been Durable). The bull case can
   still step up to Durable.

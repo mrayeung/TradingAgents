@@ -92,6 +92,16 @@ def format_dry_run(result: ScreenResult, *, source: str, timing: dict | None = N
             "tier2: "
             + ", ".join(f"{item['ticker']}[{'+'.join(item['reasons'])}]" for item in promoted)
         )
+    lanes = {}
+    for item in promoted:
+        lane = item.get("lane")
+        if lane:
+            lanes[str(lane)] = lanes.get(str(lane), 0) + 1
+    if lanes:
+        lines.append(
+            "tier2_lanes "
+            + "  ".join(f"{name} {lanes[name]}" for name in sorted(lanes))
+        )
     from collections import Counter
 
     tier1_tabs = Counter(

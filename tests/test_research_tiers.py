@@ -10,6 +10,8 @@ from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.research.numeric_screen import ScreenRow
 from tradingagents.research.schedules import is_due, schedule_definitions
 from tradingagents.research.tiers import (
+    DCF_V2_TAB,
+    NON_DCF_TAB,
     TIER1_RED_FLAGS,
     dividend_cut_excused_by_spinoff,
     family_percentile,
@@ -21,6 +23,7 @@ from tradingagents.research.tiers import (
     tier1_triage_prompt,
     tier2_top_n,
 )
+from tradingagents.research.valuation_v2 import DEFAULT_POLICY, TIER2_NEAR_ACCUMULATE_GAP
 
 
 def _pass(ticker, sector, yield_, tab=None):
@@ -84,6 +87,87 @@ def test_materiality_and_catalyst_reasons_are_kept_together():
     assert by["AAA"] == ["materiality_change", "upcoming_catalyst"]
     quiet = select_tier2([_pass("CCC", "industrial", 0.2)], top_n=0, catalysts=None, as_of="2026-12-18")
     assert quiet == []
+
+
+def _v2(row, *, rating=None, mos=None, status="valued", framework="baseline_dcf"):
+    payload = {"status": status, "rating": rating, "margin_of_safety": mos, "framework": framework}
+    row.extra["valuation_framework"] = framework
+    row.extra["valuation_v2"] = payload
+    row.extra["valuation"] = {"framework": framework, "outputs": {"valuation_v2": payload}}
+    return row
+
+
+@pytest.mark.unit
+def test_tier2_v2_gate_keeps_buy_accumulate_and_near_hold_only():
+    floor = DEFAULT_POLICY.accumulate_mos - TIER2_NEAR_ACCUMULATE_GAP
+    rows = [
+        _v2(_pass("BUY1", "industrial", 0.01, "Technology"), rating="Buy", mos=0.25),
+        _v2(_pass("ACC1", "industrial", 0.02, "Technology"), rating="Accumulate", mos=0.12),
+        _v2(_pass("NEAR", "industrial", 0.03, "Technology"), rating="Hold", mos=floor),
+        _v2(_pass("FAR", "industrial", 0.20, "Technology"), rating="Hold", mos=floor - 0.001),
+        _v2(_pass("TRIM", "industrial", 0.30, "Technology"), rating="Trim", mos=-0.12),
+        _v2(_pass("AVOID", "industrial", 0.40, "Technology"), rating="Avoid", mos=-0.30),
+        _v2(_pass("NONE", "industrial", 0.50, "Technology"), rating=None, mos=None, status="not_valued"),
+    ]
+    # A catalyst must not pull a Trim onto the DCF lane.
+    rows[4].extra["event_date"] = "2026-12-20"
+    picked = {
+        item["ticker"]: item
+        for item in select_tier2(
+            rows,
+            top_n=1,
+            as_of="2026-12-18",
+            catalysts=[{"ticker": "TRIM", "event_date": "2026-12-25"}],
+            config={"research_pipeline": {"catalyst_window_days": 30}},
+        )
+    }
+    assert set(picked) == {"BUY1", "ACC1", "NEAR"}
+    assert {item["tab"] for item in picked.values()} == {DCF_V2_TAB}
+    assert {item["lane"] for item in picked.values()} == {"dcf"}
+    assert picked["NEAR"]["margin_of_safety"] == pytest.approx(floor)
+    assert "FAR" not in picked and "TRIM" not in picked and "AVOID" not in picked and "NONE" not in picked
+
+
+@pytest.mark.unit
+def test_non_dcf_names_keep_legacy_ranking_on_their_own_tab():
+    bank_hi = _v2(
+        _pass("BANK", "financials", 0.02, "Financials"),
+        status="not_eligible",
+        framework="justified_ptbv",
+    )
+    bank_lo = _v2(
+        _pass("INSR", "financials", 0.08, "Financials"),
+        status="not_eligible",
+        framework="pb_vs_roe",
+    )
+    # Banks rank on valuation_ratio, lower is better. The cheaper name wins.
+    bank_hi.extra["valuation_ratio"] = 1.1
+    bank_lo.extra["valuation_ratio"] = 3.5
+    reit = _v2(
+        _pass("REIT", "reits", 0.01, "Real Estate"),
+        status="not_eligible",
+        framework="nav_affo",
+    )
+    reit_lo = _v2(
+        _pass("REIT2", "reits", 0.09, "Real Estate"),
+        status="not_eligible",
+        framework="nav_affo",
+    )
+    reit.extra["ffo_proxy_yield"] = 0.06
+    reit_lo.extra["ffo_proxy_yield"] = 0.02
+    buy = _v2(_pass("DCF", "industrial", 0.01, "Technology"), rating="Buy", mos=0.30)
+    picked = select_tier2(
+        [bank_hi, bank_lo, reit, reit_lo, buy], top_n=1, as_of="2026-12-18"
+    )
+    by = {item["ticker"]: item for item in picked}
+    assert by["DCF"]["tab"] == DCF_V2_TAB and by["DCF"]["lane"] == "dcf"
+    non_dcf = [item for item in picked if item["lane"] == "non_dcf"]
+    assert {item["ticker"] for item in non_dcf} == {"BANK", "REIT"}
+    assert {item["tab"] for item in non_dcf} == {NON_DCF_TAB}
+    assert by["BANK"]["reasons"] == ["top_n_sector"]
+    assert by["BANK"]["universe_tab"] == "Financials"
+    assert by["REIT"]["universe_tab"] == "Real Estate"
+    assert "INSR" not in by and "REIT2" not in by
 
 
 @pytest.mark.unit

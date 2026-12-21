@@ -54,7 +54,7 @@ The owner pays per token. Keep it lean.
 | `config/sector_kpis.yaml` | Sector-specific KPIs and the tab/cluster → KPI-group map. |
 | `config/agent_models.yaml` | Per-agent model routing (enabled by `TRADINGAGENTS_AGENT_MODELS`). |
 | `tradingagents/research/numeric_screen.py` | Tier 0 code screen (no LLM). |
-| `tradingagents/research/tiers.py` | Tier 0 → Tier 1 (Flash red-flag filter) → Tier 2 (full pipeline, top 3 per tab). |
+| `tradingagents/research/tiers.py` | Tier 0 → Tier 1 → Tier 2. With v2 results, DCF names promote on the rating gate (`DCF v2` tab) and non-DCF names keep the old top-N ranking on `Non-DCF`. Without v2, top 3 per tab. |
 | `tradingagents/research/universe.py` | Universe loading, tab → screen-sector mapping, royalty and lease rules. |
 | `tradingagents/research/sector_debt.py`, `sector_kpis.py` | Debt rules and sector KPI resolution. |
 | `tradingagents/research/flags.py` | Terminal mode, which agents run in which lane. |
@@ -62,6 +62,7 @@ The owner pays per token. Keep it lean.
 | `tradingagents/llm_clients/openrouter_routing.py` | Daily OpenRouter host selection. |
 | `desk_server/` | FastAPI server: `/research/*` endpoints (screen, batch, schedules). |
 | `cli/main.py` | CLI (`analyze`, `portfolio`). |
+| `scripts/run_weekly_screen.sh` | Mac mini weekly screen. Sets `TRADINGAGENTS_VALUATION_V2=all` for that process only. See `docs/WEEKLY_MAC_MINI.md`. |
 
 ## Two lanes
 
@@ -205,3 +206,15 @@ Circuit breaker on repeated failures.
   The live `run_group_valuation` hook stamps cluster, refuses a DCF when
   usable history is under 7 years, and the SEC loader merges a predecessor
   CIK when the ticker map points at a sparse successor.
+  General rules now in the engine, still flag-off in the repo: g1 is capped
+  at TTM revenue growth + 3pp when that TTM growth (last 4 quarters over the
+  prior 4, or latest annual YoY if 8 clean quarters are missing) is at least
+  3pp under the 3–5y figure (`g1_deceleration_capped`; the temporary-slump
+  guard is not overridden);
+  fed funds is the FRED target range (`DFEDTARL`/`DFEDTARU`) plus `EFFR`
+  (fallback `DFF`), and a live cache refreshes after an FOMC statement;
+  the Research Manager prompt includes the v2 rating and verified facts
+  when a v2 result is on the run; Tier 2 promotes DCF Buys, Accumulates,
+  and Holds within 5pp of `Policy.accumulate_mos`, and puts non-DCF names
+  on a `Non-DCF` tab with the old ranking. The weekly runner is
+  `scripts/run_weekly_screen.sh`.

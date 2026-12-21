@@ -56,6 +56,9 @@ _DATE_IN_TEXT = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 PROMOTION_TOP_N = "top_n_sector"
 PROMOTION_MATERIALITY = "materiality_change"
 PROMOTION_CATALYST = "upcoming_catalyst"
+PROMOTION_V2_GATE = "valuation_v2_gate"
+DCF_V2_TAB = "DCF v2"
+NON_DCF_TAB = "Non-DCF"
 
 
 def tier2_top_n(config: dict | None = None) -> int:
@@ -123,6 +126,59 @@ def flash_model_name(config: dict | None = None) -> str:
     return str(config.get("quick_think_llm") or "deepseek/deepseek-v4.1-flash-1214")
 
 
+def v2_payload(row: ScreenRow) -> dict | None:
+    """Valuation v2 result stored on a screen row, if the flag produced one."""
+    extra = row.extra or {}
+    direct = extra.get("valuation_v2")
+    if isinstance(direct, dict) and direct.get("status"):
+        return direct
+    valuation = extra.get("valuation")
+    if isinstance(valuation, dict):
+        outputs = valuation.get("outputs") if isinstance(valuation.get("outputs"), dict) else {}
+        nested = outputs.get("valuation_v2")
+        if isinstance(nested, dict) and nested.get("status"):
+            return nested
+    return None
+
+
+def v2_gate_active(rows: Iterable[ScreenRow]) -> bool:
+    """The rating gate turns on only when a passer actually carries a v2 result.
+
+    With ``TRADINGAGENTS_VALUATION_V2`` unset, rows have no v2 payload and
+    Tier 2 keeps the legacy per-tab ranking.
+    """
+    return any(v2_payload(row) is not None for row in rows if row.outcome == "pass")
+
+
+def _row_framework(row: ScreenRow) -> str:
+    extra = row.extra or {}
+    framework = str(extra.get("valuation_framework") or "")
+    if framework:
+        return framework
+    valuation = extra.get("valuation")
+    if isinstance(valuation, dict):
+        return str(valuation.get("framework") or "")
+    return ""
+
+
+def is_non_dcf_row(row: ScreenRow) -> bool:
+    """Banks, insurers, rNPV, NAV, REITs, and other names v2 does not rate.
+
+    A DCF name that v2 tried and could not value (``not_valued`` / ``error``)
+    stays on the DCF lane and fails the rating gate. It is not moved onto
+    the legacy tab.
+    """
+    payload = v2_payload(row)
+    if payload is not None and str(payload.get("status")) == "not_eligible":
+        return True
+    framework = _row_framework(row)
+    if not framework:
+        return False
+    from tradingagents.research.valuation_v2 import V2_FRAMEWORKS
+
+    return framework not in V2_FRAMEWORKS
+
+
 def select_tier2(
     passed: list[ScreenRow],
     *,
@@ -136,7 +192,42 @@ def select_tier2(
 
     Missing catalyst dates and missing prior snapshots do not raise.
     A ticker that qualifies more than once appears once, with all tags.
+
+    When any passer carries a Valuation v2 result, DCF names promote only
+    on Buy, Accumulate, or a Hold within 5pp of the Accumulate margin of
+    safety. Those names are reported on the ``DCF v2`` tab. Non-DCF names
+    keep this function's previous per-tab ranking and are reported together
+    on the ``Non-DCF`` tab.
     """
+    if v2_gate_active(passed):
+        return _select_tier2_v2(
+            passed,
+            config=config,
+            prior=prior,
+            catalysts=catalysts,
+            as_of=as_of,
+            top_n=top_n,
+        )
+    return _select_tier2_ranked(
+        passed,
+        config=config,
+        prior=prior,
+        catalysts=catalysts,
+        as_of=as_of,
+        top_n=top_n,
+    )
+
+
+def _select_tier2_ranked(
+    passed: list[ScreenRow],
+    *,
+    config: dict | None = None,
+    prior: dict[str, dict] | None = None,
+    catalysts: list[dict] | None = None,
+    as_of: date | str | None = None,
+    top_n: int | None = None,
+) -> list[dict[str, Any]]:
+    """Legacy promotion: top passers per tab, plus materiality and catalysts."""
     limit = tier2_top_n(config) if top_n is None else max(0, int(top_n))
     block = _pipeline(config)
     window = int(block.get("catalyst_window_days", 30))
@@ -165,6 +256,64 @@ def select_tier2(
             "score": sector_rank_score(row),
             "reasons": list(dict.fromkeys(reasons[ticker])),
         })
+    return promoted
+
+
+def _select_tier2_v2(
+    passed: list[ScreenRow],
+    *,
+    config: dict | None = None,
+    prior: dict[str, dict] | None = None,
+    catalysts: list[dict] | None = None,
+    as_of: date | str | None = None,
+    top_n: int | None = None,
+) -> list[dict[str, Any]]:
+    """DCF names by the v2 rating gate; non-DCF names on the legacy ranking."""
+    from tradingagents.research.valuation_v2 import tier2_v2_qualifies
+
+    dcf_rows: list[ScreenRow] = []
+    non_dcf_rows: list[ScreenRow] = []
+    for row in passed:
+        if row.outcome != "pass":
+            continue
+        if is_non_dcf_row(row):
+            non_dcf_rows.append(row)
+        else:
+            dcf_rows.append(row)
+
+    promoted: list[dict[str, Any]] = []
+    for row in dcf_rows:
+        payload = v2_payload(row) or {}
+        if not tier2_v2_qualifies(payload):
+            continue
+        mos = payload.get("margin_of_safety")
+        promoted.append({
+            "ticker": row.ticker,
+            "tab": DCF_V2_TAB,
+            "lane": "dcf",
+            "universe_tab": universe_tab(row),
+            "sector": row.sector or "industrial",
+            "score": sector_rank_score(row),
+            "reasons": [PROMOTION_V2_GATE],
+            "rating": payload.get("rating"),
+            "margin_of_safety": mos if isinstance(mos, (int, float)) and not isinstance(mos, bool) else None,
+            "valuation_status": payload.get("status"),
+        })
+
+    legacy = _select_tier2_ranked(
+        non_dcf_rows,
+        config=config,
+        prior=prior,
+        catalysts=catalysts,
+        as_of=as_of,
+        top_n=top_n,
+    )
+    for item in legacy:
+        item["universe_tab"] = item.get("tab")
+        item["tab"] = NON_DCF_TAB
+        item["lane"] = "non_dcf"
+    promoted.extend(legacy)
+    promoted.sort(key=lambda item: (str(item.get("lane")), str(item.get("ticker"))))
     return promoted
 
 
