@@ -128,3 +128,95 @@ def test_biotech_cash_runway_uses_cash_and_marketable_securities():
     )
     row = screened.all_rows()[0]
     assert "missing cash_runway" not in row.reasons
+
+
+def _facts_with_years(years, *, tag_pad=0):
+    def series(value):
+        return {
+            "units": {
+                "USD": [
+                    {
+                        "end": f"{year}-12-31",
+                        "start": f"{year}-01-01",
+                        "val": value,
+                        "form": "10-K",
+                        "fp": "FY",
+                        "fy": year,
+                        "filed": f"{year + 1}-02-15",
+                    }
+                    for year in years
+                ]
+            }
+        }
+
+    gaap = {
+        "Revenues": series(1000.0),
+        "NetCashProvidedByUsedInOperatingActivities": series(100.0),
+        "PaymentsToAcquirePropertyPlantAndEquipment": series(20.0),
+        "Assets": {
+            "units": {
+                "USD": [
+                    {
+                        "end": f"{year}-12-31",
+                        "val": 500.0,
+                        "form": "10-K",
+                        "fp": "FY",
+                        "fy": year,
+                    }
+                    for year in years
+                ]
+            }
+        },
+    }
+    for i in range(tag_pad):
+        gaap[f"PadTag{i}"] = series(1.0)
+    return {"cik": "1", "entityName": "Successor", "facts": {"us-gaap": gaap}}
+
+
+@pytest.mark.unit
+def test_sparse_successor_cik_merges_predecessor_history(monkeypatch):
+    from tradingagents.dataflows import sec_companyfacts as sec
+
+    successor = _facts_with_years([2026], tag_pad=5)
+    successor["cik"] = "2115436"
+    predecessor = _facts_with_years(list(range(2016, 2026)), tag_pad=160)
+    predecessor["cik"] = "34088"
+    predecessor["entityName"] = "Predecessor Operating Corp"
+
+    monkeypatch.setattr(sec, "_resolve_cik", lambda ticker: "0002115436")
+    monkeypatch.setattr(
+        sec,
+        "_fetch_companyfacts_cik",
+        lambda cik: successor if str(cik).zfill(10) == "0002115436" else predecessor,
+    )
+    monkeypatch.setattr(
+        sec,
+        "find_predecessor_cik",
+        lambda cik, name, search_hits=None: "0000034088",
+    )
+    monkeypatch.setattr(
+        "tradingagents.dataflows.sec_edgar._get_submissions",
+        lambda cik: {"name": "Example Holdings Corp"},
+    )
+    merged = sec.fetch_companyfacts("SUCC")
+    years = sec.annual_history_years(merged)
+    assert "2016" in years and "2025" in years and "2026" in years
+    assert merged["predecessor_cik"] in {"34088", "0000034088"}
+    parsed = parse_companyfacts(merged, as_of="2026-12-21")
+    assert parsed["revenue"] == pytest.approx(1000.0)
+    assert parsed["period_ends"]["revenue"] >= "2025-12-31"
+
+
+@pytest.mark.unit
+def test_predecessor_name_match_drops_holdings_and_splits_camel_case():
+    from tradingagents.dataflows.sec_companyfacts import find_predecessor_cik
+
+    found = find_predecessor_cik(
+        "0002115436",
+        "ExampleMobil Holdings Corp",
+        search_hits=[
+            ("0002115436", "ExampleMobil Holdings Corp"),
+            ("0000034088", "EXAMPLE MOBIL CORP"),
+        ],
+    )
+    assert found == "0000034088"

@@ -202,3 +202,6 @@ Circuit breaker on repeated failures.
   deposit/lending balance sheets stay `not_eligible`; memory, storage,
   refiners, and oil services use through-cycle; share-count, split, and
   non-USD listing units are checked before a per-share value is written.
+  The live `run_group_valuation` hook stamps cluster, refuses a DCF when
+  usable history is under 7 years, and the SEC loader merges a predecessor
+  CIK when the ticker map points at a sparse successor.

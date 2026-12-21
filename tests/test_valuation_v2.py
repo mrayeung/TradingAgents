@@ -217,7 +217,7 @@ def _payload():
             }
         }
 
-    years = range(2020, 2026)
+    years = range(2019, 2026)
     return {
         "facts": {
             "us-gaap": {
@@ -233,7 +233,7 @@ def _payload():
 
 def test_history_and_fcff_from_companyfacts():
     hist = v2.history_from_companyfacts(_payload())
-    assert sorted(hist["revenue"]) == [str(y) for y in range(2020, 2026)]
+    assert sorted(hist["revenue"]) == [str(y) for y in range(2019, 2026)]
     fcff = v2.fcff_by_year(hist, 0.21)
     assert fcff["2020"] == pytest.approx(150 + 10 * 0.79 - 30 - 10)
 
@@ -1650,6 +1650,166 @@ def test_jpy_history_converts_to_usd_listing_currency():
     # is allowed when the record has no rate. The unconvertible XXX case stays
     # not valued.
     assert via_fallback.get("currency") == "JPY"
+
+
+def _cycle_payload(years=range(2018, 2026), peak_last=False):
+    from tradingagents.dataflows import sec_companyfacts as sec
+
+    def fact(vals):
+        return {
+            "units": {
+                "USD": [
+                    {
+                        "start": f"{y}-01-01",
+                        "end": f"{y}-12-31",
+                        "val": v,
+                        "form": "10-K",
+                        "fp": "FY",
+                        "fy": y,
+                        "filed": f"{y + 1}-02-15",
+                    }
+                    for y, v in vals.items()
+                ]
+            }
+        }
+
+    revenue = {}
+    ocf = {}
+    for i, year in enumerate(years):
+        revenue[year] = 1000.0 + 20.0 * i
+        # Last year is a peak so mid-cycle FCFF differs from the latest year.
+        ocf[year] = 400.0 if peak_last and year == max(years) else 120.0
+    return {
+        "facts": {
+            "us-gaap": {
+                sec._REVENUE[0]: fact(revenue),
+                sec._OCF[0]: fact(ocf),
+                sec._CAPEX[0]: fact(dict.fromkeys(years, 20.0)),
+                sec._SBC[0]: fact(dict.fromkeys(years, 5.0)),
+                "InterestPaidNet": fact(dict.fromkeys(years, 4.0)),
+            }
+        }
+    }
+
+
+def _hook_record(ticker, cluster, group):
+    return {
+        "ticker": ticker,
+        "cluster": cluster,
+        "kpi_group": group,
+        "valuation_model": "Baseline DCF",
+        "prior_close": 50.0,
+        "shares_outstanding": 100.0,
+        "cash": 0.0,
+        "total_debt": 0.0,
+        "roic": 0.12,
+        "sbc_adjusted_fcf": 80.0,
+    }
+
+
+def test_live_hook_through_cycle_changes_memory_refiners_and_oil_services(monkeypatch):
+    monkeypatch.setenv(v2.FLAG_ENV, "all")
+    monkeypatch.setenv(v2.RF_ENV, "0.045")
+    import tradingagents.dataflows.sec_companyfacts as sec
+    import tradingagents.dataflows.share_basis as sb
+
+    monkeypatch.setattr(sec, "fetch_companyfacts", lambda ticker: _cycle_payload(peak_last=True))
+    monkeypatch.setattr(sb, "fetch_split_history", lambda ticker: [])
+    monkeypatch.setattr(
+        v2,
+        "resolve_beta",
+        lambda ticker, stock_closes=None, market_closes=None: {
+            "beta": 1.0,
+            "beta_raw": None,
+            "beta_blume": None,
+            "beta_basis": "fallback 1.0: missing 5y monthly history vs SPY",
+        },
+    )
+    monkeypatch.setattr(v2, "resolve_year_end_prices", lambda *a, **k: {})
+
+    cases = (
+        ("SNDK", "Memory", "semis", "DCF on normalized (mid-cycle) FCF"),
+        ("WDC", "Storage", "semis", "DCF on normalized (mid-cycle) FCF"),
+        ("MPC", "Refiners", "refiners", "Through-cycle FCF"),
+        ("SLB", "Energy equipment", "oilfield_services", "Baseline DCF on through-cycle FCF"),
+    )
+    for ticker, cluster, group, model in cases:
+        record = _hook_record(ticker, cluster, group)
+        record["valuation_model"] = model
+        # Live screen path: attach_sector_kpis stamps cluster, then run_group_valuation.
+        from tradingagents.research.sector_kpis import attach_sector_kpis
+
+        attached = attach_sector_kpis(
+            {k: v for k, v in record.items() if k not in {"cluster", "kpi_group", "valuation_model"}},
+            ticker=ticker,
+            cluster=cluster,
+            tab="Technology" if cluster in {"Memory", "Storage"} else "Energy",
+            basket="1",
+        )
+        v2out = attached["valuation"]["outputs"]["valuation_v2"]
+        assert attached["cluster"] == cluster
+        assert v2out["status"] == "valued", (ticker, v2out)
+        assert v2out["fade_path"] == "through-cycle", ticker
+        assert "mid-cycle" in str(v2out.get("fcff0_basis") or "")
+        standard = run_group_valuation(
+            {
+                **_hook_record("COST", "Discount retail", "retail"),
+                "valuation_model": "Baseline DCF",
+            }
+        )["outputs"]["valuation_v2"]
+        assert standard["fade_path"] == "standard"
+        assert standard["fair_value_base"] != pytest.approx(v2out["fair_value_base"])
+
+
+def test_live_hook_short_history_is_not_valued(monkeypatch):
+    monkeypatch.setenv(v2.FLAG_ENV, "all")
+    monkeypatch.setenv(v2.RF_ENV, "0.045")
+    import tradingagents.dataflows.sec_companyfacts as sec
+    import tradingagents.dataflows.share_basis as sb
+
+    monkeypatch.setattr(sb, "fetch_split_history", lambda ticker: [])
+    monkeypatch.setattr(
+        v2,
+        "resolve_beta",
+        lambda *a, **k: {"beta": 1.0, "beta_raw": None, "beta_basis": "fallback"},
+    )
+    monkeypatch.setattr(v2, "resolve_year_end_prices", lambda *a, **k: {})
+
+    monkeypatch.setattr(sec, "fetch_companyfacts", lambda ticker: _cycle_payload(years=range(2020, 2026)))
+    short = run_group_valuation(_hook_record("NEW", "Memory", "semis"))
+    short_v2 = short["outputs"]["valuation_v2"]
+    assert short_v2["status"] == "not_valued"
+    assert "under 7 years" in short_v2["reason"]
+    assert "short_history" in short_v2["flags"]
+
+    monkeypatch.setattr(sec, "fetch_companyfacts", lambda ticker: _cycle_payload(years=range(2019, 2026)))
+    full = run_group_valuation(_hook_record("OLD", "Restaurants", "restaurants"))
+    assert full["outputs"]["valuation_v2"]["status"] == "valued"
+
+    # Post-spin revenue break: long tag history, but only four usable years.
+    spun = _cycle_payload(years=range(2016, 2026))
+    revenue = spun["facts"]["us-gaap"]
+    from tradingagents.dataflows import sec_companyfacts as secmod
+
+    rows = revenue[secmod._REVENUE[0]]["units"]["USD"]
+    for row in rows:
+        if row["fy"] >= 2022:
+            row["val"] = 300.0
+    monkeypatch.setattr(sec, "fetch_companyfacts", lambda ticker: spun)
+    wdc = run_group_valuation(_hook_record("WDC", "Storage", "semis"))
+    assert wdc["outputs"]["valuation_v2"]["status"] == "not_valued"
+    assert wdc["outputs"]["valuation_v2"]["usable_history_years"] < 7
+
+
+def test_listing_shares_prefer_split_adjusted_provider_count():
+    # Pre-split cover count vs post-split price-source count (8-for-1).
+    record = {
+        "prior_close": 90.0,
+        "shares_outstanding": 142_289_365.0,
+        "provider_shares": 1_138_314_920.0,
+        "provider_market_cap": 90.0 * 1_138_314_920.0,
+    }
+    assert v2._listing_shares(record) == pytest.approx(1_138_314_920.0)
 
 
 def test_million_share_counts_and_split_basis_stay_aligned():

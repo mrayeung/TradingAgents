@@ -95,6 +95,15 @@ THROUGH_CYCLE_CLUSTERS = frozenset(
         "energy equipment",
     }
 )
+# KPI groups that are cyclical even when the cluster label is missing on the
+# live screen record. Semis stay on the framework/cluster rule so a future
+# structural-growth split is not forced through-cycle by group alone.
+THROUGH_CYCLE_GROUPS = frozenset({"refiners", "oilfield_services"})
+MIN_VALUATION_YEARS = 7
+# A spin or restructuring that cuts revenue and does not recover is a new
+# usable-history start. A one-year cyclical dip that recovers is not.
+STRUCTURAL_REVENUE_DROP = 0.55
+STRUCTURAL_REVENUE_RECOVERY = 0.70
 # Long-run window for the slump guard: the longest available from 10 down to
 # 7 years (SEC companyfacts history is often one year short of a full 10).
 LONG_WINDOW_YEARS = (10, 9, 8, 7)
@@ -303,7 +312,33 @@ def uses_through_cycle(
 ) -> bool:
     if is_ltl_trucking(ticker, cluster) or is_through_cycle_cluster(ticker, cluster, group):
         return True
+    if (group or "") in THROUGH_CYCLE_GROUPS:
+        return True
     return framework in THROUGH_CYCLE and group not in STANDARD_FADE_GROUPS
+
+
+def usable_history_years(revenue: dict[str, float], fcff: dict[str, float]) -> list[str]:
+    """Fiscal years that can support a DCF, after a spin or short listing.
+
+    Years are the intersection of revenue and FCFF. After the latest
+    structural revenue break that does not recover, only the post-break
+    years count.
+    """
+    years = sorted(set(revenue) & set(fcff))
+    if len(years) < 2:
+        return years
+    break_year = None
+    for index in range(1, len(years)):
+        prev = float(revenue[years[index - 1]])
+        cur = float(revenue[years[index]])
+        if prev <= 0 or cur / prev > (1.0 - STRUCTURAL_REVENUE_DROP):
+            continue
+        later = [float(revenue[year]) for year in years[index:]]
+        if later and max(later) < STRUCTURAL_REVENUE_RECOVERY * prev:
+            break_year = years[index]
+    if break_year:
+        years = [year for year in years if year >= break_year]
+    return years
 
 
 # ── inputs ───────────────────────────────────────────────────────────────────
@@ -2024,7 +2059,7 @@ def _listing_shares(record: dict[str, Any]) -> float | None:
         return implied
     if implied not in (None, 0):
         shares = scale_share_count(shares, implied) or shares
-        if share_counts_disagree(shares, implied):
+        if share_counts_disagree(shares, implied) or abs(shares - implied) / implied > 0.25:
             return implied
     return shares
 
@@ -2203,6 +2238,17 @@ def run_for_record(record: dict[str, Any], framework: str, group: str) -> dict[s
         if inp is None:
             reason = str(record.get("_v2_fx_reason") or "price or shares missing")
             return {"status": "not_valued", "reason": reason}
+        usable = usable_history_years(inp.revenue, inp.fcff)
+        if len(usable) < MIN_VALUATION_YEARS:
+            return {
+                "status": "not_valued",
+                "reason": (
+                    f"usable annual history {len(usable)}y is under "
+                    f"{MIN_VALUATION_YEARS} years"
+                ),
+                "flags": ["short_history"],
+                "usable_history_years": len(usable),
+            }
         measured = resolve_beta(str(ticker))
         inp.beta = float(measured["beta"])
         inp.beta_raw = measured.get("beta_raw")
@@ -2211,7 +2257,7 @@ def run_for_record(record: dict[str, Any], framework: str, group: str) -> dict[s
         inp.year_end_prices = resolve_year_end_prices(
             str(ticker), inp.period_ends, years
         )
-        cluster = str(record.get("cluster") or inp.cluster or "")
+        cluster = str(record.get("cluster") or inp.cluster or cluster or "")
         return value(inp, framework, group=group, cluster=cluster)
     except Exception as exc:  # never break v1 over the pilot
         return {"status": "error", "reason": f"{type(exc).__name__}: {exc}"}

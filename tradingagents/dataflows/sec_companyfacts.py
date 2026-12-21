@@ -10,6 +10,7 @@ not know) is reported as ``no fundamentals source``.
 from __future__ import annotations
 
 import calendar
+import re
 from collections import Counter
 from datetime import date
 from typing import Any
@@ -2747,8 +2748,172 @@ def _year_map_local(points: list[tuple[str, float]]) -> dict[str, float]:
     return {end[:4]: float(value) for end, value in points}
 
 
+def _fetch_companyfacts_cik(cik: str) -> dict:
+    padded = str(cik).zfill(10)
+    url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{padded}.json"
+    try:
+        body = _get(url).json()
+    except SECEdgarUnavailableError as exc:
+        if "404" in str(exc):
+            raise SECEdgarUnavailableError(NO_FUNDAMENTALS_REASON) from exc
+        raise
+    if not isinstance(body, dict):
+        raise SECEdgarUnavailableError(NO_FUNDAMENTALS_REASON)
+    return body
+
+
+def annual_history_years(payload: dict | None) -> list[str]:
+    """Distinct fiscal years with an annual revenue, operating cash flow, or asset print."""
+    gaap = _gaap(payload or {})
+    if not gaap:
+        return []
+    money = _money_unit(gaap)
+    years: set[str] = set()
+    for tags, flow in ((_REVENUE, True), (_OCF, True), (_ASSETS, False)):
+        for end, _value in _merged_annual_points(gaap, tags, unit=money, flow=flow):
+            years.add(end[:4])
+    return sorted(years)
+
+
+def companyfacts_are_sparse(payload: dict | None) -> bool:
+    """True when a successor CIK has too little annual history to screen."""
+    gaap = _gaap(payload or {})
+    years = annual_history_years(payload)
+    return (not gaap) or len(gaap) < 150 or len(years) < 3
+
+
+def merge_companyfacts(successor: dict, predecessor: dict) -> dict:
+    """Predecessor history plus any newer successor facts, tag by tag."""
+    merged = {
+        "cik": successor.get("cik") or predecessor.get("cik"),
+        "entityName": successor.get("entityName") or predecessor.get("entityName"),
+        "facts": {},
+        "predecessor_cik": str(predecessor.get("cik") or ""),
+        "successor_cik": str(successor.get("cik") or ""),
+    }
+    succ_facts = successor.get("facts") if isinstance(successor.get("facts"), dict) else {}
+    pred_facts = predecessor.get("facts") if isinstance(predecessor.get("facts"), dict) else {}
+    taxonomies = set(succ_facts) | set(pred_facts)
+    for taxonomy in taxonomies:
+        succ_tax = succ_facts.get(taxonomy) if isinstance(succ_facts.get(taxonomy), dict) else {}
+        pred_tax = pred_facts.get(taxonomy) if isinstance(pred_facts.get(taxonomy), dict) else {}
+        out_tax: dict = {}
+        for tag in set(succ_tax) | set(pred_tax):
+            succ_node = succ_tax.get(tag) if isinstance(succ_tax.get(tag), dict) else {}
+            pred_node = pred_tax.get(tag) if isinstance(pred_tax.get(tag), dict) else {}
+            succ_units = succ_node.get("units") if isinstance(succ_node.get("units"), dict) else {}
+            pred_units = pred_node.get("units") if isinstance(pred_node.get("units"), dict) else {}
+            units: dict = {}
+            for unit in set(succ_units) | set(pred_units):
+                rows = []
+                for source in (pred_units.get(unit) or [], succ_units.get(unit) or []):
+                    if isinstance(source, list):
+                        rows.extend(row for row in source if isinstance(row, dict))
+                units[unit] = rows
+            node = dict(pred_node or succ_node)
+            node["units"] = units
+            out_tax[tag] = node
+        merged["facts"][taxonomy] = out_tax
+    return merged
+
+
+_HOLDING_NAME_WORDS = {
+    "holdings",
+    "holding",
+    "group",
+    "corp",
+    "corporation",
+    "inc",
+    "incorporated",
+    "company",
+    "co",
+    "ltd",
+    "plc",
+    "the",
+    "lp",
+}
+
+
+def _company_name_key(name: str) -> str:
+    spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(name or ""))
+    tokens = re.findall(r"[a-z0-9]+", spaced.casefold())
+    kept = [token for token in tokens if token not in _HOLDING_NAME_WORDS]
+    return "".join(kept)
+
+
+def _search_company_ciks(query: str) -> list[tuple[str, str]]:
+    """SEC company-search hits as ``(cik, title)``. Empty on any failure."""
+    text = " ".join(str(query or "").split())
+    if not text:
+        return []
+    from urllib.parse import quote
+
+    url = (
+        "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&company="
+        f"{quote(text)}&type=10-K&dateb=&owner=exclude&count=20&output=atom"
+    )
+    try:
+        raw = _get(url).text
+    except Exception:
+        return []
+    hits: list[tuple[str, str]] = []
+    cik_match = re.search(r"<cik>(\d+)</cik>", raw, flags=re.IGNORECASE)
+    name_match = re.search(r"<conformed-name>([^<]+)</conformed-name>", raw, flags=re.IGNORECASE)
+    if cik_match:
+        hits.append((cik_match.group(1).zfill(10), name_match.group(1) if name_match else ""))
+        return hits
+    for cik, title in re.findall(
+        r"CIK=(\d+).*?<title[^>]*>([^<]+)</title>",
+        raw,
+        flags=re.IGNORECASE | re.DOTALL,
+    ):
+        hits.append((str(cik).zfill(10), title))
+    return hits
+
+
+def find_predecessor_cik(
+    successor_cik: str,
+    successor_name: str,
+    *,
+    search_hits: list[tuple[str, str]] | None = None,
+) -> str | None:
+    """Predecessor CIK whose name matches the successor after dropping Holdings."""
+    succ = str(successor_cik).zfill(10)
+    key = _company_name_key(successor_name)
+    if not key:
+        return None
+    spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", successor_name or "")
+    queries = [successor_name, spaced, " ".join(
+        token for token in re.findall(r"[A-Za-z0-9]+", spaced) if token.casefold() not in _HOLDING_NAME_WORDS
+    )]
+    hits = list(search_hits) if search_hits is not None else []
+    if search_hits is None:
+        seen_q = set()
+        for query in queries:
+            folded = query.casefold().strip()
+            if not folded or folded in seen_q:
+                continue
+            seen_q.add(folded)
+            hits.extend(_search_company_ciks(query))
+    candidates: list[str] = []
+    for cik, title in hits:
+        padded = str(cik).zfill(10)
+        if padded == succ:
+            continue
+        title_key = _company_name_key(title) if title else ""
+        if title_key and title_key != key and key not in title_key and title_key not in key:
+            continue
+        if padded not in candidates:
+            candidates.append(padded)
+    return candidates[0] if candidates else None
+
+
 def fetch_companyfacts(ticker: str) -> dict:
-    """GET companyfacts for one SEC ticker. Raises when the filer is absent."""
+    """GET companyfacts for one SEC ticker. Raises when the filer is absent.
+
+    When the ticker map points at a sparse successor CIK after a holding-
+    company reorganization, predecessor facts are merged in.
+    """
     symbol = sec_lookup_symbol(ticker)
     if symbol is None:
         raise SECEdgarUnavailableError(NO_FUNDAMENTALS_REASON)
@@ -2758,13 +2923,25 @@ def fetch_companyfacts(ticker: str) -> dict:
         if "not found in SEC EDGAR" in str(exc):
             raise SECEdgarUnavailableError(NO_FUNDAMENTALS_REASON) from exc
         raise
-    url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
-    try:
-        body = _get(url).json()
-    except SECEdgarUnavailableError as exc:
-        if "404" in str(exc):
-            raise SECEdgarUnavailableError(NO_FUNDAMENTALS_REASON) from exc
-        raise
-    if not isinstance(body, dict) or not _gaap(body):
+    body = _fetch_companyfacts_cik(cik)
+    if not _gaap(body):
         raise SECEdgarUnavailableError(NO_FUNDAMENTALS_REASON)
-    return body
+    if not companyfacts_are_sparse(body):
+        return body
+    try:
+        from tradingagents.dataflows.sec_edgar import _get_submissions
+
+        submissions = _get_submissions(cik)
+        name = str(submissions.get("name") or body.get("entityName") or "")
+    except Exception:
+        name = str(body.get("entityName") or "")
+    predecessor = find_predecessor_cik(cik, name)
+    if not predecessor:
+        return body
+    try:
+        older = _fetch_companyfacts_cik(predecessor)
+    except Exception:
+        return body
+    if len(annual_history_years(older)) <= len(annual_history_years(body)):
+        return body
+    return merge_companyfacts(body, older)

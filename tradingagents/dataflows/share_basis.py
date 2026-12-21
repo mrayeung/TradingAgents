@@ -111,7 +111,7 @@ def adjust_share_count(value: float | None, filed: Any, period_end: Any, splits:
 
 _SHARE_SCALES = (1.0, 1_000.0, 1_000_000.0, 1_000_000_000.0)
 _SHARE_SCALE_TOLERANCE = 0.35
-_SHARE_DISAGREE_RATIO = 10.0
+_SHARE_DISAGREE_RATIO = 1.5
 
 
 def scale_share_count(value: float | None, reference: float | None) -> float | None:
@@ -143,7 +143,7 @@ def scale_share_count(value: float | None, reference: float | None) -> float | N
 
 
 def share_counts_disagree(left: float | None, right: float | None) -> bool:
-    """True when two share counts differ by more than 10x."""
+    """True when two share counts differ by more than 1.5x."""
     if left in (None, 0) or right in (None, 0):
         return False
     ratio = abs(float(left)) / abs(float(right))
