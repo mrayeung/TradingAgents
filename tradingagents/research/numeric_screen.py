@@ -293,6 +293,7 @@ def _normalize_sector(sector: str | None) -> str | None:
 
 ROYALTY_MIN_FCF_MARGIN = 0.40
 ROYALTY_MAX_NET_DEBT_TO_EBITDA = 2.0
+ROYALTY_MIN_ROIC = 0.06
 # Parser fields used only by royalty clusters. Other names drop them so a
 # non-royalty row stays the industrial record.
 _ROYALTY_PARSE_KEYS = (
@@ -325,11 +326,10 @@ def _royalty_fcf_margin(metrics: dict[str, Any]) -> float | None:
 
 
 def _royalty_reasons(metrics: dict[str, Any]) -> list[str]:
-    """Royalty and streaming names: 3-year FCF margin and 2.0x net debt.
+    """Royalty and streaming names: 3-year FCF margin. ROIC is gated separately.
 
-    No ROIC gate and no FCF-conversion penalty. Without revenue the margin
-    cannot be formed, so the positive-FCF check stays in place and this list
-    is empty.
+    No FCF-conversion penalty. Without revenue the margin cannot be formed,
+    so the positive-FCF check stays in place and this list is empty.
     """
     margin = _royalty_fcf_margin(metrics)
     if margin is None and _metric(metrics, "revenue") is None:
@@ -359,8 +359,8 @@ def _drop_royalty_parse_fields(raw: dict[str, Any]) -> dict[str, Any]:
 def _fill_unreported_royalty_capex(raw: dict[str, Any]) -> dict[str, Any]:
     """A royalty filer with no PP&E tag has no sustaining plant spend to subtract.
 
-    Mineral, royalty, real-estate, and intangible acquisitions are in the
-    three-year royalty capex, not in this latest-year fill.
+    Mineral, royalty, real-estate, and intangible acquisitions are excluded
+    from royalty capex. This latest-year fill only covers missing PP&E.
     """
     if not _is_royalty(raw) or _metric(raw, "sbc_adjusted_fcf") is not None:
         return raw
@@ -466,7 +466,16 @@ def _evaluate(
                 f"fcf_conversion {conversion:.4f} below min {floor:.4f}"
             )
 
-    if not royalty and not skipped("roic"):
+    if royalty and not skipped("roic"):
+        roic = _metric(metrics, "roic")
+        floor = ROYALTY_MIN_ROIC
+        if roic is None:
+            reason = _missing("roic", catalyst, catalyst_skip | always_skip)
+            if reason:
+                reasons.append(reason)
+        elif roic < floor:
+            reasons.append(f"roic {roic:.4f} is below min {floor:.4f}")
+    elif not royalty and not skipped("roic"):
         roic = _metric(metrics, "roic")
         floor = float(cuts["min_roic"])
         if roic is None:
@@ -951,7 +960,7 @@ def run_numeric_screen(
                 required.append("sbc_adjusted_fcf_margin")
             if raw.get("royalty"):
                 required = [
-                    name for name in required if name not in {"roic", "fcf_conversion"}
+                    name for name in required if name != "fcf_conversion"
                 ]
                 margin = _royalty_fcf_margin(raw)
                 if _metric(raw, "revenue") is not None or margin is not None:

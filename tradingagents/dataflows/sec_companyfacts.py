@@ -37,11 +37,13 @@ _CAPEX = (
 # Used only for fiscal years after every tag above has stopped. Texas Pacific
 # Land's PP&E capex tag ends in FY2022; land purchases continue.
 _CAPEX_LATER = ("PaymentsToAcquireRealEstate",)
-# Royalty and streaming clusters add these cash outflows to PP&E capex.
-# They are separate investing lines, summed with PP&E, not substitutes for it.
-# Real estate is not added again in a year where it already replaced PP&E.
-# Royal Gold files stream and royalty purchases as PaymentsToAcquireMineralRights.
-# Texas Pacific Land files PaymentsToAcquireRoyaltyInterestsInMiningProperties,
+# Royalty and streaming clusters record these cash outflows on the capex
+# schedule for audit, but they are acquisitions, not sustaining capex, so
+# they are excluded from the 3-year royalty FCF margin.
+# Real estate stays in ordinary capex only in a year where it already
+# replaced PP&E. Royal Gold files stream and royalty purchases as
+# PaymentsToAcquireMineralRights. Texas Pacific Land files
+# PaymentsToAcquireRoyaltyInterestsInMiningProperties,
 # PaymentsToAcquireRealEstate, and PaymentsToAcquireIntangibleAssets.
 # Business combinations and equity-method investments are not this capex.
 _ROYALTY_ACQUISITION_CAPEX = (
@@ -783,10 +785,11 @@ def build_royalty_fcf_margin(
     A year with zero revenue is left out.
 
     Capex for a year is the screen's ordinary capex (PP&E, or real estate in
-    a year after PP&E has stopped) plus acquisitions of mineral rights,
-    royalty interests, intangible assets, and real estate that is not already
-    inside that ordinary capex. Missing PP&E is zero. The reported average
-    capex is the arithmetic mean of those annual totals over the same years.
+    a year after PP&E has stopped). Acquisitions of mineral rights, royalty
+    interests, intangible assets, and real estate that is not already inside
+    that ordinary capex are recorded on the schedule and excluded from the
+    FCF ratio. Missing PP&E is zero. The reported average capex is the
+    arithmetic mean of those annual ordinary-capex totals over the same years.
     """
     aligned = [
         year
@@ -817,7 +820,9 @@ def build_royalty_fcf_margin(
             if tag == "PaymentsToAcquireRealEstate" and year in successor_years:
                 continue
             added += amount
-        total_capex = standard + added
+        # Acquisitions stay on the schedule for audit and are excluded from
+        # royalty capex / FCF. Ordinary capex is PP&E, or successor real estate.
+        total_capex = standard
         fcf = ocf - total_capex - abs(sbc)
         fcf_sum += fcf
         revenue_sum += revenue

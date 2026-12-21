@@ -7,10 +7,12 @@ Tier 2 names the passers promoted to the full multi-agent pipeline.
 
 from __future__ import annotations
 
+import calendar
 import json
 import logging
 import os
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Iterable, Mapping
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -35,6 +37,21 @@ TIER1_RED_FLAGS = (
     "going_concern",
 )
 _TIER1_RED_FLAG_SET = frozenset(TIER1_RED_FLAGS)
+
+# A dividend reset within this window of a spin-off / separation / completed
+# disposal 8-K is not a ``dividend_cut`` drop. Honeywell's 2026-06-29 8-K
+# followed by its August 2026 dividend reset is the motivating case.
+TIER1_DIVIDEND_CUT_SPINOFF_MONTHS = 6
+_SPINOFF_8K_ITEM = "2.01"
+_SPINOFF_8K_WORDS = (
+    "spin-off",
+    "spinoff",
+    "spin off",
+    "separation",
+    "disposal",
+    "disposition",
+)
+_DATE_IN_TEXT = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 
 PROMOTION_TOP_N = "top_n_sector"
 PROMOTION_MATERIALITY = "materiality_change"
@@ -71,6 +88,14 @@ def _parse_day(value: Any) -> date | None:
         return date.fromisoformat(str(value)[:10])
     except ValueError:
         return None
+
+
+def _add_months(day: date, months: int) -> date:
+    month_index = day.month - 1 + months
+    year = day.year + month_index // 12
+    month = month_index % 12 + 1
+    last = calendar.monthrange(year, month)[1]
+    return date(year, month, min(day.day, last))
 
 
 def _bundled_quick_model() -> str | None:
@@ -341,7 +366,194 @@ def _coerce_flash_payload(produced: Any) -> dict[str, Any]:
     return {}
 
 
-def normalize_tier1_triage(produced: Any) -> dict[str, Any]:
+def tier1_triage_prompt(
+    row: ScreenRow,
+    *,
+    evidence: Mapping[str, Any] | None = None,
+    as_of: date | str | None = None,
+) -> str:
+    """Flash instructions for one Tier 1 passer, including the dividend-cut rule."""
+    packet = dict(evidence or {})
+    extra = row.extra or {}
+    for key in (
+        "filings",
+        "eight_ks",
+        "recent_8k",
+        "sec_filings",
+        "dividend_cut_date",
+        "dividend_date",
+    ):
+        if key not in packet and extra.get(key) is not None:
+            packet[key] = extra[key]
+    day = _parse_day(as_of)
+    as_of_text = day.isoformat() if day else "the screen date"
+    evidence_text = json.dumps(packet, default=str, sort_keys=True) if packet else "{}"
+    flags = ", ".join(TIER1_RED_FLAGS)
+    return (
+        f"You are the Tier 1 red-flag filter for {row.ticker}. "
+        f"Today is {as_of_text}. Drop the name only for one of these named "
+        f"red flags: {flags}. Valuation, cyclicality, macro, and mild "
+        "deceleration stay keep.\n"
+        "dividend_cut: drop a genuine dividend cut or suspension. Do not drop "
+        "a dividend reduction that is a reset within "
+        f"{TIER1_DIVIDEND_CUT_SPINOFF_MONTHS} months of a spin-off, separation, "
+        "or completed disposal. Qualifying evidence is an 8-K with Item 2.01 "
+        "(completion of acquisition or disposition of assets) or an 8-K whose "
+        "text announces or completes a spin-off or separation. Example: "
+        "Honeywell's 2026-06-29 8-K followed by its August 2026 dividend reset "
+        "is keep, not dividend_cut. A cut with no such 8-K, or a cut more than "
+        f"{TIER1_DIVIDEND_CUT_SPINOFF_MONTHS} months after that 8-K, is drop.\n"
+        "Return JSON with decision (keep or drop), red_flag_type, reason, "
+        "and dividend_cut_date when a cut is cited.\n"
+        f"Evidence packet: {evidence_text}"
+    )
+
+
+def _item_codes(raw: Any) -> set[str]:
+    if raw is None:
+        return set()
+    if isinstance(raw, str):
+        parts = re.split(r"[,;/]| and ", raw)
+    elif isinstance(raw, Iterable) and not isinstance(raw, (bytes, Mapping)):
+        parts = [str(item) for item in raw]
+    else:
+        parts = [str(raw)]
+    codes = set()
+    for part in parts:
+        text = part.strip().lower().replace("item", "").strip()
+        if text:
+            codes.add(text)
+    return codes
+
+
+def _filing_text(filing: Mapping[str, Any]) -> str:
+    chunks = []
+    for key in ("description", "title", "text", "summary", "headline", "items_text"):
+        value = filing.get(key)
+        if value:
+            chunks.append(str(value))
+    items = filing.get("items")
+    if items:
+        chunks.append(str(items))
+    return " ".join(chunks).casefold()
+
+
+def _is_spinoff_or_disposal_8k(filing: Mapping[str, Any]) -> bool:
+    form = str(filing.get("form") or filing.get("filing_form") or "").strip().upper()
+    if form and form not in {"8-K", "8-K/A"}:
+        return False
+    if not form:
+        # Evidence packets sometimes omit the form and only list 8-K rows.
+        form = "8-K"
+    codes = _item_codes(filing.get("items") or filing.get("item") or filing.get("items_text"))
+    if _SPINOFF_8K_ITEM in codes:
+        return True
+    text = _filing_text(filing)
+    return any(word in text for word in _SPINOFF_8K_WORDS)
+
+
+def _iter_filings(source: Any) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    if isinstance(source, Mapping):
+        nested = (
+            source.get("filings")
+            or source.get("eight_ks")
+            or source.get("recent_8k")
+            or source.get("sec_filings")
+            or source.get("8-K")
+            or source.get("8k")
+        )
+        if nested is not None and nested is not source:
+            rows.extend(_iter_filings(nested))
+        elif source.get("form") or source.get("date") or source.get("filed") or source.get("items"):
+            rows.append(dict(source))
+        return rows
+    if isinstance(source, Iterable) and not isinstance(source, (str, bytes)):
+        for item in source:
+            if isinstance(item, Mapping):
+                rows.append(dict(item))
+            else:
+                rows.extend(_iter_filings(item))
+    return rows
+
+
+def _filing_day(filing: Mapping[str, Any]) -> date | None:
+    return _parse_day(
+        filing.get("date")
+        or filing.get("filed")
+        or filing.get("filing_date")
+        or filing.get("filed_date")
+    )
+
+
+def _dividend_cut_day(
+    payload: Mapping[str, Any],
+    evidence: Mapping[str, Any] | None,
+    as_of: date | str | None,
+) -> date | None:
+    for source in (payload, evidence or {}):
+        for key in ("dividend_cut_date", "dividend_date", "cut_date", "event_date"):
+            parsed = _parse_day(source.get(key))
+            if parsed:
+                return parsed
+    reason = str(payload.get("reason") or "")
+    match = _DATE_IN_TEXT.search(reason)
+    if match:
+        parsed = _parse_day(match.group(1))
+        if parsed:
+            return parsed
+    return _parse_day(as_of)
+
+
+def dividend_cut_excused_by_spinoff(
+    payload: Mapping[str, Any] | None,
+    evidence: Mapping[str, Any] | None = None,
+    *,
+    as_of: date | str | None = None,
+) -> bool:
+    """True when a cited dividend cut falls within 6 months of a qualifying 8-K.
+
+    The post-check runs only when structured 8-K dates (and items or spin-off
+    text) are present. Missing evidence leaves the Flash decision unchanged.
+    """
+    payload = payload or {}
+    packets: list[Any] = [payload]
+    if evidence:
+        packets.append(evidence)
+        nested = evidence.get("evidence") if isinstance(evidence, Mapping) else None
+        if nested:
+            packets.append(nested)
+    if isinstance(payload.get("evidence"), Mapping):
+        packets.append(payload["evidence"])
+    filings: list[dict[str, Any]] = []
+    for packet in packets:
+        filings.extend(_iter_filings(packet))
+    qualifying = [
+        filing
+        for filing in filings
+        if _filing_day(filing) is not None and _is_spinoff_or_disposal_8k(filing)
+    ]
+    if not qualifying:
+        return False
+    cut_day = _dividend_cut_day(payload, evidence if isinstance(evidence, Mapping) else None, as_of)
+    if cut_day is None:
+        return False
+    for filing in qualifying:
+        event_day = _filing_day(filing)
+        if event_day is None:
+            continue
+        window_end = _add_months(event_day, TIER1_DIVIDEND_CUT_SPINOFF_MONTHS)
+        if event_day <= cut_day <= window_end:
+            return True
+    return False
+
+
+def normalize_tier1_triage(
+    produced: Any,
+    *,
+    evidence: Mapping[str, Any] | None = None,
+    as_of: date | str | None = None,
+) -> dict[str, Any]:
     """Force a Flash payload onto ``keep`` / ``drop`` plus a named red flag.
 
     A drop is honoured only when ``red_flag_type`` is one of
@@ -349,6 +561,10 @@ def normalize_tier1_triage(produced: Any) -> dict[str, Any]:
     deceleration, and any other concern stay ``keep``. A missing decision
     (legacy mock memos) is ``keep`` so dry-run and offline tests stay
     deterministic.
+
+    A ``dividend_cut`` drop is reversed when structured 8-K evidence shows a
+    spin-off, separation, or completed disposal within
+    :data:`TIER1_DIVIDEND_CUT_SPINOFF_MONTHS` of the cut.
     """
     payload = _coerce_flash_payload(produced)
     raw_decision = str(payload.get("decision") or payload.get("verdict") or "").strip().casefold()
@@ -362,12 +578,26 @@ def normalize_tier1_triage(produced: Any) -> dict[str, Any]:
         decision = "keep"
         if wants_drop and not named:
             red_flag = None
+    if (
+        decision == "drop"
+        and red_flag == "dividend_cut"
+        and dividend_cut_excused_by_spinoff(payload, evidence, as_of=as_of)
+    ):
+        decision = "keep"
+        red_flag = None
+        note = (
+            "dividend reset within "
+            f"{TIER1_DIVIDEND_CUT_SPINOFF_MONTHS} months of a spin-off, "
+            "separation, or completed disposal 8-K"
+        )
+        reason = f"{reason}; {note}" if reason else note
+        payload["dividend_cut_spinoff_exception"] = True
     payload["decision"] = decision
     payload["reason"] = reason
     payload["red_flag_type"] = red_flag if decision == "drop" else None
     if decision == "drop":
         payload["verdict"] = "drop"
-    elif not payload.get("verdict"):
+    elif payload.get("dividend_cut_spinoff_exception") or not payload.get("verdict"):
         payload["verdict"] = "watch"
     return payload
 
@@ -422,7 +652,11 @@ def run_tiered_research(
         kept = []
         by_ticker = {row.ticker: row for row in screen.passed}
         for row in screen.passed:
-            produced = normalize_tier1_triage(flash_fn(row) or {})
+            produced = normalize_tier1_triage(
+                flash_fn(row) or {},
+                evidence=row.extra or {},
+                as_of=screen.as_of,
+            )
             memo = {
                 **triage_memo(row, model=model),
                 **produced,

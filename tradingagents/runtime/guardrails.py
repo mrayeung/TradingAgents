@@ -18,6 +18,8 @@ logger = logging.getLogger("tradingagents.tools")
 
 MAX_TOOL_CALLS = 10
 NEWS_MAX_TOOL_CALLS = 15
+# Soft target in the News Analyst prompt. The hard cap stays at 15.
+NEWS_TARGET_TOOL_CALLS = 8
 MAX_IDENTICAL_TOOL_CALLS = 3
 VALUATION_TIMEOUT_S = 300
 RESEARCH_MANAGER_TIMEOUT_S = 300
