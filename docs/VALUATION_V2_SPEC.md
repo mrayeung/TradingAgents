@@ -208,11 +208,6 @@ managed care, large pharma, midstream) keep the old within-family ranking on a
 separate tab. Results are written to `~/tradingagents-results/` (screens,
 memos, logs, `summary.json`), never to the repo.
 
-**First full run (2026-12-21, on PR #26/#27 rules):** 179 pass Tier 0, 178
-kept by Tier 1; after the TTM cap, 20 names qualify for Tier 2. Tier 2 agents
-agreed with the code on ZTS, INTU and FDS (Accumulate) and held most others at
-Hold / Low conviction.
-
 **Go/no-go after 1b:** if all 18 names are explainable, turn v2 on for every
 DCF-framework name in the weekly run. (Phase 2 is still the non-DCF engines:
 banks, insurers, REITs, utilities and the sub-sector splits. It is not
