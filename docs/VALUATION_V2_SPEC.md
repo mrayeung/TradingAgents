@@ -50,7 +50,7 @@ The 2026-12-18 research trial gave 0 Buy and showed quality compounders as
   the lower is used (pandemic peaks, inflation-era pricing).
 - Midstream (`dcf_distributable`) stays on v1 until Phase 2 (WMB came out
   at $7 vs $72). 1b-3 does not route midstream back to v2.
-- **Recommended, pending owner sign-off:** the `industrials` group uses the standard fade in v2,
+- **Approved by the owner (2026-12-22):** the `industrials` group uses the standard fade in v2,
   not through-cycle. Pilot: EME −0.4% MoS standard vs −47% through-cycle;
   FIX still Avoid either way. Covers EME, FIX, GGG, VRT, aggregates and
   industrial gases. Through-cycle stays for semis, refiners, oilfield
