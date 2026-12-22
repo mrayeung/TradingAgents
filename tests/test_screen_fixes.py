@@ -127,7 +127,8 @@ def test_deck_operating_lease_is_not_unresolved_debt():
     assert parsed["roic"] is not None
     screened = run_numeric_screen(["DECK"], lambda ticker: parsed, config=_cfg(), as_of="2026-12-18")
     row = screened.all_rows()[0]
-    assert row.outcome == "review"
+    assert parsed["explicit_zero_debt"] is True
+    assert row.outcome == "pass"
     assert row.outcome != "data_gap"
     assert "missing roic" not in row.reasons
     assert "missing total_debt" not in row.reasons

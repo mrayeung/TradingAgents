@@ -36,6 +36,17 @@ _CAPEX = (
     # Successor used after filers stop reporting PaymentsToAcquireProductiveAssets
     # (VZ: the productive-assets tag ends in 2018; this one is current).
     "PaymentsToAcquireOtherProductiveAssets",
+    # Rental fleets and equipment lessors. URI reports fleet purchases here
+    # after PaymentsToAcquireProductiveAssets stopped.
+    "PaymentsToAcquirePropertySubjectToOrAvailableForOperatingLease",
+    "PaymentsToAcquirePropertyAndEquipment",
+)
+# Used only after every cash PP&E tag above has stopped. Software and
+# intangible purchases are the remaining investing capex line (VEEV, APP).
+_CAPEX_SOFTWARE = (
+    "PaymentsForSoftware",
+    "PaymentsToDevelopSoftware",
+    "PaymentsToAcquireIntangibleAssets",
 )
 # Used only for fiscal years after every tag above has stopped. Texas Pacific
 # Land's PP&E capex tag ends in FY2022; land purchases continue.
@@ -69,12 +80,16 @@ _SBC = (
 _OP_INCOME = ("OperatingIncomeLoss",)
 _GROSS_PROFIT = ("GrossProfit",)
 _OPERATING_EXPENSES = ("OperatingExpenses",)
-_COSTS_AND_EXPENSES = ("CostsAndExpenses",)
+_COSTS_AND_EXPENSES = ("CostsAndExpenses", "OperatingCostsAndExpenses")
+_COST_OF_REVENUE = ("CostOfRevenue", "CostOfGoodsAndServicesSold", "CostOfGoodsSold")
 _DA = (
     "DepreciationDepletionAndAmortization",
     "DepreciationAndAmortization",
     # Post-ASC 842 successor. WMT's older D&A tags stop in FY2019.
     "DepreciationAmortizationAndAccretionNet",
+    "DepreciationAmortizationDecommissioningIncomeStatement",
+    "DepreciationAmortizationDecommissioning",
+    "OtherDepreciationAndAmortization",
     "Depreciation",
 )
 _TAX = ("IncomeTaxExpenseBenefit",)
@@ -156,14 +171,16 @@ _DA_PRIMARY = (
     "DepreciationDepletionAndAmortization",
     "DepreciationAndAmortization",
     "DepreciationAmortizationAndAccretionNet",
+    "DepreciationAmortizationDecommissioningIncomeStatement",
+    "DepreciationAmortizationDecommissioning",
 )
 _DA_DEPRECIATION = ("Depreciation",)
 _DA_AMORTIZATION = ("AmortizationOfIntangibleAssets",)
 # Current portion is one concept. Short-term borrowings and finance leases
 # are added beside it. Commercial paper is left out so it is not stacked
 # on top of ShortTermBorrowings.
-_LONG_TERM_NONCURRENT = ("LongTermDebtNoncurrent",)
-_LONG_TERM_CURRENT = ("LongTermDebtCurrent", "DebtCurrent")
+_LONG_TERM_NONCURRENT = ("LongTermDebtNoncurrent", "UnsecuredLongTermDebt", "UnsecuredDebtNoncurrent")
+_LONG_TERM_CURRENT = ("LongTermDebtCurrent", "DebtCurrent", "UnsecuredDebtCurrent")
 _CAPITAL_LEASE_DEBT = ("LongTermDebtAndCapitalLeaseObligations",)
 _CAPITAL_LEASE_DEBT_CURRENT = (
     "LongTermDebtAndCapitalLeaseObligationsCurrent",
@@ -181,7 +198,7 @@ _DEBT_AND_CAPITAL_LEASE = (
     "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
 )
 _DEBT_INSTRUMENT_CARRYING = ("DebtInstrumentCarryingAmount",)
-_SHORT_TERM = ("ShortTermBorrowings", "OtherShortTermBorrowings")
+_SHORT_TERM = ("ShortTermBorrowings", "OtherShortTermBorrowings", "LineOfCredit")
 _CONVERTIBLE_NONCURRENT = (
     "ConvertibleLongTermNotesPayable",
     "ConvertibleNotesPayable",
@@ -198,7 +215,10 @@ _NOTES_PAYABLE = ("NotesPayable",)
 _BANK_NOTES = ("NotesPayableToBank", "ShortTermBankLoansAndNotesPayable")
 # Alnylam-style royalty monetization. It is a financing liability, added
 # beside convertibles rather than treated as operating debt.
-_ROYALTY_FINANCING = ("LiabilityRelatedToSaleOfFutureRoyalties",)
+_ROYALTY_FINANCING = (
+    "LiabilityRelatedToSaleOfFutureRoyalties",
+    "RoyaltyAndDevelopmentFundingLiabilityNoncurrent",
+)
 _FINANCE_LEASE = ("FinanceLeaseLiability",)
 _FINANCE_LEASE_NONCURRENT = ("FinanceLeaseLiabilityNoncurrent",)
 _FINANCE_LEASE_CURRENT = ("FinanceLeaseLiabilityCurrent",)
@@ -212,11 +232,20 @@ _OPERATING_LEASE_CURRENT = ("OperatingLeaseLiabilityCurrent",)
 _INTEREST_EXPENSE = (
     "InterestExpense",
     "InterestExpenseDebt",
+    "InterestAndDebtExpense",
     "InterestExpenseNonoperating",
     "InterestExpenseBorrowings",
     "InterestExpenseNet",
 )
-_INTEREST_FALLBACK = ("InterestPaidNet", "InterestPaid")
+_INTEREST_FALLBACK = (
+    "InterestPaidNet",
+    "InterestPaid",
+    "InterestPaidNetOfCapitalizedAmount",
+    # Homebuilders capitalize most coupon. Incurred interest is the
+    # remaining current borrowing-cost tag when expense and cash paid stop.
+    "InterestCostsIncurred",
+    "RealEstateInventoryCapitalizedInterestCostsIncurred",
+)
 _INTEREST = _INTEREST_EXPENSE + _INTEREST_FALLBACK
 _REVENUE = (
     "RevenueFromContractWithCustomerExcludingAssessedTax",
@@ -710,13 +739,50 @@ def _preferred_points(
     return []
 
 
+def _latest_quarter_flow(gaap: dict, tags: tuple[str, ...], *, unit: str) -> list[tuple[str, float]]:
+    """Newest 10-Q or 10-K duration fact when no annual 10-K interest tag is current."""
+    best: list[tuple[str, float]] = []
+    for tag in tags:
+        rows = []
+        for item in _series(gaap, tag, unit):
+            if str(item.get("form") or "") not in _QUARTER_FORMS:
+                continue
+            if item.get("val") is None or not item.get("end"):
+                continue
+            span = _days(item)
+            if span is None or span < 60:
+                continue
+            rows.append((str(item.get("end"))[:10], float(item["val"])))
+        if not rows:
+            continue
+        rows.sort()
+        if not best or rows[-1][0] > best[-1][0]:
+            best = rows
+    return best
+
+
 def _interest_points(gaap: dict, *, unit: str) -> list[tuple[str, float]]:
     """Newest interest series. A stale expense tag does not hide later cash interest paid."""
     expense = _winning_points(gaap, _INTEREST_EXPENSE, unit=unit, flow=True)
     fallback = _winning_points(gaap, _INTEREST_FALLBACK, unit=unit, flow=True)
     if expense and fallback and expense[-1][0] < fallback[-1][0]:
-        return fallback
-    return expense or fallback
+        annual = fallback
+    else:
+        annual = expense or fallback
+    # A 10-Q interest print is year-to-date. Use it only when the annual tag
+    # is missing or more than 18 months older than that quarterly print.
+    quarterly = _latest_quarter_flow(gaap, _INTEREST, unit=unit)
+    if not annual:
+        return quarterly
+    if quarterly:
+        try:
+            annual_end = date.fromisoformat(annual[-1][0])
+            quarter_end = date.fromisoformat(quarterly[-1][0])
+        except ValueError:
+            return annual
+        if quarter_end > annual_end and (quarter_end - annual_end).days > 550:
+            return quarterly
+    return annual
 
 
 def _pretax_amount(gaap: dict, unit: str) -> tuple[float | None, str | None]:
@@ -1121,6 +1187,37 @@ def _component(
     return {"value": value, "period": end, "tag": tag}
 
 
+_MATURITY_TAGS = (
+    "LongTermDebtMaturitiesRepaymentsOfPrincipalInNextTwelveMonths",
+    "LongTermDebtMaturitiesRepaymentsOfPrincipalInYearTwo",
+    "LongTermDebtMaturitiesRepaymentsOfPrincipalInYearThree",
+    "LongTermDebtMaturitiesRepaymentsOfPrincipalInYearFour",
+    "LongTermDebtMaturitiesRepaymentsOfPrincipalInYearFive",
+    "LongTermDebtMaturitiesRepaymentsOfPrincipalAfterYearFive",
+)
+
+
+def _maturity_ladder(gaap: dict, money: str) -> dict[str, Any]:
+    """Sum of the current principal-maturity ladder when no debt stock is tagged."""
+    total = 0.0
+    periods: list[str] = []
+    found = False
+    for tag in _MATURITY_TAGS:
+        value, end, _tag = _latest_tagged(gaap, (tag,), unit=money, flow=False)
+        if value is None or not end:
+            continue
+        found = True
+        total += abs(float(value))
+        periods.append(end)
+    if not found:
+        return {"value": None, "period": None, "tag": None}
+    return {
+        "value": total,
+        "period": min(periods),
+        "tag": "LongTermDebtMaturitiesRepaymentsOfPrincipal",
+    }
+
+
 def debt_components(gaap: dict, money: str) -> dict[str, dict[str, Any]]:
     """Latest annual observation for each total-debt ingredient."""
     return {
@@ -1157,6 +1254,7 @@ def debt_components(gaap: dict, money: str) -> dict[str, dict[str, Any]]:
             gaap, _OPERATING_LEASE_CURRENT, unit=money, flow=False
         ),
         "interest_expense": _interest_component(gaap, money),
+        "maturity_ladder": _maturity_ladder(gaap, money),
         "assets": _component(gaap, _ASSETS, unit=money, flow=False),
         "equity": _component(gaap, _EQUITY, unit=money, flow=False),
         "cash": _component(gaap, _CASH, unit=money, flow=False),
@@ -1254,6 +1352,19 @@ def _assemble_total_debt(
         if short_term is None and bank_notes is not None:
             financial += bank_notes
             remember(bank_notes_period)
+        # A current LongTermDebt total that is materially larger than the
+        # noncurrent split is the complete stock. RKLB's noncurrent tag is a
+        # small leftover while LongTermDebt is the notes balance.
+        if (
+            fallback is not None
+            and fallback_period
+            and noncurrent_period
+            and fallback_period >= noncurrent_period
+            and fallback > financial * 1.15
+            and noncurrent < fallback * 0.05
+        ):
+            financial = fallback + (short_term or 0.0)
+            remember(fallback_period)
     elif capital is not None:
         long_term = capital + (capital_current or 0.0)
         remember(capital_period)
@@ -1289,6 +1400,26 @@ def _assemble_total_debt(
         if short_term is None and bank_notes is not None:
             financial += bank_notes
             remember(bank_notes_period)
+        convertible_nc, convertible_nc_period = piece("convertible_noncurrent")
+        convertible_c, convertible_c_period = piece("convertible_current")
+        if convertible_nc is not None or convertible_c is not None:
+            financial += (convertible_nc or 0.0) + (convertible_c or 0.0)
+            remember(convertible_nc_period)
+            remember(convertible_c_period)
+        # A current revolver is not the whole stock when senior notes are a
+        # larger long-term carrying amount. Do not add a smaller notes line
+        # on top of short-term borrowings that already include it.
+        senior, senior_period = piece("senior_notes")
+        notes, notes_period = piece("notes_payable")
+        extra = None
+        extra_period = None
+        if senior is not None and senior > financial:
+            extra, extra_period = senior, senior_period
+        elif notes is not None and notes > financial:
+            extra, extra_period = notes, notes_period
+        if extra is not None:
+            financial += extra
+            remember(extra_period)
     elif bank_notes is not None:
         financial = bank_notes
         remember(bank_notes_period)
@@ -1328,6 +1459,12 @@ def _assemble_total_debt(
             remember(royalty_period)
         if parts:
             financial = sum(parts)
+
+    if financial is None:
+        ladder, ladder_period = piece("maturity_ladder")
+        if ladder:
+            financial = ladder
+            remember(ladder_period)
 
     if add_finance_lease and financial is not None:
         lease, lease_period = _lease_amount(
@@ -1502,18 +1639,39 @@ def apply_debt_policy(record: dict[str, Any], as_of: date | str | None = None) -
     last_tag: str | None = None
     last_period: str | None = None
     interest, interest_period = _piece(components.get("interest_expense"), cutoff)
+    # A later 10-Q coupon does not reopen a balance sheet that has no debt tag.
+    if (
+        financial is None
+        and interest_period
+        and anchor
+        and interest_period > anchor
+    ):
+        interest = None
     if financial is None and day is not None and anchor is not None:
         historical = _assemble_total_debt(components, None)["total_debt"]
         assets_now, _assets_period = _piece(components.get("assets"), cutoff)
-        no_interest = interest is None or interest == 0
+        revenue_now = record.get("revenue")
+        no_interest = (
+            interest is None
+            or interest == 0
+            or _interest_is_immaterial(interest, revenue_now, assets_now)
+        )
         if historical is None:
             small_history = True
         elif isinstance(assets_now, (int, float)) and assets_now:
             small_history = float(historical) / float(assets_now) < 0.05
         else:
             small_history = False
+        equity_now, _equity_period = _piece(components.get("equity"), cutoff)
+        cash_now, _cash_period = _piece(components.get("cash"), cutoff)
+        complete_balance_sheet = (
+            assets_now is not None and equity_now is not None and cash_now is not None
+        )
         explicit_zero = no_interest and (historical is None or historical == 0)
-        if explicit_zero:
+        # A current 10-K balance sheet with cash, equity, and assets, and no
+        # current debt tag, is a reported zero even when an old lease or note
+        # tag is still in companyfacts.
+        if explicit_zero or (complete_balance_sheet and no_interest and small_history):
             financial = 0.0
             assumed_zero = False
             explicit_zero_debt = True
@@ -1661,13 +1819,44 @@ def apply_debt_policy(record: dict[str, Any], as_of: date | str | None = None) -
     ):
         implied = interest / float(financial)
         # Both tags are inside the 18-month window. A low coupon is a flag,
-        # not a missing debt line. A rate above 12% still means the stock
-        # looks partial.
+        # not a missing debt line. A rate above 12% is partial only when a
+        # current carrying amount or LongTermDebt total is materially larger
+        # than the assembled stock. A complete tagged balance with a high
+        # coupon is a quality flag, not a missing-tag gap.
         if implied < 0.02 - 1e-12:
             low_implied = True
             partial = False
+        elif implied > 0.12 + 1e-12:
+            independent = None
+            for key in ("debt_instrument_carrying", "long_term_fallback", "combined_debt"):
+                amount, _period = _piece(components.get(key), cutoff)
+                if amount is not None:
+                    independent = amount if independent is None else max(independent, amount)
+            convertible_only = (
+                _piece(components.get("convertible_noncurrent"), cutoff)[0] is not None
+                or _piece(components.get("convertible_current"), cutoff)[0] is not None
+            ) and all(
+                _piece(components.get(key), cutoff)[0] in (None, 0)
+                for key in (
+                    "long_term_noncurrent",
+                    "long_term_fallback",
+                    "combined_debt",
+                    "short_term_borrowings",
+                )
+            )
+            matched_total = independent is not None and independent <= float(financial) * 1.15
+            # Capital-lease obligation tags are the borrowings line for some
+            # retailers after the notes tag stops. A lone finance-lease
+            # leftover is not enough: PCAR's captive coupon still looks partial.
+            capital_lease, _capital_period = _piece(components.get("capital_lease_debt"), cutoff)
+            capital_lease_current, _capital_current_period = _piece(
+                components.get("capital_lease_debt_current"), cutoff
+            )
+            lease_stock = (capital_lease or 0.0) + (capital_lease_current or 0.0)
+            lease_majority = bool(financial) and lease_stock >= 0.5 * float(financial)
+            partial = not (matched_total or convertible_only or lease_majority)
         else:
-            partial = implied > 0.12 + 1e-12
+            partial = False
     # A leftover finance lease is not a current borrowings line. Copart,
     # Ollie's, EMCOR, GE Vernova, and Sprouts still file a lease after the
     # notes tag stopped, and that lease must not keep them in data_gap.
@@ -1828,6 +2017,24 @@ def parse_companyfacts(
     # divided into a newer net-income year.
     latest_ocf, latest_ocf_end = take(_OCF, unit=money, flow=True)
     latest_capex, latest_capex_end = take(_CAPEX, unit=money, flow=True)
+    latest_software, latest_software_end = take(_CAPEX_SOFTWARE, unit=money, flow=True)
+    if latest_software_end and (not latest_capex_end or latest_software_end > latest_capex_end):
+        latest_capex, latest_capex_end = latest_software, latest_software_end
+    fleet_capex, fleet_end = take(
+        ("PaymentsToAcquirePropertySubjectToOrAvailableForOperatingLease",),
+        unit=money,
+        flow=True,
+    )
+    if (
+        fleet_capex is not None
+        and fleet_end
+        and latest_capex_end
+        and fleet_end[:4] == latest_capex_end[:4]
+        and latest_capex is not None
+    ):
+        latest_capex = abs(latest_capex) + abs(fleet_capex)
+    elif fleet_capex is not None and fleet_end and (not latest_capex_end or fleet_end > latest_capex_end):
+        latest_capex, latest_capex_end = fleet_capex, fleet_end
     if latest_capex is not None:
         latest_capex = abs(latest_capex)
     latest_sbc, latest_sbc_end = take(_SBC, unit=money, flow=True)
@@ -1836,12 +2043,28 @@ def parse_companyfacts(
     ocf_years = _by_fiscal_year(_OCF, flow=True)
     capex_years = _by_fiscal_year(_CAPEX, flow=True)
     later_capex_years = _by_fiscal_year(_CAPEX_LATER, flow=True)
+    software_capex_years = _by_fiscal_year(_CAPEX_SOFTWARE, flow=True)
     primary_capex_years = dict(capex_years)
     if capex_years and later_capex_years:
         last_capex_year = max(capex_years)
         for year, point in later_capex_years.items():
             if year > last_capex_year:
                 capex_years[year] = point
+    if software_capex_years:
+        last_capex_year = max(capex_years) if capex_years else ""
+        for year, point in software_capex_years.items():
+            if year > last_capex_year:
+                capex_years[year] = point
+    fleet_years = _by_fiscal_year(
+        ("PaymentsToAcquirePropertySubjectToOrAvailableForOperatingLease",),
+        flow=True,
+    )
+    for year, point in fleet_years.items():
+        current = capex_years.get(year)
+        if current is None:
+            capex_years[year] = point
+        elif current[0][:4] == point[0][:4]:
+            capex_years[year] = (max(current[0], point[0]), abs(current[1]) + abs(point[1]))
     sbc_years = _by_fiscal_year(_SBC, flow=True)
     revenue_years = _by_fiscal_year(_REVENUE, flow=True)
     acquisition_by_tag = {
@@ -1917,7 +2140,9 @@ def parse_companyfacts(
     gross_profit, gross_end = take(_GROSS_PROFIT, unit=money, flow=True)
     operating_expenses, opex_end = take(_OPERATING_EXPENSES, unit=money, flow=True)
     costs_and_expenses, costs_end = take(_COSTS_AND_EXPENSES, unit=money, flow=True)
+    cost_of_revenue, cogs_end = take(_COST_OF_REVENUE, unit=money, flow=True)
     revenue_for_ebit, revenue_for_ebit_end = take(_REVENUE, unit=money, flow=True)
+    tax_for_ebit, tax_for_ebit_end = take(_TAX, unit=money, flow=True)
     # GAAP EBIT when OperatingIncomeLoss is missing or older than the current
     # statement period. Order: pretax income + interest expense, then gross
     # profit minus operating expenses, then revenue minus costs and expenses.
@@ -1963,27 +2188,69 @@ def parse_companyfacts(
                     min(revenue_for_ebit_end, costs_end),
                 ),
             ))
+        if (
+            revenue_for_ebit is not None
+            and cost_of_revenue is not None
+            and cogs_end
+            and revenue_for_ebit_end
+            and operating_expenses is not None
+            and opex_end
+        ):
+            candidates.append((
+                "revenue_minus_cogs_and_operating_expenses",
+                _fallback_candidate(
+                    float(revenue_for_ebit) - abs(float(cost_of_revenue)) - abs(float(operating_expenses)),
+                    min(revenue_for_ebit_end, cogs_end, opex_end),
+                ),
+            ))
+        ni_for_ebit, ni_for_ebit_end = net_income, ni_end
+        if (
+            ni_for_ebit is not None
+            and tax_for_ebit is not None
+            and interest_for_ebit is not None
+            and ni_for_ebit_end
+            and tax_for_ebit_end
+            and interest_for_ebit_end
+            and interest_for_ebit_end[:4] >= ni_for_ebit_end[:4]
+        ):
+            candidates.append((
+                "net_income_plus_tax_plus_interest",
+                _fallback_candidate(
+                    float(ni_for_ebit) + float(tax_for_ebit) + float(interest_for_ebit),
+                    min(ni_for_ebit_end, tax_for_ebit_end, interest_for_ebit_end),
+                ),
+            ))
+        ranked: list[tuple[str, float, str]] = []
         for method, chosen in candidates:
             if chosen is None:
                 continue
             # Stale interest must not drag EBIT back to an old year
             # (PACCAR's InterestExpenseDebt stops in FY2011 while pretax is current).
-            # Interest that is current and pretax that is the latest pretax year
-            # stays, even when another statement tag is one year newer.
-            if method == "pretax_plus_interest":
-                if (
-                    interest_for_ebit_end
-                    and pretax_for_ebit_end
-                    and interest_for_ebit_end < pretax_for_ebit_end
-                    and chosen[1] < pretax_for_ebit_end
-                ):
-                    continue
-            elif current_period and chosen[1] < current_period:
+            if method == "pretax_plus_interest" and (
+                interest_for_ebit_end
+                and pretax_for_ebit_end
+                and interest_for_ebit_end < pretax_for_ebit_end
+                and chosen[1] < pretax_for_ebit_end
+            ):
                 continue
-            operating_income, oi_end = chosen
+            # Revenue minus total costs can go negative when the cost tag
+            # includes interest and depreciation. A profitable filer does not
+            # have negative EBIT from that identity.
+            if (
+                method.startswith("revenue_minus")
+                and chosen[0] < 0
+                and isinstance(net_income, (int, float))
+                and net_income > 0
+            ):
+                continue
+            ranked.append((method, chosen[0], chosen[1]))
+        if ranked:
+            newest = max(item[2] for item in ranked)
+            preferred = [item for item in ranked if item[2] == newest]
+            method, value, end = preferred[0]
+            operating_income, oi_end = value, end
             ebit_fallback = True
             ebit_fallback_method = method
-            break
     operating_income = keep("operating_income", operating_income, oi_end)
     depreciation = keep("depreciation", depreciation, da_end)
     ebitda = None
@@ -3022,6 +3289,10 @@ def fetch_companyfacts(ticker: str) -> dict:
     if not _gaap(body):
         raise SECEdgarUnavailableError(NO_FUNDAMENTALS_REASON)
     if not companyfacts_are_sparse(body):
+        if _needs_instance_supplement(body):
+            from tradingagents.dataflows.sec_xbrl_instance import supplement_from_latest_10k
+
+            return supplement_from_latest_10k(ticker, body)
         return body
     try:
         from tradingagents.dataflows.sec_edgar import _get_submissions
@@ -3031,12 +3302,55 @@ def fetch_companyfacts(ticker: str) -> dict:
     except Exception:
         name = str(body.get("entityName") or "")
     predecessor = find_predecessor_cik(cik, name)
-    if not predecessor:
-        return body
-    try:
-        older = _fetch_companyfacts_cik(predecessor)
-    except Exception:
-        return body
-    if len(annual_history_years(older)) <= len(annual_history_years(body)):
-        return body
-    return merge_companyfacts(body, older)
+    merged = body
+    if predecessor:
+        try:
+            older = _fetch_companyfacts_cik(predecessor)
+        except Exception:
+            older = None
+        if older is not None and len(annual_history_years(older)) > len(annual_history_years(body)):
+            merged = merge_companyfacts(body, older)
+    if _needs_instance_supplement(merged):
+        from tradingagents.dataflows.sec_xbrl_instance import supplement_from_latest_10k
+
+        return supplement_from_latest_10k(ticker, merged)
+    return merged
+
+
+def _needs_instance_supplement(payload: dict) -> bool:
+    """True when a current statement year is missing capex, D&A, interest, debt, or SBC."""
+    gaap = _gaap(payload)
+    if not gaap:
+        return False
+    money = _money_unit(gaap)
+    statement_ends = []
+    for tags, flow in ((_REVENUE, True), (_OCF, True), (_ASSETS, False)):
+        points = _winning_points(gaap, tags, unit=money, flow=flow)
+        if points:
+            statement_ends.append(points[-1][0])
+    if not statement_ends:
+        return True
+    current = max(statement_ends)
+    debt_tags = (
+        _LONG_TERM_NONCURRENT
+        + _LONG_TERM_FALLBACK
+        + _NOTES_PAYABLE
+        + _CONVERTIBLE_NONCURRENT
+        + _COMBINED_DEBT
+        + _DEBT_AND_CAPITAL_LEASE
+    )
+    debt_points = _winning_points(gaap, debt_tags, unit=money, flow=False)
+    interest_points = _winning_points(gaap, _INTEREST, unit=money, flow=True)
+    for tags, flow in (
+        (_CAPEX + _CAPEX_SOFTWARE, True),
+        (_DA, True),
+        (_SBC, True),
+    ):
+        points = _winning_points(gaap, tags, unit=money, flow=flow)
+        if not points or points[-1][0] < current:
+            return True
+    debt_current = bool(debt_points and debt_points[-1][0] >= current and debt_points[-1][1])
+    interest_current = bool(interest_points and interest_points[-1][0] >= current)
+    if debt_current and not interest_current:
+        return True
+    return bool(interest_current and not debt_current)
