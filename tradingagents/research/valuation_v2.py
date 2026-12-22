@@ -73,7 +73,7 @@ ENERGY_INFRA_CLUSTERS = frozenset(
     }
 )
 # Groups on a through-cycle framework that v2 values with the standard fade.
-# Recommended after the 2026-12-18 pilot (EME/FIX), pending owner sign-off: industrial compounders
+# Approved by the owner 2026-12-22 (recommended after the 2026-12-18 pilot, EME/FIX): industrial compounders
 # have structurally higher margins; mid-cycle averaging undervalued them.
 STANDARD_FADE_GROUPS = frozenset({"industrials"})
 # Digital lenders (loans are inventory) and neoclouds (negative FCF, leverage).
