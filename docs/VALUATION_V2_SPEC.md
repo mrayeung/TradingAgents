@@ -1,7 +1,9 @@
 # Valuation v2 — spec (pilot, behind a flag)
 
-Status: proposed 2026-12-18. Owner approval needed before the flag is turned
-on outside the pilot.
+Status (2026-12-22): Phase 1 (1a through 1b-3) is built and merged. The
+code default stays **off**; the weekly Mac mini run sets
+`TRADINGAGENTS_VALUATION_V2=all` from 2026-12-28 (PR #27). 1b-4 and Phase 2
+are not built.
 
 ## Why
 
@@ -34,7 +36,9 @@ The 2026-12-18 research trial gave 0 Buy and showed quality compounders as
 | **1b-1** | Measured beta, 5-year ROIC-persistence buckets, temporary-slump g1 guard, LTL through-cycle | **Built**, off by default |
 | **1b-2** | Historical P/FCF band (10y / ≥7y), Durable-only 70/30 blend, reverse DCF, reverse-DCF Avoid | **Built**, off by default |
 | **1b-3** | Serial-acquirer FCFF0 charge, growth capex when g1 > gT, unrestricted cash only; midstream stays on v1 | **Built**, off by default |
-| **1b** | Value-driver TV, bounded AI schema, working-capital smoothing, spectrum adjustments | Later (1b-4) |
+| **General rules** | LNG/energy infrastructure not eligible; memory, storage, refiners and oilfield services through-cycle; lending balance sheets not eligible; share-count unit fixes; Tier 0 newest-tag and biotech cash-runway fixes; <7y history → `not_valued` (PR #26) | **Built** |
+| **Deceleration + pipeline** | TTM g1 deceleration cap (3pp gap, see 1a.3 below); fed funds refreshed after each FOMC; Research Manager receives the code rating and verified facts; Tier 2 gate; weekly Mac mini run (PR #27) | **Built** |
+| **1b-4** | Value-driver TV, bounded AI JSON schema (bucket ±1, Δg ±2pp, DCF weight), working-capital smoothing, spectrum adjustments | Later |
 | **2** | Non-DCF engines and sub-sector splits listed below | Later |
 
 ### Phase 1a.1 fixes (after the 2026-12-18 pilot)
@@ -194,6 +198,20 @@ freeze, then move on. Rules are general only.
 4. **1b-4 AI integration:** the bounded JSON schema (bucket ±1, Δg ±2pp,
    DCF weight 0.50–0.80, each with a citation). The Research Manager
    reports the code rating and can disagree only in writing.
+
+**Weekly run and Tier 2 gate (PR #27).** The Mac mini runs
+`scripts/run_weekly_screen.sh` (launchd `com.oasis.weekly-screen`, Mondays
+03:00 PT, wake at 02:50) with v2 on. Tier 0 → Tier 1 → v2 on every DCF-framework
+survivor → Tier 2 only on v2 Buy and Accumulate, plus Holds within 5pp of the
+Accumulate line. Groups v2 does not value (banks, insurers, REITs, utilities,
+managed care, large pharma, midstream) keep the old within-family ranking on a
+separate tab. Results are written to `~/tradingagents-results/` (screens,
+memos, logs, `summary.json`), never to the repo.
+
+**First full run (2026-12-21, on PR #26/#27 rules):** 179 pass Tier 0, 178
+kept by Tier 1; after the TTM cap, 20 names qualify for Tier 2. Tier 2 agents
+agreed with the code on ZTS, INTU and FDS (Accumulate) and held most others at
+Hold / Low conviction.
 
 **Go/no-go after 1b:** if all 18 names are explainable, turn v2 on for every
 DCF-framework name in the weekly run. (Phase 2 is still the non-DCF engines:
