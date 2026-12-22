@@ -1928,7 +1928,8 @@ class TestDebtCet1AndProxyReview:
             ),
             as_of="2026-06-01",
         )
-        assert parsed["debt_assumed_zero"] is True
+        assert parsed["explicit_zero_debt"] is True
+        assert parsed["debt_assumed_zero"] is False
         assert parsed["total_debt"] == pytest.approx(0.0)
         assert parsed["debt_tag_partial"] is False
         assert parsed["implied_interest_rate"] is None
@@ -1942,11 +1943,10 @@ class TestDebtCet1AndProxyReview:
             config=_cfg(),
             as_of="2026-06-01",
         )
-        assert screened.passed == []
-        assert screened.rejected == []
-        assert screened.data_gap[0].extra["debt_assumed_zero"] is True
-        assert "missing total_debt" in screened.data_gap[0].reasons
-        assert screened.data_gap[0].extra["period_ends"]["net_debt_to_ebitda"] == "2025-12-31"
+        assert screened.data_gap == []
+        assert screened.passed[0].ticker == "FNV"
+        assert screened.passed[0].extra["explicit_zero_debt"] is True
+        assert screened.passed[0].extra["period_ends"]["net_debt_to_ebitda"] == "2025-12-31"
         book = ThesisBook(tmp_path / "rejected.jsonl")
         book.log_screen_rejections(screened.rejected, as_of=screened.as_of)
         assert ThesisBook(tmp_path / "rejected.jsonl").rejections == []
@@ -2233,7 +2233,8 @@ class TestDebtTagsLeasesAndUtilityFFO:
             )
 
         small = parsed(49.0, 2019)
-        assert small["debt_assumed_zero"] is True
+        assert small["explicit_zero_debt"] is True
+        assert small["debt_assumed_zero"] is False
         assert small["total_debt"] == pytest.approx(0.0)
         borderline = parsed(50.0, 2019)
         assert borderline["debt_assumed_zero"] is False

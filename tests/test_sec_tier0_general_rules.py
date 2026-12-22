@@ -220,3 +220,213 @@ def test_predecessor_name_match_drops_holdings_and_splits_camel_case():
         ],
     )
     assert found == "0000034088"
+
+
+@pytest.mark.unit
+def test_interest_and_debt_expense_is_interest_expense():
+    facts = _healthy_facts()
+    gaap = _gaap(facts)
+    del gaap["InterestExpense"]
+    gaap["InterestAndDebtExpense"] = _xbrl_series([(2025, 665.0)])
+    parsed = parse_companyfacts(facts, as_of="2026-12-22")
+    assert parsed["interest_expense"] == pytest.approx(665.0)
+    assert parsed["debt_components"]["interest_expense"]["tag"] == "InterestAndDebtExpense"
+
+
+@pytest.mark.unit
+def test_unsecured_long_term_debt_fills_missing_notes_stock():
+    facts = _healthy_facts()
+    gaap = _gaap(facts)
+    del gaap["LongTermDebtNoncurrent"]
+    gaap["UnsecuredLongTermDebt"] = _xbrl_series([(2025, 2480.0)], instant=True)
+    parsed = parse_companyfacts(facts, as_of="2026-12-22")
+    assert parsed["total_debt"] == pytest.approx(2480.0)
+    assert parsed["debt_unresolved"] is False
+
+
+@pytest.mark.unit
+def test_current_long_term_debt_beats_incomplete_noncurrent_split():
+    facts = _healthy_facts()
+    gaap = _gaap(facts)
+    gaap["LongTermDebtNoncurrent"] = _xbrl_series([(2025, 2.0)], instant=True)
+    gaap["LongTermDebtCurrent"] = _xbrl_series([(2025, 0.0)], instant=True)
+    gaap["LongTermDebt"] = _xbrl_series([(2025, 152.0)], instant=True)
+    parsed = parse_companyfacts(facts, as_of="2026-12-22")
+    assert parsed["financial_debt"] == pytest.approx(152.0)
+
+
+@pytest.mark.unit
+def test_software_capex_replaces_stale_ppe_capex():
+    facts = _healthy_facts()
+    gaap = _gaap(facts)
+    gaap["PaymentsToAcquirePropertyPlantAndEquipment"] = _xbrl_series([(2020, 3.0)])
+    gaap["PaymentsForSoftware"] = _xbrl_series([(2025, 29.0)])
+    gaap["NetCashProvidedByUsedInOperatingActivities"] = _xbrl_series([(2025, 100.0)])
+    gaap["ShareBasedCompensation"] = _xbrl_series([(2025, 10.0)])
+    parsed = parse_companyfacts(facts, as_of="2026-12-22")
+    assert parsed["period_ends"]["latest_capex"] == "2025-12-31"
+    assert parsed["latest_capex"] == pytest.approx(29.0)
+    assert parsed["period_ends"]["sbc_adjusted_fcf"] == "2025-12-31"
+
+
+@pytest.mark.unit
+def test_complete_balance_sheet_without_debt_tags_is_explicit_zero():
+    facts = _healthy_facts()
+    gaap = _gaap(facts)
+    del gaap["LongTermDebtNoncurrent"]
+    del gaap["InterestExpense"]
+    gaap["FinanceLeaseLiability"] = _xbrl_series([(2020, 1.4)], instant=True)
+    gaap["Liabilities"] = _xbrl_series([(2025, 80.0)], instant=True)
+    parsed = parse_companyfacts(facts, as_of="2026-12-22")
+    assert parsed["total_debt"] == pytest.approx(0.0)
+    assert parsed["explicit_zero_debt"] is True
+    assert parsed["debt_assumed_zero"] is False
+    assert parsed["debt_unresolved"] is False
+
+
+@pytest.mark.unit
+def test_high_coupon_is_not_partial_when_carrying_amount_matches_stock():
+    facts = _healthy_facts()
+    gaap = _gaap(facts)
+    gaap["LongTermDebtNoncurrent"] = _xbrl_series([(2025, 100.0)], instant=True)
+    gaap["DebtInstrumentCarryingAmount"] = _xbrl_series([(2025, 100.0)], instant=True)
+    gaap["InterestExpense"] = _xbrl_series([(2025, 25.0)])
+    parsed = parse_companyfacts(facts, as_of="2026-12-22")
+    assert parsed["implied_interest_rate"] == pytest.approx(0.25)
+    assert parsed["debt_tag_partial"] is False
+
+
+@pytest.mark.unit
+def test_convertible_only_stock_is_not_partial_from_coupon_alone():
+    facts = _healthy_facts()
+    gaap = _gaap(facts)
+    del gaap["LongTermDebtNoncurrent"]
+    gaap["ConvertibleDebtNoncurrent"] = _xbrl_series([(2025, 100.0)], instant=True)
+    gaap["InterestExpense"] = _xbrl_series([(2025, 25.0)])
+    parsed = parse_companyfacts(facts, as_of="2026-12-22")
+    assert parsed["total_debt"] == pytest.approx(100.0)
+    assert parsed["debt_tag_partial"] is False
+
+
+@pytest.mark.unit
+def test_stale_operating_income_uses_current_net_income_tax_and_interest():
+    facts = _healthy_facts()
+    gaap = _gaap(facts)
+    gaap["OperatingIncomeLoss"] = _xbrl_series([(2019, 10.0)])
+    del gaap["IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest"]
+    gaap["NetIncomeLoss"] = _xbrl_series([(2025, 50.0)])
+    gaap["IncomeTaxExpenseBenefit"] = _xbrl_series([(2025, 10.0)])
+    gaap["InterestExpense"] = _xbrl_series([(2025, 5.0)])
+    parsed = parse_companyfacts(facts, as_of="2026-12-22")
+    assert parsed["operating_income"] == pytest.approx(65.0)
+    assert parsed["period_ends"]["operating_income"] == "2025-12-31"
+    assert parsed["ebit_fallback_method"] == "net_income_plus_tax_plus_interest"
+
+
+@pytest.mark.unit
+def test_quarterly_interest_paid_fills_missing_annual_interest():
+    facts = _healthy_facts()
+    gaap = _gaap(facts)
+    del gaap["InterestExpense"]
+    gaap["InterestPaidNet"] = {
+        "units": {
+            "USD": [
+                {
+                    "end": "2026-09-30",
+                    "start": "2026-01-01",
+                    "val": 2.1,
+                    "form": "10-Q",
+                    "fp": "Q3",
+                    "fy": 2026,
+                }
+            ]
+        }
+    }
+    parsed = parse_companyfacts(facts, as_of="2026-12-22")
+    assert parsed["interest_expense"] == pytest.approx(2.1)
+    assert parsed["period_ends"]["interest_expense"] == "2026-09-30"
+
+
+@pytest.mark.unit
+def test_instance_custom_capex_and_royalty_liability_merge_onto_screen_tags():
+    from tradingagents.dataflows.sec_xbrl_instance import merge_instance_facts
+
+    facts = _healthy_facts()
+    gaap = _gaap(facts)
+    gaap["PaymentsToAcquirePropertyPlantAndEquipment"] = _xbrl_series([(2019, 10.0)])
+    xml = """<?xml version="1.0"?>
+    <xbrl xmlns="http://www.xbrl.org/2003/instance"
+          xmlns:xbrli="http://www.xbrl.org/2003/instance"
+          xmlns:ci="http://example.com/ci"
+          xmlns:alny="http://example.com/alny">
+      <xbrli:context id="fy">
+        <xbrli:period>
+          <xbrli:startDate>2025-01-01</xbrli:startDate>
+          <xbrli:endDate>2025-12-31</xbrli:endDate>
+        </xbrli:period>
+      </xbrli:context>
+      <xbrli:context id="ye">
+        <xbrli:period><xbrli:instant>2025-12-31</xbrli:instant></xbrli:period>
+      </xbrli:context>
+      <ci:PaymentsForProceedsFromPropertyPlantAndEquipment contextRef="fy" unitRef="usd">1212</ci:PaymentsForProceedsFromPropertyPlantAndEquipment>
+      <alny:RoyaltyAndDevelopmentFundingLiabilityNoncurrent contextRef="ye" unitRef="usd">1470</alny:RoyaltyAndDevelopmentFundingLiabilityNoncurrent>
+      <alny:RoyaltyAndDevelopmentFundingLiabilityCurrent contextRef="ye" unitRef="usd">220</alny:RoyaltyAndDevelopmentFundingLiabilityCurrent>
+    </xbrl>
+    """
+    merged = merge_instance_facts(facts, xml, filed="2026-02-26", fy=2025)
+    parsed = parse_companyfacts(merged, as_of="2026-12-22")
+    assert parsed["latest_capex"] == pytest.approx(1212.0)
+    assert parsed["period_ends"]["latest_capex"] == "2025-12-31"
+    assert parsed["debt_components"]["royalty_financing"]["value"] == pytest.approx(1690.0)
+
+
+@pytest.mark.unit
+def test_maturity_ladder_fills_debt_when_carrying_amount_is_absent():
+    facts = _healthy_facts()
+    gaap = _gaap(facts)
+    del gaap["LongTermDebtNoncurrent"]
+    gaap["LongTermDebtMaturitiesRepaymentsOfPrincipalInNextTwelveMonths"] = _xbrl_series(
+        [(2025, 10.0)], instant=True
+    )
+    gaap["LongTermDebtMaturitiesRepaymentsOfPrincipalInYearTwo"] = _xbrl_series(
+        [(2025, 20.0)], instant=True
+    )
+    gaap["LongTermDebtMaturitiesRepaymentsOfPrincipalAfterYearFive"] = _xbrl_series(
+        [(2025, 70.0)], instant=True
+    )
+    parsed = parse_companyfacts(facts, as_of="2026-12-22")
+    assert parsed["total_debt"] == pytest.approx(100.0)
+    assert parsed["debt_unresolved"] is False
+
+
+@pytest.mark.unit
+def test_vie_excluded_consolidated_capex_is_read_from_the_instance():
+    from tradingagents.dataflows.sec_xbrl_instance import merge_instance_facts
+
+    facts = _healthy_facts()
+    gaap = _gaap(facts)
+    gaap["PaymentsToAcquireProductiveAssets"] = _xbrl_series([(2024, 20.0)])
+    del gaap["PaymentsToAcquirePropertyPlantAndEquipment"]
+    xml = """<?xml version="1.0"?>
+    <xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance"
+          xmlns:xbrldi="http://xbrl.org/2006/xbrldi"
+          xmlns:us-gaap="http://fasb.org/us-gaap/2025"
+          xmlns:srt="http://fasb.org/srt/2025">
+      <xbrli:context id="c-56">
+        <xbrli:entity>
+          <xbrli:segment>
+            <xbrldi:explicitMember dimension="srt:ConsolidatedEntitiesAxis">srt:ConsolidatedEntityExcludingVariableInterestEntitiesVIEMember</xbrldi:explicitMember>
+          </xbrli:segment>
+        </xbrli:entity>
+        <xbrli:period>
+          <xbrli:startDate>2025-01-01</xbrli:startDate>
+          <xbrli:endDate>2025-12-31</xbrli:endDate>
+        </xbrli:period>
+      </xbrli:context>
+      <us-gaap:PaymentsToAcquirePropertyPlantAndEquipment contextRef="c-56" unitRef="usd">719</us-gaap:PaymentsToAcquirePropertyPlantAndEquipment>
+    </xbrl>
+    """
+    merged = merge_instance_facts(facts, xml, filed="2026-02-25", fy=2025)
+    parsed = parse_companyfacts(merged, as_of="2026-12-22")
+    assert parsed["latest_capex"] == pytest.approx(719.0)
+    assert parsed["period_ends"]["latest_capex"] == "2025-12-31"
