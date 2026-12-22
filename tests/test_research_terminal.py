@@ -1154,7 +1154,7 @@ class TestUniverseSectorMap:
                 "commodities",
             }
         assert counts == {
-            "industrial": 398,
+            "industrial": 400,
             "financials": 65,
             "utilities": 8,
             "reits": 11,

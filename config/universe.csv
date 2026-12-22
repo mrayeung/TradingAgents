@@ -111,6 +111,7 @@ GE,Industrials,Aerospace aftermarket,Core,1
 HEI,Industrials,Aerospace aftermarket,Candidate,1
 TDG,Industrials,Aerospace aftermarket,Candidate,1
 HWM,Industrials,Aerospace aftermarket,Candidate,1
+ATI,Industrials,Aerospace aftermarket,Watch,1
 BA,Industrials,Commercial OEM,Watch,1
 RTX,Industrials,Defense primes,Core,1
 JOBY,Industrials,eVTOL,Basket 2,2
@@ -119,6 +120,7 @@ GD,Industrials,Defense primes,Core,1
 NOC,Industrials,Defense primes,Candidate,1
 LMT,Industrials,Defense primes,Watch,1
 LHX,Industrials,Defense primes,Watch,1
+HII,Industrials,Defense primes,Watch,1
 AVAV,Industrials,Drones / autonomy,Candidate,1
 KTOS,Industrials,Drones / autonomy,Basket 2,2
 RDW,Industrials,Drones / autonomy,Basket 2,2
